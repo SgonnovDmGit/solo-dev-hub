@@ -531,7 +531,7 @@ fn ensure_sdh_dir_safe(repo_root: &Path) -> Result<(), String> {
     ensure_not_symlink(&repo_root.join(".sdh"))
 }
 
-fn parse_structure(bytes: &[u8]) -> Result<ProjectStructure, String> {
+pub(super) fn parse_structure(bytes: &[u8]) -> Result<ProjectStructure, String> {
     serde_json::from_slice(bytes)
         .map_err(|e| format!("{}: invalid JSON: {}", STRUCTURE_REL_PATH, e))
 }

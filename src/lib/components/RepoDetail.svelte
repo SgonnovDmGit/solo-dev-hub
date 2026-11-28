@@ -239,8 +239,10 @@
     activatingChrono = true;
     try {
       const res = await activateChronology(repoId);
-      const key = res.pushed ? 'shared.chrono.done' : 'shared.chrono.donePending';
-      addToast($tStore(key as any), 'success');
+      if (res.commit || res.pushed) {
+        const key = res.pushed ? 'shared.chrono.done' : 'shared.chrono.donePending';
+        addToast($tStore(key as any), 'success');
+      }
       await handleSharedChanged();
     } catch (err) {
       addToast($tStore('shared.chrono.failed' as any).replace('{0}', String(err)), 'error');

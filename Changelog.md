@@ -4,6 +4,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 
 ## [Unreleased]
 
+### Changed
+- Shared repositories enable UTC chronology automatically after a successful fresh owner sync once all published versions meet the existing gate (T-000288).
+
 ### Fixed
 - Automatic rule approval prepares identical proposals together and preserves pending receipts across retries. Proposal counts refresh after sync and decisions (T-000287).
 - Incoming task imports use the text, edit clocks, and author history from the same Git commit. A dirty working copy no longer causes a false close or reopen (T-000285).

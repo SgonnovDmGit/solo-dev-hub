@@ -6287,7 +6287,25 @@ fn merge_checked(
 
 impl SharedSync {
     /// Phase B: write, commit, push and settle the statuses.
-    pub fn finish(mut self, db: &AppDb, git: Option<&GitBinary>) -> SharedOutcome {
+    #[cfg(test)]
+    pub fn finish(self, db: &AppDb, git: Option<&GitBinary>) -> SharedOutcome {
+        self.finish_inner(db, git, false)
+    }
+
+    pub(super) fn finish_with_activation(
+        self,
+        db: &AppDb,
+        git: Option<&GitBinary>,
+    ) -> SharedOutcome {
+        self.finish_inner(db, git, true)
+    }
+
+    fn finish_inner(
+        mut self,
+        db: &AppDb,
+        git: Option<&GitBinary>,
+        auto_activate: bool,
+    ) -> SharedOutcome {
         let passes = std::mem::take(&mut self.passes);
         let mut out = SharedOutcome::default();
         for mut pass in passes {
@@ -6342,6 +6360,30 @@ impl SharedSync {
                     phase_b_repo(db, git, &mut pass);
                 }
             }
+            let activation = if auto_activate
+                && !stale
+                && !pass.halt
+                && !pass.cancelled
+                && pass.fetched
+                && pass.net_ok
+                && pass.role == Some(Role::Main)
+                && pass.notes.is_empty()
+                && pass.issues.is_empty()
+                && pass.blocked.is_empty()
+                && pass.stale_refused.is_empty()
+                && pass.owner_protocol.is_none()
+            {
+                pass.lifecycle_gen.zip(pass.structure.as_ref()).and_then(
+                    |(generation, structure)| {
+                        let dev = &structure.main.dev_branch;
+                        let tip =
+                            git_sync::rev_parse(git?, &pass.root, &remote_ref(dev)).ok()??;
+                        Some((generation, dev, tip))
+                    },
+                )
+            } else {
+                None
+            };
             let issues = std::mem::take(&mut pass.issues);
             out.issues
                 .extend(fresh_issues(pass.repo.id, &pass.root, issues));
@@ -6358,6 +6400,35 @@ impl SharedSync {
             // its issue already carries the reason.
             if !pass.cancelled && !pass.halt && !stale {
                 settle_status(db, &pass, &mut out);
+            }
+            drop(_guard);
+            if let (Some(git), Some((generation, dev, tip))) = (git, activation) {
+                match activate_chronology_checked(
+                    db,
+                    git,
+                    pass.repo.id,
+                    Some((&pass.root, generation, dev, &tip)),
+                ) {
+                    Ok(result) if result.commit.is_some() => {
+                        let name = pass.repo.display_name();
+                        if !out.committed.contains(&name) {
+                            out.committed.push(name);
+                        }
+                        if let Some(note) = result.note {
+                            out.issues.push(
+                                repo_issue(Code::SharedClockDegraded, &pass.repo)
+                                    .target(PROTOCOL_PATH)
+                                    .detail(note),
+                            );
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => out.issues.push(
+                        repo_issue(Code::SharedClockDegraded, &pass.repo)
+                            .target(PROTOCOL_PATH)
+                            .detail(e),
+                    ),
+                }
             }
         }
         out
@@ -8919,25 +8990,36 @@ pub fn chronology_gate(
             .map(String::as_str)
             .collect::<Vec<_>>(),
     )?;
-    let versions = app_versions_at(git, &root, &versions_rev);
-    let mut blockers = Vec::new();
-    let mut logins: Vec<&str> = vec![structure.main.login.as_str()];
-    logins.extend(structure.participants.iter().map(|p| p.login.as_str()));
-    for login in logins {
-        match versions.get(&login.to_ascii_lowercase()) {
-            Some(v) if version_gte(v, CHRONOLOGY_MIN_VERSION) => {}
-            Some(v) => blockers.push(format!(
-                "{} is on v{} (need >= v{})",
-                login, v, CHRONOLOGY_MIN_VERSION
-            )),
-            None => blockers.push(format!("{} has not published a version yet", login)),
-        }
-    }
+    let blockers = version_blockers(git, &root, versions_rev, &structure, CHRONOLOGY_MIN_VERSION);
     Ok(ChronologyGate {
         active,
         ready: !active && blockers.is_empty(),
         blockers,
     })
+}
+
+fn version_blockers(
+    git: &GitBinary,
+    root: &Path,
+    tip: &str,
+    structure: &ProjectStructure,
+    minimum: &str,
+) -> Vec<String> {
+    let versions = app_versions_at(git, root, tip);
+    let mut blockers = Vec::new();
+    let mut logins: Vec<&str> = vec![structure.main.login.as_str()];
+    logins.extend(structure.participants.iter().map(|p| p.login.as_str()));
+    for login in logins {
+        match versions.get(&login.to_ascii_lowercase()) {
+            Some(v) if version_gte(v, minimum) => {}
+            Some(v) => blockers.push(format!(
+                "{} is on v{} (need >= v{})",
+                login, v, minimum
+            )),
+            None => blockers.push(format!("{} has not published a version yet", login)),
+        }
+    }
+    blockers
 }
 
 pub struct ActivationOutcome {
@@ -8991,40 +9073,138 @@ pub fn activate_chronology(
     git: &GitBinary,
     repo_id: i64,
 ) -> Result<ActivationOutcome, String> {
+    activate_chronology_checked(db, git, repo_id, None)
+}
+
+fn activate_chronology_checked(
+    db: &AppDb,
+    git: &GitBinary,
+    repo_id: i64,
+    fresh: Option<(&Path, u64, &str, &str)>,
+) -> Result<ActivationOutcome, String> {
     use crate::sync::edit_clocks::{render_protocol, value_hash, ClockEntry, FILE_KEY};
     let guard = specs_policy_guard(repo_id);
     let _guard = guard.lock().unwrap();
     let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
     let root = repo_root(&repo)?;
+    let noop = || {
+        Ok(ActivationOutcome {
+            commit: None,
+            pushed: false,
+            note: None,
+        })
+    };
+    if fresh.is_some_and(|(expected, generation, _, _)| {
+        expected != root || lifecycle_generation(repo_id, &root) != generation
+    }) {
+        return noop();
+    }
     let state = db.get_shared_state(repo_id).map_err(|e| e.to_string())?;
     if !state.shared_mode || state.shared_role.as_deref() != Some("main") {
         return Err("only the owner of a shared repo activates the chronology".to_string());
-    }
-    let gate = chronology_gate(db, git, repo_id)?;
-    if gate.active {
-        return Err("the chronology protocol is already active".to_string());
-    }
-    if !gate.ready {
-        return Err(format!(
-            "not every participant is ready: {}",
-            gate.blockers.join("; ")
-        ));
     }
     let Some(structure) = get_repo_structure(db, Some(git), repo_id)? else {
         return Err("no trusted structure".to_string());
     };
     let dev = structure.main.dev_branch.clone();
+    if fresh.is_some_and(|(_, _, branch, _)| !same_branch(&dev, branch)) {
+        return noop();
+    }
+    if fresh.is_none() {
+        git_sync::fetch(git, &root, REMOTE).map_err(|e| e.to_string())?;
+    }
     let dev_ref = local_ref(&dev);
     let dev_tip = git_sync::rev_parse(git, &root, &dev_ref)?
         .ok_or_else(|| format!("the dev branch '{}' does not exist locally", dev))?;
+    let upstream = remote_ref(&dev);
+    let remote_tip = git_sync::rev_parse(git, &root, &upstream)?
+        .ok_or_else(|| format!("no freshly fetched tip for {dev}"))?;
+    if fresh.is_some_and(|(_, _, _, tip)| tip != remote_tip) {
+        return noop();
+    }
+    if protocol_active_in(git, &root, &[&dev_tip, &remote_tip])? {
+        if fresh.is_none()
+            && dev_tip != remote_tip
+            && protocol_blob(git, &root, &dev_tip)?.is_some()
+            && commits_are_ours(git, &root, &dev_tip, Some(&remote_tip), true, true)?
+        {
+            let pushed =
+                git_sync::push_refs(git, &root, REMOTE, &[(&dev_tip, &dev)]).is_ok_and(|r| {
+                    r.iter().any(|(b, o)| {
+                        b == &dev && matches!(o, PushOutcome::Pushed | PushOutcome::UpToDate)
+                    })
+                });
+            return Ok(ActivationOutcome {
+                commit: None,
+                pushed,
+                note: None,
+            });
+        }
+        return noop();
+    }
+    if dev_tip != remote_tip {
+        if fresh.is_some() {
+            return noop();
+        }
+        return Err(format!("{dev} has not converged with its fetched tip"));
+    }
+    let trusted_bytes = git_sync::show_file_capped(
+        git,
+        &root,
+        &remote_tip,
+        STRUCTURE_REL_PATH,
+        ss::MAX_STRUCTURE_BYTES,
+    )?
+    .ok_or("the fetched dev does not contain a shared structure")?;
+    let trusted = ss::parse_structure(&trusted_bytes)?;
+    ss::validate_structure(
+        &trusted,
+        repo.github_name
+            .as_deref()
+            .ok_or("the owner repository has no GitHub name")?,
+        &ss::AdminVerified::load(db),
+    )?;
+    if trusted.main != structure.main
+        || trusted.participants != structure.participants
+        || !db
+            .github_login()
+            .is_some_and(|l| ss::logins_equal(&l, &trusted.main.login))
+    {
+        return Err("the locally trusted owners or participants differ from fetched dev".into());
+    }
+    let blockers = version_blockers(git, &root, &remote_tip, &trusted, CHRONOLOGY_MIN_VERSION);
+    if !blockers.is_empty() {
+        if fresh.is_some() {
+            return noop();
+        }
+        return Err(format!(
+            "not every participant is ready: {}",
+            blockers.join("; ")
+        ));
+    }
 
     // Union the ledgers of every participant branch known locally — honest
     // pre-activation stamps survive the baseline wherever they were written.
     let mut refs = Vec::new();
     for p in &structure.participants {
+        if fresh.is_some() && git_sync::rev_parse(git, &root, &remote_ref(&p.branch))?.is_none() {
+            return noop();
+        }
         refs.extend([local_ref(&p.branch), remote_ref(&p.branch)]);
     }
-    let mut tips = existing_tips(git, &root, &refs)?;
+    let resolve = || {
+        refs.iter()
+            .map(|r| git_sync::rev_parse(git, &root, r))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let snapshot = resolve()?;
+    let mut tips: Vec<_> = snapshot
+        .iter()
+        .flatten()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     if !tips.contains(&dev_tip) {
         tips.push(dev_tip.clone());
     }
@@ -9115,8 +9295,23 @@ pub fn activate_chronology(
         SDH_COMMIT_EMAIL,
     )?
     .ok_or("activation produced no change")?;
+    if git_sync::rev_parse(git, &root, &upstream)?.as_deref() != Some(remote_tip.as_str())
+        || resolve()? != snapshot
+    {
+        return Err("a fetched tip changed while preparing the baseline; retry after sync".into());
+    }
     if !git_sync::transport::install_planned(git, &root, &dev, &dev_tip, &sha)? {
         return Err("dev changed while preparing the baseline; retry after sync".into());
+    }
+    let details = serde_json::json!({"kind": "chronology_activated", "sha": sha});
+    if let Err(e) = db.insert_sync_event(
+        Some(repo_id),
+        "project_sync",
+        &activated_at,
+        1,
+        Some(&details.to_string()),
+    ) {
+        eprintln!("[shared-sync] chronology activation event for {sha}: {e}");
     }
     let remote = git_sync::rev_parse(git, &root, &remote_ref(&dev))?;
     let pushed = commits_are_ours(git, &root, &sha, remote.as_deref(), true, true)?
@@ -15955,6 +16150,39 @@ mod tests {
         assert!(!version_gte("1.25.0", "garbage"));
     }
 
+    #[test]
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
+    fn only_a_fresh_owner_pass_activates_chronology_once() {
+        let fx = two_installs();
+        fx.enable_main();
+        let git = gb();
+        let pass = || run_phase_a(&fx.main_db, Some(&git), Some(fx.project_id));
+        let mut stale = pass();
+        for p in &mut stale.passes {
+            p.fetched = false;
+        }
+        stale.finish_with_activation(&fx.main_db, Some(&git));
+        assert!(fx.remote_file("dev", PROTOCOL_PATH).is_none());
+        let out = pass().finish_with_activation(&fx.main_db, Some(&git));
+        assert!(fx.remote_file("dev", PROTOCOL_PATH).is_some(), "{out:?}");
+        let activation = fx.remote_rev("dev").unwrap();
+        let out = activate_chronology(&fx.main_db, &git, fx.main_repo).unwrap();
+        assert!(out.commit.is_none());
+        assert_eq!(fx.remote_rev("dev").as_deref(), Some(activation.as_str()));
+        let count = fx
+            .main_db
+            .list_sync_events(100, 0)
+            .unwrap()
+            .into_iter()
+            .filter(|e| {
+                e.details
+                    .as_deref()
+                    .is_some_and(|d| d.contains("chronology_activated") && d.contains(&activation))
+            })
+            .count();
+        assert_eq!(count, 1);
+    }
+
     /// T-000266: the activation commit carries the protocol file and the
     /// baseline-stamped ledgers onto dev, and the gate blocks until every
     /// participant publishes a chronology-capable version.
@@ -16164,8 +16392,11 @@ mod tests {
         let gate = chronology_gate(&fx.main_db, &gb(), fx.main_repo).unwrap();
         assert!(gate.active, "activation visible through the refs");
         assert!(!gate.ready);
-        // A second activation refuses.
-        assert!(activate_chronology(&fx.main_db, &gb(), fx.main_repo).is_err());
+        // A second activation creates no new baseline.
+        assert!(activate_chronology(&fx.main_db, &gb(), fx.main_repo)
+            .unwrap()
+            .commit
+            .is_none());
 
         let out = fx.sync_main();
         let owner_marker = fx.remote_file("dev", PROTOCOL_PATH).unwrap();

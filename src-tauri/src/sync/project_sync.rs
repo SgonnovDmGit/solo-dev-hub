@@ -1636,7 +1636,7 @@ fn finish_shared(
             c.admin_checks.push(check.clone());
         }
     }
-    let out = shared.finish(db, git);
+    let out = shared.finish_with_activation(db, git);
     c.extend(out.issues);
     for name in out.committed {
         if !c.committed.contains(&name) {
