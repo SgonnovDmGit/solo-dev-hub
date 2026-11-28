@@ -764,6 +764,25 @@ fn is_excluded_file(path: &str) -> bool {
         && (path.ends_with(".approved") || path.ends_with(".conflict"))
 }
 
+/// Announcement markers travel in Git, but their authority is the reader
+/// and body revision, not the timestamp of an empty file. A PACT `.ack.md`
+/// is a document, not a marker. Paths here are Git's slash-separated names.
+fn uses_whole_file_clock(path: &str) -> bool {
+    let marker = path
+        .strip_prefix("docs/InOutBox/")
+        .and_then(|p| {
+            p.strip_prefix("inbox/")
+                .or_else(|| p.strip_prefix("outbox/"))
+        })
+        .and_then(|p| p.split_once('/'))
+        .and_then(|(_, entry)| entry.split_once('/'))
+        .is_some_and(|(dir, _)| dir.ends_with(".ack"));
+    !marker
+        && !path.starts_with(".sdh/")
+        && !is_excluded_file(path)
+        && kind_for_path(path).is_none()
+}
+
 // ---------------------------------------------------------------------------
 // Small git helpers
 // ---------------------------------------------------------------------------
@@ -1206,7 +1225,7 @@ fn stamp_whole_file_clocks(git: &GitBinary, root: &Path, pathspec: &[String]) {
         Err(_) => return,
     };
     for (rel, _untracked) in dirty {
-        if kind_for_path(&rel).is_some() || rel.starts_with(".sdh/") || is_excluded_file(&rel) {
+        if !uses_whole_file_clock(&rel) {
             continue;
         }
         let wt = read_worktree(root, &rel);
@@ -2090,7 +2109,7 @@ fn shared_plan_changes(
         // semantics, which the spec places outside LWW. `None` means no
         // stamp evidence and the positional arms below decide as before.
         let fclock: Option<crate::sync::edit_clocks::ClockEntry> =
-            if chronology && wt != br && kind_for_path(path).is_none() && !sole_writer(path) {
+            if chronology && wt != br && uses_whole_file_clock(path) && !sole_writer(path) {
                 let (union, udiags) = union_clock_for(git, root, &ctx, path);
                 clock_diags.extend(udiags);
                 match union.get(crate::sync::edit_clocks::FILE_KEY).cloned() {
@@ -5748,8 +5767,8 @@ fn remote_re_adds(
         if git_sync::blob_sha_at(git, root, merged, &path)?.is_some() {
             continue;
         }
-        let clocked =
-            *active.get_or_insert_with(|| protocol_active_in(git, root, &[merged, remote]));
+        let clocked = uses_whole_file_clock(&path)
+            && *active.get_or_insert_with(|| protocol_active_in(git, root, &[merged, remote]));
         let touched = match clocked
             .then(|| clock_verdict_for_adopt(git, root, merged, remote, &path))
             .flatten()
@@ -8497,7 +8516,7 @@ pub fn activate_chronology(
     let file_spec = shared_pathspec(Role::Main, &activation_login, own_share_specs(db, repo_id));
     if let Ok(dev_files) = ls_tree(git, &root, &dev_ref, &file_spec) {
         for rel in dev_files.keys() {
-            if kind_for_path(rel).is_some() || rel.starts_with(".sdh/") || is_excluded_file(rel) {
+            if !uses_whole_file_clock(rel) {
                 continue;
             }
             let clock_rel = format!("{}/{}", CLOCKS_DIR, ledger_file_name(rel));
@@ -14749,11 +14768,19 @@ mod tests {
         );
         // A brand-new untracked artifact stamps live with its content hash.
         write(d, rel, "the request body");
+        let ack = "docs/InOutBox/inbox/x/ANNOUNCE-001_test.md.ack/reader";
+        write(d, ack, "");
         stamp_whole_file_clocks(&gb(), d, &spec);
         let json = std::fs::read_to_string(d.join(&clock_rel)).expect("artifact ledger written");
         let l = crate::sync::edit_clocks::ClockLedger::parse(json.as_bytes(), &clock_rel).unwrap();
         use crate::sync::edit_clocks::{value_hash, FILE_KEY};
         let e = l.get(FILE_KEY).expect("file key present");
+        assert!(
+            !d.join(crate::sync::edit_clocks::CLOCKS_DIR)
+                .join(crate::sync::edit_clocks::ledger_file_name(ack))
+                .exists(),
+            "an acknowledgement is transported, not UTC-stamped"
+        );
         assert!(!e.del);
         assert_eq!(e.h, value_hash("the request body".as_bytes()));
         let t_add = e.t;
@@ -15235,6 +15262,9 @@ mod tests {
             &todo(&["T-000001", "T-000002"]),
         );
         // T-000273 artifact baseline coverage: two whole-file artifacts.
+        let ack = "docs/InOutBox/outbox/helper/ANNOUNCE-001_test.md.ack/helper";
+        write(&fx.main_dir, ack, "");
+        g(&fx.main_dir, &["add", "-f", ack]);
         // The first has no ledger at all — activation must baseline-stamp it.
         write(
             &fx.main_dir,
@@ -15286,6 +15316,19 @@ mod tests {
         assert!(out.commit.is_some());
         // The protocol file rides dev now.
         let protocol = g(&fx.main_dir, &["show", "dev:.sdh/protocol.json"]);
+        let ack_clock = format!(
+            "{}/{}",
+            crate::sync::edit_clocks::CLOCKS_DIR,
+            crate::sync::edit_clocks::ledger_file_name(ack)
+        );
+        assert!(git_sync::blob_sha_at(&gb(), &fx.main_dir, "dev", ack)
+            .unwrap()
+            .is_some());
+        assert!(
+            git_sync::blob_sha_at(&gb(), &fx.main_dir, "dev", &ack_clock)
+                .unwrap()
+                .is_none()
+        );
         assert!(protocol.contains("\"chronology\""), "{}", protocol);
         assert!(protocol.contains("baseline_commit"), "{}", protocol);
         // The ledger of docs/todo.md carries a baseline stamp of its rows.
@@ -15507,6 +15550,7 @@ mod tests {
         g(d, &["init", "-q"]);
         g(d, &["symbolic-ref", "HEAD", "refs/heads/dev"]);
         configure(d);
+        legacy_ack_clock(d, "docs/InOutBox/inbox/ms/A.md.ack/helper", true);
         write(d, "docs/InOutBox/inbox/ms/A.md", "v2\n");
         write(d, "docs/InOutBox/inbox/ms/A.md.ack/helper", "");
         g(d, &["add", "-A"]);
@@ -15548,6 +15592,7 @@ mod tests {
         g(d, &["init", "-q"]);
         g(d, &["symbolic-ref", "HEAD", "refs/heads/dev"]);
         configure(d);
+        legacy_ack_clock(d, "docs/InOutBox/inbox/ms/A.md.ack/helper", false);
         write(d, "docs/InOutBox/inbox/ms/A.md", "v2\n");
         write(d, "docs/InOutBox/inbox/ms/A.md.ack/helper", "");
         g(d, &["add", "-A"]);
@@ -15611,8 +15656,9 @@ mod tests {
         g(d, &["symbolic-ref", "HEAD", "refs/heads/dev"]);
         configure(d);
         let rel = "docs/InOutBox/inbox/ms/ANNOUNCE-001_x.md.ack/helper";
+        legacy_ack_clock(d, rel, saw_deletion);
         write(d, rel, "");
-        g(d, &["add", rel]);
+        g(d, &["add", rel, ".sdh"]);
         g(d, &["commit", "-q", "-m", "v1 ack"]);
         if saw_deletion {
             // The reset is an ancestor of HEAD: dev deleted the file before
@@ -15637,6 +15683,39 @@ mod tests {
         } else {
             Some(g(d, &["show", &format!("other:{}", rel)]))
         }
+    }
+
+    /// A v1.25.0 writer can leave file-level evidence for an ack. Exercise
+    /// the actual active protocol and an entry contradicting revision history.
+    fn legacy_ack_clock(d: &Path, path: &str, deleted: bool) {
+        use crate::sync::edit_clocks::{
+            ledger_file_name, render_protocol, value_hash, ClockEntry, ClockLedger, CLOCKS_DIR,
+            FILE_KEY,
+        };
+        write(
+            d,
+            ".sdh/protocol.json",
+            &render_protocol("2026-11-27T00:00:00Z", "abc"),
+        );
+        let mut ledger = ClockLedger::new(path);
+        ledger.stamp(
+            FILE_KEY,
+            ClockEntry {
+                t: 100,
+                src: "legacy".into(),
+                del: deleted,
+                h: if deleted {
+                    String::new()
+                } else {
+                    value_hash(b"")
+                },
+            },
+        );
+        write(
+            d,
+            &format!("{CLOCKS_DIR}/{}", ledger_file_name(path)),
+            &ledger.serialize().unwrap(),
+        );
     }
 
     #[test]
