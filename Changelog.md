@@ -5,6 +5,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 ## [Unreleased]
 
 ### Fixed
+- When Git calls the shared-file driver during merge, rebase or cherry-pick, the driver reads edit clocks from the commits that supplied the file. If it cannot identify the inputs or read the required clocks, it reports the reason and leaves its output file unchanged instead of silently using legacy rules (T-000277).
 - After chronology activation, reopening a task or deliberately restoring earlier file content is no longer mistaken for a stale copy just because its bytes match Git's merge base. A truly stale incoming snapshot is still held back before fast-forward (T-000276).
 - Shared repositories receive the owner's chronology protocol together with the edit clocks. Activation preserves matching stamps found only on a participant branch. A corrupt or unsupported protocol now blocks the sync instead of silently switching merge rules (T-000275).
 

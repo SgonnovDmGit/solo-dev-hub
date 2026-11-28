@@ -12,7 +12,7 @@
 #![allow(dead_code)]
 
 use crate::git_ops::GitBinary;
-use crate::git_sync::{config_get, config_set};
+use crate::git_sync::{config_get, config_set, rev_parse, unique_commit_prefix};
 use crate::sync::edit_clocks::ClockLedger;
 use crate::sync::merge_by_id::{kind_for_path, merge_shared_bytes};
 use crate::sync::shared::merge_shared_with_history;
@@ -33,28 +33,31 @@ const FLAG_CLOCKS: &str = "--merge-driver-clocks";
 /// process exit code. A malformed call (flag without four paths) is a
 /// driver call that failed: 1.
 pub fn run_from_args(args: &[String]) -> Option<i32> {
-    if let Some(pos) = args.iter().position(|a| a == FLAG_CLOCKS) {
-        let rest = &args[pos + 1..];
-        if rest.len() < 4 {
-            return Some(1);
-        }
-        return Some(match run_clocks(&rest[1], &rest[2]) {
-            Ok(()) => 0,
-            Err(_) => 1,
-        });
-    }
-    let (pos, flat) = match args.iter().position(|a| a == FLAG_FLAT) {
-        Some(p) => (p, true),
-        None => (args.iter().position(|a| a == FLAG)?, false),
-    };
-    let rest = &args[pos + 1..];
-    if rest.len() < 4 {
+    let pos = args
+        .iter()
+        .position(|s| matches!(s.as_str(), FLAG | FLAG_FLAT | FLAG_CLOCKS))?;
+    let flag = &args[pos];
+    let [o, a, b, path, labels @ ..] = &args[pos + 1..] else {
+        eprintln!("sdh: {flag}: expected base, ours, theirs and repository path");
         return Some(1);
-    }
-    let (o, a, b, p) = (&rest[0], &rest[1], &rest[2], &rest[3]);
-    Some(match run(o, a, b, p, flat) {
+    };
+    let result = if flag == FLAG_CLOCKS {
+        run_clocks(a, b)
+    } else {
+        run(o, a, b, path, flag == FLAG_FLAT, labels)
+    };
+    Some(match result {
         Ok(()) => 0,
-        Err(_) => 1,
+        Err(reason) => {
+            eprintln!("sdh: {flag}: {path}: {reason}");
+            // Git may carry a normal inner conflict into its virtual base.
+            // An unreadable base is a driver error, not a conflict result.
+            if flag == FLAG_FLAT {
+                129
+            } else {
+                1
+            }
+        }
     })
 }
 
@@ -83,70 +86,90 @@ fn write_over(target: &str, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// The single remote commit git is merging into HEAD, or `None` — git
-/// exposes it as `GITHEAD_<oid>=<name>` environment variables while the
-/// merge strategy runs (`MERGE_HEAD` is not written yet at driver time).
-/// Exactly one valid oid that differs from HEAD counts; zero (rebase,
-/// cherry-pick, a manual invocation) or several (octopus) mean "no
-/// provenance" and the caller falls back to the flat merge.
-fn remote_merge_oid(git: &GitBinary, root: &Path) -> Option<String> {
-    let head = crate::git_sync::rev_parse(git, root, "HEAD")
-        .ok()
-        .flatten()?;
-    pick_remote_oid(&head, std::env::vars())
+/// Rebase and cherry-pick set neither MERGE_HEAD nor GITHEAD at driver time.
+/// The sequencer does pass matching %S/%Y labels. Treat only the object id
+/// as data; never pass a commit subject (or a revision expression) to git.
+fn labelled_commit<'a>(head: &str, labels: &'a [String]) -> Option<&'a str> {
+    let [base, ours, theirs] = labels else {
+        return None;
+    };
+    if ours != "HEAD" && ours != head {
+        return None;
+    }
+    if let Some((id, _)) = theirs.split_once(" (") {
+        return (base.strip_prefix("parent of ") == Some(theirs) && theirs.ends_with(')'))
+            .then_some(id);
+    }
+    // `git merge-tree --write-tree HEAD <pinned oid>` has no sequencer env.
+    (theirs.len() == head.len() && theirs.bytes().all(|b| b.is_ascii_hexdigit())).then_some(theirs)
 }
 
-/// The env-scan half of `remote_merge_oid`, pure for tests: among
-/// `GITHEAD_<oid>` keys exactly one valid, non-HEAD oid may stand.
-fn pick_remote_oid(head: &str, vars: impl IntoIterator<Item = (String, String)>) -> Option<String> {
-    let mut oids: Vec<String> = vars
-        .into_iter()
-        .filter_map(|(k, _)| k.strip_prefix("GITHEAD_").map(str::to_owned))
-        .filter(|s| s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit()))
-        .filter(|s| !s.eq_ignore_ascii_case(head))
-        .collect();
-    oids.dedup();
-    (oids.len() == 1).then(|| oids.remove(0))
-}
-
-fn run(o: &str, a: &str, b: &str, p: &str, flat: bool) -> Result<(), String> {
+fn run(o: &str, a: &str, b: &str, p: &str, flat: bool, labels: &[String]) -> Result<(), String> {
     let kind = kind_for_path(p).ok_or_else(|| format!("not a shared file: {}", p))?;
     let base = std::fs::read(o).map_err(|e| format!("read {}: {}", o, e))?;
     let ours = std::fs::read(a).map_err(|e| format!("read {}: {}", a, e))?;
     let theirs = std::fs::read(b).map_err(|e| format!("read {}: {}", b, e))?;
-    // T-000260: with exactly one real remote commit visible, merge with the
-    // file histories and the ancestor timeline behind the merge-base —
-    // versioned headers and stale-remote bytes then resolve by provenance,
-    // not by the flat last-writer rule. Every gap in that chain (no
-    // GITHEAD_*, no merge-base, missing history) degrades to the flat
-    // merge, never to a refusal.
-    let merged = if flat {
-        None
-    } else {
-        let git = GitBinary(PathBuf::from("git"));
-        let root = std::env::current_dir().map_err(|e| e.to_string())?;
-        if let Some(oid) = remote_merge_oid(&git, &root) {
-            // T-000267/D1a: once the chronology protocol rides either
-            // input ref, every tie of this merge resolves by the union
-            // ledger's UTC stamps — position never decides again.
-            if crate::sync::shared::protocol_active_in(&git, &root, &["HEAD", &oid])? {
-                let (text, diags) = crate::sync::shared::merge_shared_with_history_clocked(
-                    &git, &root, p, &base, &ours, &theirs, &oid,
-                )?;
-                for d in diags {
-                    eprintln!("sdh-clock[{}]: {}", p, d);
-                }
-                Some(text)
-            } else {
-                merge_shared_with_history(&git, &root, p, &base, &ours, &theirs, &oid).ok()
+    let git = GitBinary(PathBuf::from("git"));
+    let root = std::env::current_dir().map_err(|e| e.to_string())?;
+    let head = rev_parse(&git, &root, "HEAD")?.ok_or("cannot identify local input commit")?;
+    let mut remotes = Vec::new();
+    for (key, _) in std::env::vars_os() {
+        if let Some(id) = key.to_str().and_then(|s| s.strip_prefix("GITHEAD_")) {
+            if id.len() != head.len() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("invalid incoming commit id in GITHEAD".into());
             }
-        } else {
-            None
+            if !id.eq_ignore_ascii_case(&head) {
+                remotes.push(id.to_ascii_lowercase());
+            }
         }
-    };
-    let merged = match merged {
-        Some(m) => m,
-        None => merge_shared_bytes(kind, &base, &ours, &theirs).map_err(|e| e.to_string())?,
+    }
+    let has_merge_env = !remotes.is_empty();
+    if !flat {
+        if let Some(label) = labelled_commit(&head, labels) {
+            let id = unique_commit_prefix(&git, &root, label)?;
+            if !remotes.is_empty() && !remotes.contains(&id) {
+                return Err("incoming label disagrees with GITHEAD".into());
+            }
+            if remotes.is_empty() {
+                remotes.push(id);
+            }
+        }
+    }
+    if remotes.is_empty() {
+        return Err(
+            "cannot identify incoming commit; cannot establish edit clocks or prove pre-activation"
+                .into(),
+        );
+    }
+    let refs: Vec<_> = std::iter::once(head.as_str())
+        .chain(remotes.iter().map(String::as_str))
+        .collect();
+    let active = crate::sync::shared::protocol_active_in(&git, &root, &refs)?;
+    if flat && (active || !crate::sync::shared::legacy_virtual_base(&git, &root, &refs)?) {
+        return Err("recursive virtual base has no verifiable edit clocks".into());
+    }
+    let merged = if active {
+        let [oid] = remotes.as_slice() else {
+            return Err("multiple incoming commits; cannot bind edit clocks".into());
+        };
+        let (text, diags) = crate::sync::shared::merge_shared_with_history_clocked(
+            &git, &root, p, &base, &ours, &theirs, &head, oid,
+        )?;
+        for d in diags {
+            eprintln!("sdh-clock[{p}]: {d}");
+        }
+        text
+    } else {
+        let historical = match remotes.as_slice() {
+            [oid] if !flat && has_merge_env => {
+                merge_shared_with_history(&git, &root, p, &base, &ours, &theirs, oid).ok()
+            }
+            _ => None,
+        };
+        match historical {
+            Some(text) => text,
+            None => merge_shared_bytes(kind, &base, &ours, &theirs).map_err(|e| e.to_string())?,
+        }
     };
     write_over(a, merged.as_bytes())
 }
@@ -165,7 +188,7 @@ pub(crate) fn resolve_exe(appimage: Option<&str>, current_exe: &Path) -> String 
 
 /// The `merge.sdh.driver` value for an executable path.
 pub(crate) fn driver_command(exe: &str) -> String {
-    format!("\"{}\" {} %O %A %B %P", exe, FLAG)
+    format!("\"{}\" {} %O %A %B %P %S %X %Y", exe, FLAG)
 }
 
 /// The `merge.sdhflat.driver` value — the same executable with the flat
@@ -263,27 +286,6 @@ mod tests {
     }
 
     #[test]
-    fn success_writes_result_over_a() {
-        let dir = TempDir::new().unwrap();
-        let ours = BASE.replace("one", "one ours");
-        let theirs = BASE.replace("two", "два theirs");
-        let (o, a, b) = setup(&dir, BASE.as_bytes(), ours.as_bytes(), theirs.as_bytes());
-        let code = run_from_args(&args(&[
-            "app.exe",
-            "--merge-driver",
-            &o,
-            &a,
-            &b,
-            "docs/todo.md",
-        ]));
-        assert_eq!(code, Some(0));
-        let res = fs::read_to_string(&a).unwrap();
-        assert!(res.contains("one ours") && res.contains("два theirs"));
-        // no temp file left behind
-        assert!(!PathBuf::from(format!("{}.sdh-merge.tmp", a)).exists());
-    }
-
-    #[test]
     fn unknown_kind_fails_and_leaves_a_untouched() {
         let dir = TempDir::new().unwrap();
         let ours = BASE.replace("one", "one ours");
@@ -298,28 +300,6 @@ mod tests {
         ]));
         assert_eq!(code, Some(1));
         assert_eq!(fs::read_to_string(&a).unwrap(), ours);
-    }
-
-    #[test]
-    fn non_utf8_fails_and_leaves_a_untouched() {
-        let dir = TempDir::new().unwrap();
-        let bad: &[u8] = &[b'-', b' ', 0xff, 0xfe, b'\n'];
-        let (o, a, b) = setup(
-            &dir,
-            BASE.as_bytes(),
-            bad,
-            BASE.replace("two", "2").as_bytes(),
-        );
-        let code = run_from_args(&args(&[
-            "app.exe",
-            "--merge-driver",
-            &o,
-            &a,
-            &b,
-            "docs/todo.md",
-        ]));
-        assert_eq!(code, Some(1));
-        assert_eq!(fs::read(&a).unwrap(), bad);
     }
 
     #[test]
@@ -369,7 +349,7 @@ mod tests {
     fn driver_command_is_quoted() {
         assert_eq!(
             driver_command("C:/Program Files/App/app.exe"),
-            "\"C:/Program Files/App/app.exe\" --merge-driver %O %A %B %P"
+            "\"C:/Program Files/App/app.exe\" --merge-driver %O %A %B %P %S %X %Y"
         );
     }
 
@@ -435,85 +415,18 @@ mod tests {
     }
 
     #[test]
-    fn flat_flag_merges_without_history_or_env() {
-        let dir = TempDir::new().unwrap();
-        let ours = BASE.replace("one", "one ours");
-        let theirs = BASE.replace("two", "два theirs");
-        let (o, a, b) = setup(&dir, BASE.as_bytes(), ours.as_bytes(), theirs.as_bytes());
-        let code = run_from_args(&args(&[
-            "app.exe",
-            "--merge-driver-flat",
-            &o,
-            &a,
-            &b,
-            "docs/todo.md",
-        ]));
-        assert_eq!(code, Some(0));
-        let res = fs::read_to_string(&a).unwrap();
-        assert!(res.contains("one ours") && res.contains("два theirs"));
-    }
-
-    #[test]
-    fn remote_oid_detection_accepts_exactly_one_valid_non_head_oid() {
-        let head = "a".repeat(40);
-        let remote = "b".repeat(40);
-        let other = "c".repeat(40);
-        let env = |pairs: &[(&str, &str)]| {
-            pairs
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect::<Vec<_>>()
-        };
-        // One valid remote oid → provenance.
-        assert_eq!(
-            pick_remote_oid(&head, env(&[(&format!("GITHEAD_{}", remote), "dev")])),
-            Some(remote.clone())
-        );
-        // Absent (rebase, cherry-pick, a manual call) → flat.
-        assert_eq!(pick_remote_oid(&head, env(&[])), None);
-        assert_eq!(pick_remote_oid(&head, env(&[("GITHEAD_", "x")])), None);
-        // Several (octopus) → flat.
-        assert_eq!(
-            pick_remote_oid(
-                &head,
-                env(&[
-                    (&format!("GITHEAD_{}", remote), "dev"),
-                    (&format!("GITHEAD_{}", other), "next"),
-                ])
-            ),
-            None
-        );
-        // HEAD's own oid does not count; and a non-hex suffix is not an oid.
-        assert_eq!(
-            pick_remote_oid(
-                &head,
-                env(&[
-                    (&format!("GITHEAD_{}", head), "ours"),
-                    ("GITHEAD_short", "s"),
-                    ("GITHEAD_zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", "x"),
-                ])
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn a_driver_call_without_githead_env_falls_back_to_flat() {
-        // No GITHEAD_* in this process's env (the test harness exports
-        // none): the ordinary flag must still merge, just without
-        // provenance.
-        let dir = TempDir::new().unwrap();
-        let ours = BASE.replace("one", "one ours");
-        let (o, a, b) = setup(&dir, BASE.as_bytes(), ours.as_bytes(), BASE.as_bytes());
-        let code = run_from_args(&args(&[
-            "app.exe",
-            "--merge-driver",
-            &o,
-            &a,
-            &b,
-            "docs/todo.md",
-        ]));
-        assert_eq!(code, Some(0));
-        assert!(fs::read_to_string(&a).unwrap().contains("one ours"));
+    fn sequencer_labels_must_name_the_same_pick_and_its_parent() {
+        let labels = args(&[
+            "parent of 15aa0cd (title with spaces)",
+            "HEAD",
+            "15aa0cd (title with spaces)",
+        ]);
+        assert_eq!(labelled_commit("unused", &labels), Some("15aa0cd"));
+        let mut different = labels.clone();
+        different[0] = "parent of 99bb001 (something else)".into();
+        assert_eq!(labelled_commit("unused", &different), None);
+        different = labels;
+        different[1] = "Temporary merge branch 1".into();
+        assert_eq!(labelled_commit("unused", &different), None);
     }
 }

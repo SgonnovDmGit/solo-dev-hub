@@ -21,7 +21,7 @@ fn content(node: Option<&(String, String)>) -> Option<FileContent> {
     })
 }
 
-fn read_ledger(
+pub(super) fn read_ledger(
     git: &GitBinary,
     root: &Path,
     node: Option<&(String, String)>,

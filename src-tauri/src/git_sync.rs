@@ -619,6 +619,32 @@ pub fn rev_parse(git: &GitBinary, repo: &Path, rev: &str) -> Result<Option<Strin
     Err(failure("rev-parse", &out))
 }
 
+/// Resolve a sequencer label by object identity only, never as a ref name.
+pub(crate) fn unique_commit_prefix(
+    git: &GitBinary,
+    repo: &Path,
+    prefix: &str,
+) -> Result<String, String> {
+    if !(4..=64).contains(&prefix.len()) || !prefix.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err("incoming label has no commit id".into());
+    }
+    let out = run_ok(
+        git,
+        repo,
+        &["rev-parse", &format!("--disambiguate={prefix}")],
+    )?;
+    let ids = stdout_text(&out);
+    let mut lines = ids.lines();
+    let id = lines
+        .next()
+        .filter(|_| lines.next().is_none())
+        .ok_or_else(|| format!("unknown or ambiguous incoming object {prefix}"))?;
+    if rev_parse(git, repo, id)?.as_deref() != Some(id) {
+        return Err(format!("incoming object {id} is not a commit"));
+    }
+    Ok(id.to_owned())
+}
+
 pub fn merge_base(
     git: &GitBinary,
     repo: &Path,

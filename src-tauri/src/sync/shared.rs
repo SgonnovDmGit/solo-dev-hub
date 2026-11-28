@@ -1741,21 +1741,51 @@ pub(crate) fn merge_shared_with_history_clocked(
     base: &[u8],
     ours: &[u8],
     theirs: &[u8],
+    ours_rev: &str,
     theirs_rev: &str,
 ) -> Result<(String, Vec<String>), String> {
-    use crate::sync::edit_clocks::{ledger_file_name, ClockLedger, CLOCKS_DIR};
+    use crate::sync::edit_clocks::{ledger_file_name, CLOCKS_DIR, FORMAT_VERSION, MAX_ENTRIES};
     let kind = kind_for_path(path).ok_or_else(|| format!("not a shared file: {}", path))?;
+    let clock_rel = format!("{}/{}", CLOCKS_DIR, ledger_file_name(path));
+    let side = |rev: &str, input: &[u8]| {
+        let tree = ls_tree_with_modes(git, root, rev, &[path.into(), clock_rel.clone()])?;
+        let (mode, sha) = tree
+            .get(path)
+            .ok_or_else(|| format!("{rev}:{path}: input blob missing"))?;
+        if !matches!(mode.as_str(), "100644" | "100755") {
+            return Err(format!("{rev}:{path}: not a regular input file"));
+        }
+        if cat_blob(git, root, sha)? != input {
+            return Err(format!(
+                "{rev}:{path}: driver input differs from committed bytes"
+            ));
+        }
+        let ledger = shortcuts::read_ledger(git, root, tree.get(&clock_rel), &clock_rel)
+            .map_err(|e| format!("{rev}:{clock_rel}: {e}"))?
+            .ok_or_else(|| format!("{rev}:{clock_rel}: missing edit clocks for {path}"))?;
+        if ledger.file != path || ledger.format != FORMAT_VERSION {
+            return Err(format!(
+                "{rev}:{clock_rel}: wrong ledger path or unsupported format"
+            ));
+        }
+        Ok(ledger)
+    };
+    let union = side(ours_rev, ours)?.merge(&side(theirs_rev, theirs)?);
+    if union.entries.len() > MAX_ENTRIES {
+        return Err(format!(
+            "{clock_rel}: combined ledger exceeds {MAX_ENTRIES} entries"
+        ));
+    }
+    union.serialize()?; // The ledger accompanying this merge must also fit on disk.
     let text = |v: &[u8]| -> Result<String, String> {
         String::from_utf8(normalize(v.to_vec())).map_err(|e| e.to_string())
     };
     let (base, ours, theirs) = (text(base)?, text(ours)?, text(theirs)?);
-    let ours_hist = blobs_in_history(git, root, "HEAD", path);
+    let ours_hist = blobs_in_history(git, root, ours_rev, path);
     let theirs_hist = blobs_in_history(git, root, theirs_rev, path);
     let (versions, os, ts) = history_versions(git, root, &ours_hist, &theirs_hist)
         .unwrap_or_else(|| (Vec::new(), Vec::new(), Vec::new()));
-    let merge_base = git_sync::merge_base(git, root, "HEAD", theirs_rev)
-        .ok()
-        .flatten();
+    let merge_base = git_sync::merge_base(git, root, ours_rev, theirs_rev)?;
     let ancestors = merge_base
         .as_ref()
         .map(|mb| ancestor_states(git, root, mb, path))
@@ -1765,32 +1795,7 @@ pub(crate) fn merge_shared_with_history_clocked(
         .and_then(|mb| git_sync::blob_sha_at(git, root, mb, path).ok().flatten())
         .and_then(|sha| cat_blob(git, root, &sha).ok())
         .and_then(|v| String::from_utf8(normalize(v)).ok());
-    // The union ledger of the two merging sides — HEAD's copy and the merging
-    // ref's. A corrupt side degrades to empty with a diagnostic; entries are
-    // never dropped silently.
-    let clock_rel = format!("{}/{}", CLOCKS_DIR, ledger_file_name(path));
-    let mut diags: Vec<String> = Vec::new();
-    let mut side = |rev: &str| -> ClockLedger {
-        let bytes = git_sync::blob_sha_at(git, root, rev, &clock_rel)
-            .ok()
-            .flatten()
-            .and_then(|sha| cat_blob(git, root, &sha).ok());
-        match bytes {
-            Some(b) if !b.is_empty() => match ClockLedger::parse(&b, &clock_rel) {
-                Ok(l) => l,
-                Err(e) => {
-                    diags.push(format!(
-                        "{}: corrupt clock ledger at {} ({}); resolving without its stamps",
-                        path, rev, e
-                    ));
-                    ClockLedger::new(path)
-                }
-            },
-            _ => ClockLedger::new(path),
-        }
-    };
-    let union = side("HEAD").merge(&side(theirs_rev));
-    let (merged, mdiags) = merge_shared_file_clocked(
+    merge_shared_file_clocked(
         kind,
         &base,
         ancestry.as_deref(),
@@ -1802,9 +1807,7 @@ pub(crate) fn merge_shared_with_history_clocked(
         &theirs,
         &union,
     )
-    .map_err(|e| e.to_string())?;
-    diags.extend(mdiags);
-    Ok((merged, diags))
+    .map_err(|e| e.to_string())
 }
 
 /// What to do with one file of the target branch.
@@ -1955,6 +1958,19 @@ pub(crate) fn protocol_active_in(
         active |= protocol_blob(git, root, rev)?.is_some();
     }
     Ok(active)
+}
+
+/// Inner driver inputs are synthetic: even if neither outer tip has a
+/// marker, a common ancestor can carry one. Only use legacy rules when the
+/// reachable history of those inputs has never touched the protocol.
+pub(crate) fn legacy_virtual_base(
+    git: &GitBinary,
+    root: &Path,
+    refs: &[&str],
+) -> Result<bool, String> {
+    let mut args = vec!["log", "-1", "--format=%H", "--full-history"];
+    args.extend_from_slice(refs);
+    Ok(git_bytes(git, root, &args, &[PROTOCOL_PATH.into()])?.is_empty())
 }
 
 /// Branches may not have been created locally yet. Only optional refs get
@@ -5868,6 +5884,9 @@ fn merge_result_is_ours(git: &GitBinary, root: &Path, remote: &str, login: &str)
     }
     let Ok(out) = spawn_cmd(&git.0)
         .args(["merge-tree", "--write-tree", "HEAD", remote])
+        // merge-tree does not export the outer input to its inner drivers.
+        // Both callers supply the pinned post-fetch oid.
+        .env(format!("GITHEAD_{remote}"), remote)
         .current_dir(root)
         .output()
     else {
@@ -16041,6 +16060,7 @@ mod tests {
             base.as_bytes(),
             ours.as_bytes(),
             theirs.as_bytes(),
+            "HEAD",
             "other",
         )
         .unwrap();
