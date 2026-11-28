@@ -202,25 +202,27 @@ pub fn remove_unknown_skill_marker(
     repo_id: i64,
     file_name: &str,
 ) -> Result<(), String> {
-    // The name is a file name, never a path: anything else is rejected before
-    // it can reach the filesystem.
-    let valid = file_name.ends_with(&format!(".md{}", APPROVED_SUFFIX))
-        && !file_name.contains('/')
-        && !file_name.contains('\\')
-        && !file_name.contains("..")
-        && file_name.len() > ".md".len() + APPROVED_SUFFIX.len();
-    if !valid {
-        return Err(format!("not a marker file name: {file_name}"));
-    }
+    use std::path::Component;
     let name = file_name
         .strip_suffix(APPROVED_SUFFIX)
         .and_then(|stem| stem.strip_suffix(".md"))
-        .unwrap_or_default()
-        .to_string();
+        .filter(|name| !matches!(*name, "" | "." | ".."))
+        .filter(|_| !file_name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*']))
+        .filter(|_| !file_name.chars().any(char::is_control))
+        .filter(|_| {
+            let mut parts = Path::new(file_name).components();
+            matches!(parts.next(), Some(Component::Normal(p)) if p == file_name)
+                && parts.next().is_none()
+        })
+        .ok_or_else(|| format!("not a marker file name: {file_name}"))?;
+    #[cfg(windows)]
+    if is_windows_device_name(name) {
+        return Err(format!("not a marker file name: {file_name}"));
+    }
 
     let _guard = rules_guard();
     let known = list_skill_templates(db)?;
-    if known.iter().any(|(skill, _)| skill == &name) {
+    if known.iter().any(|(skill, _)| skill == name) {
         return Err(ERR_MARKER_RULE_KNOWN.to_string());
     }
     let repo = db
@@ -230,11 +232,49 @@ pub fn remove_unknown_skill_marker(
         .local_path
         .as_deref()
         .ok_or_else(|| format!("repo {repo_id} has no local path"))?;
-    let marker = Path::new(path)
-        .join("docs")
-        .join("sdh_skills")
-        .join(file_name);
+    let dir = Path::new(path).join("docs").join("sdh_skills");
+    let marker = dir.join(file_name);
+    match fs::symlink_metadata(&marker) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err(format!("{}: not a regular marker", marker.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{}: {e}", marker.display())),
+    }
+    // Filesystem identity, not spelling: case-insensitive volumes and
+    // Windows short-name aliases can resolve to a known rule's marker.
+    let identity =
+        same_file::Handle::from_path(&marker).map_err(|e| format!("{}: {e}", marker.display()))?;
+    for (skill, _) in &known {
+        let live = dir.join(format!("{skill}.md{APPROVED_SUFFIX}"));
+        match same_file::Handle::from_path(&live) {
+            Ok(handle) if handle == identity => return Err(ERR_MARKER_RULE_KNOWN.to_string()),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", live.display())),
+        }
+    }
+    drop(identity);
     remove_if_present(&marker).map_err(|e| format!("{}: {e}", marker.display()))
+}
+
+#[cfg(windows)]
+fn is_windows_device_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|n| {
+                matches!(
+                    n,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
 }
 
 /// Whether `<dir>/<name>.md.approved` exists.
@@ -2476,6 +2516,8 @@ mod tests {
             "..\\x.md.approved",
             "a/b.md.approved",
             ".md.approved",
+            "C:sdh-ghost.md.approved",
+            "sdh-alpha.md.approved:stream.md.approved",
         ] {
             assert!(
                 remove_unknown_skill_marker(&db, repo.id, bad).is_err(),
@@ -2488,6 +2530,29 @@ mod tests {
         // second click, or a pass that cleared it first, is not an error.
         remove_unknown_skill_marker(&db, repo.id, "sdh-ghost.md.approved").unwrap();
         let _ = skills;
+    }
+
+    #[test]
+    fn test_remove_unknown_skill_marker_refuses_a_filesystem_alias() {
+        let db = db_with_skill();
+        let tmp = TempDir::new().unwrap();
+        let (repo, skills) = rendered_repo(&db, &tmp, "a");
+        hand_back(&skills, "sdh-alpha", "ALPHA REVISED", "");
+        let live = skills.join("sdh-alpha.md.approved");
+        let alias = skills.join("sdh-alias.md.approved");
+        fs::hard_link(&live, &alias).unwrap();
+        assert_eq!(
+            remove_unknown_skill_marker(&db, repo.id, "sdh-alias.md.approved").unwrap_err(),
+            ERR_MARKER_RULE_KNOWN,
+        );
+        assert!(live.exists() && alias.exists());
+        #[cfg(windows)]
+        if skills.join("SDH-ALPHA.md.approved").exists() {
+            assert_eq!(
+                remove_unknown_skill_marker(&db, repo.id, "SDH-ALPHA.md.approved").unwrap_err(),
+                ERR_MARKER_RULE_KNOWN,
+            );
+        }
     }
 
     // ── T-000174: the collection leaves a history behind ─────────────────────

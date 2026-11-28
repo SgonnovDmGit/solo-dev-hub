@@ -39,6 +39,7 @@ aes-gcm = "0.10"
 sha2 = "0.10"
 base64 = "0.22"
 tempfile = "3"
+same-file = "1"
 
 # Linux: Secret Service over D-Bus (GNOME Keyring / KWallet). Needs libdbus-1-dev to build.
 # Cargo unifies features per target, so Windows builds still pull only windows-native.

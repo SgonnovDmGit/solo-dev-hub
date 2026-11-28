@@ -5,6 +5,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 ## [Unreleased]
 
 ### Fixed
+- Removing an unknown approval marker rejects paths and filesystem aliases of a live rule's marker. The neighboring rule text is left untouched (T-000286).
 - Far-future stamps now freeze the affected value, including deletions. Sync holds conflicting copies instead of picking one or reviving a row from the database (T-000280).
 - A damaged or missing required edit-clock ledger holds its shared file back too. Sync reports the affected path instead of importing or publishing the content without its clocks (T-000279).
 - When Git calls the shared-file driver during merge, rebase or cherry-pick, the driver reads edit clocks from the commits that supplied the file. If it cannot identify the inputs or read the required clocks, it reports the reason and leaves its output file unchanged instead of silently using legacy rules (T-000277).
