@@ -222,6 +222,7 @@ pub(crate) fn merge_candidate(
     name: &str,
     email: &str,
     corrections: &[super::FileChange],
+    whole_file_resolutions: &std::collections::BTreeSet<String>,
 ) -> Result<Candidate, String> {
     refuse_protected(branch)?;
     validate_branch(branch)?;
@@ -264,21 +265,22 @@ pub(crate) fn merge_candidate(
             env: &env,
             ..RunOpts::LOCAL
         };
-        let out = run_git(
-            git,
-            wt,
-            &[
-                "merge-tree",
-                "--write-tree",
-                "-z",
-                "--name-only",
-                "--messages",
-                local,
-                remote,
-            ],
-            &opts,
-        )
-        .map_err(|e| e.to_string())?;
+        let mut args = Vec::new();
+        if !whole_file_resolutions.is_empty() {
+            // The register addresses are paths. Ort must not carry the
+            // losing bytes across a rename into a different register.
+            args.extend(["-c", "merge.renames=false"]);
+        }
+        args.extend([
+            "merge-tree",
+            "--write-tree",
+            "-z",
+            "--name-only",
+            "--messages",
+            local,
+            remote,
+        ]);
+        let out = run_git(git, wt, &args, &opts).map_err(|e| e.to_string())?;
         let mut fields = out.stdout.split(|b| *b == 0);
         // An external driver can print lines before ort writes its first NUL
         // record (the tree id). Do not parse those messages as conflict paths.
@@ -296,15 +298,18 @@ pub(crate) fn merge_candidate(
                 .take_while(|s| !s.is_empty())
                 .map(|s| String::from_utf8_lossy(s).into_owned())
                 .collect();
-            if !files.is_empty() {
+            if files.is_empty() {
+                return Err(failure("merge-tree", &out));
+            }
+            if files
+                .iter()
+                .any(|path| !whole_file_resolutions.contains(path))
+            {
                 return Ok(Candidate::Conflict {
                     files,
                     worktree: linked.clone(),
                 });
             }
-        }
-        if !out.status.success() {
-            return Err(failure("merge-tree", &out));
         }
         let corrected;
         let tree = if corrections.is_empty() {

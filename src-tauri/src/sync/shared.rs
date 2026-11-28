@@ -183,6 +183,7 @@ pub struct SharedOutcome {
     pub issues: Vec<SyncIssue>,
     /// Display names of repos that received an SDH commit this pass.
     pub committed: Vec<String>,
+    requested_activation: Option<Result<ActivationOutcome, String>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -248,7 +249,7 @@ fn lifecycle_generations() -> &'static Mutex<HashMap<(i64, String), u64>> {
     G.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn lifecycle_generation(repo_id: i64, root: &Path) -> u64 {
+pub(crate) fn lifecycle_generation(repo_id: i64, root: &Path) -> u64 {
     lifecycle_generations()
         .lock()
         .unwrap()
@@ -3084,6 +3085,23 @@ pub fn import_incoming(
     let mut done: Vec<&str> = Vec::new();
     let mut skip_reconcile = false;
     let active = protocol_blob(git, root, &head)?.is_some();
+    let mut clock_changed = BTreeSet::new();
+    if active {
+        for rel in [TODO_REL, DONE_REL] {
+            if let Some((_, Some(prev))) = stored_pair(&imp, rel) {
+                if prev == head {
+                    continue;
+                }
+                let path = crate::sync::edit_clocks::ledger_path(rel);
+                if git_sync::blob_sha_at(git, root, &prev, &path)?
+                    != git_sync::blob_sha_at(git, root, &head, &path)?
+                    || protocol_blob(git, root, &prev)?.is_none()
+                {
+                    clock_changed.insert(rel);
+                }
+            }
+        }
+    }
     let read_clock = |rel| {
         if !active {
             return Ok(None);
@@ -3096,7 +3114,7 @@ pub fn import_incoming(
     };
 
     // Tasks.
-    if pending(&imp, TODO_REL) || pending(&imp, DONE_REL) {
+    if pending(&imp, TODO_REL) || pending(&imp, DONE_REL) || !clock_changed.is_empty() {
         let run = || {
             use crate::sync::edit_clocks::ClockLedger;
             let todo = read_clock(TODO_REL)?.unwrap_or_else(|| ClockLedger::new(TODO_REL));
@@ -3111,6 +3129,7 @@ pub fn import_incoming(
                 &head_blob,
                 &authors,
                 active.then_some((&todo, &done)),
+                &clock_changed,
             )
         };
         match run() {
@@ -3188,6 +3207,7 @@ fn import_tasks(
         &crate::sync::edit_clocks::ClockLedger,
         &crate::sync::edit_clocks::ClockLedger,
     )>,
+    clock_changed: &BTreeSet<&str>,
 ) -> Result<(), String> {
     let (st_todo, st_done) = (stored_pair(imp, TODO_REL), stored_pair(imp, DONE_REL));
     if st_todo.is_none() && st_done.is_none() {
@@ -3219,18 +3239,45 @@ fn import_tasks(
 
     let mut logins: Option<Vec<String>> = Some(Vec::new());
     for (p, st) in [(TODO_REL, &st_todo), (DONE_REL, &st_done)] {
-        if head_blob[p].as_deref() == st.as_ref().map(|s| s.0.as_str()) {
-            continue;
-        }
         let from = st.as_ref().and_then(|s| s.1.as_deref());
-        match (
-            Authors::trailer_logins(git, root, from, head_oid, p),
-            logins.as_mut(),
-        ) {
-            (Some(l), Some(all)) => all.extend(l),
-            _ => logins = None,
+        let text_changed = head_blob[p].as_deref() != st.as_ref().map(|s| s.0.as_str());
+        let mut paths = Vec::new();
+        if text_changed {
+            paths.push(p.to_owned());
+        }
+        if clock_changed.contains(p) {
+            paths.push(crate::sync::edit_clocks::ledger_path(p));
+        }
+        for path in &paths {
+            match (
+                Authors::trailer_logins(git, root, from, head_oid, path),
+                logins.as_mut(),
+            ) {
+                (Some(l), Some(all)) => all.extend(l),
+                _ => logins = None,
+            }
         }
     }
+    let previous_ledger = |rel, pair: &Option<(String, Option<String>)>| {
+        use crate::sync::edit_clocks::ClockLedger;
+        let Some((_, Some(rev))) = pair else {
+            return Ok(ClockLedger::new(rel));
+        };
+        if protocol_blob(git, root, rev)?.is_none() {
+            return Ok(ClockLedger::new(rel));
+        }
+        Ok::<_, String>(
+            committed_ledger(git, root, rev, rel, false)?.unwrap_or_else(|| ClockLedger::new(rel)),
+        )
+    };
+    let previous = if clocks.is_some() {
+        Some((
+            previous_ledger(TODO_REL, &st_todo)?,
+            previous_ledger(DONE_REL, &st_done)?,
+        ))
+    } else {
+        None
+    };
     let rule = authors.rule(logins);
     let author_of = |id: &str| authors.resolve(&rule, id_number(id));
     crate::sync::tasks::sync_tasks_incoming(
@@ -3240,6 +3287,7 @@ fn import_tasks(
         (head_todo.as_deref(), head_done.as_deref()),
         &author_of,
         clocks,
+        previous.as_ref().map(|(todo, done)| (todo, done)),
     )?;
     Ok(())
 }
@@ -3376,6 +3424,7 @@ struct RepoPass {
     net_ok: bool,
     /// `git fetch` really ran (and succeeded) in this pass.
     fetched: bool,
+    force_push_slot: bool,
     /// Lower-cased non-current recipient branches that hold commits that are
     /// not ours: never plumbed into, never pushed.
     blocked: HashSet<String>,
@@ -3384,6 +3433,7 @@ struct RepoPass {
     checked_merges: HashSet<String>,
     protocol_by_tip: HashMap<String, Option<String>>,
     owner_protocol: Option<(String, String)>, // canonical dev tip and its verified marker blob
+    missing_published_dev: Option<String>,
     committed: bool,
     /// Rules whose canon this pass took from the owner (T-000224).
     canon_changed: Vec<String>,
@@ -4027,7 +4077,7 @@ fn run_phase_a_with(
                 continue;
             };
             sync.handled.insert(repo.id);
-            let mut pass = phase_a_main(db, git, &repo, &root, login, lifecycle_gen);
+            let mut pass = phase_a_main(db, git, &repo, &root, login, lifecycle_gen, false);
             pass.seal_lifecycle_gen(lifecycle_gen);
             sync.passes.push(pass);
             continue;
@@ -4126,11 +4176,13 @@ fn new_pass(repo: &Repository, root: &Path, login: &str) -> RepoPass {
         issues: Vec::new(),
         net_ok: true,
         fetched: false,
+        force_push_slot: false,
         blocked: HashSet::new(),
         detached_only: HashSet::new(),
         checked_merges: HashSet::new(),
         protocol_by_tip: HashMap::new(),
         owner_protocol: None,
+        missing_published_dev: None,
         committed: false,
         canon_changed: Vec::new(),
         admin_checks: Vec::new(),
@@ -4149,7 +4201,9 @@ fn fetch_into(git: &GitBinary, pass: &mut RepoPass, mode: FetchMode) {
     if !net_slot(NetKind::Fetch, pass.repo.id, &pass.root, min_net_interval()) {
         return;
     }
-    match git_sync::fetch(git, &pass.root, REMOTE) {
+    let guard = specs_policy_guard(pass.repo.id);
+    let _hold = guard.lock().unwrap();
+    match git_sync::fetch_shared_heads(git, &pass.root) {
         Ok(()) => pass.fetched = true,
         Err(e) => {
             pass.net_ok = false;
@@ -4175,6 +4229,7 @@ fn phase_a_main(
     root: &Path,
     login: &str,
     gen0: u64,
+    prefetched: bool,
 ) -> RepoPass {
     let mut pass = new_pass(repo, root, login);
     let gh = repo.github_name.clone().unwrap_or_default();
@@ -4182,7 +4237,19 @@ fn phase_a_main(
     pass_role_transition(&mut pass, db, Some("main"), gen0);
     let expected = gen0 + u64::from(pass.own_bumps);
     register_driver(git, &mut pass, expected);
-    fetch_into(git, &mut pass, FetchMode::Always);
+    let owner_branch = own_branch_of(db, repo.id);
+    if let Some(branch) = &owner_branch {
+        if let Err(e) = remember_published_owner_branch(db, git, repo.id, root, branch, expected) {
+            pass.note(SharedStatus::FetchFailed, e);
+            return pass;
+        }
+    }
+    if prefetched {
+        pass.fetched = true;
+        pass.force_push_slot = true;
+    } else {
+        fetch_into(git, &mut pass, FetchMode::Always);
+    }
     let admins = ss::AdminVerified::load(db);
     // The main's own trust may rest on an administrator verification (an
     // organization's repo): ask the frontend to (re)verify this login on every
@@ -4193,6 +4260,36 @@ fn phase_a_main(
         Err(reason) => {
             pass.note_untrusted(reason);
             pass.role = None;
+            return pass;
+        }
+    }
+    if let Some(dev) = pass.structure.as_ref().map(|s| s.main.dev_branch.clone()) {
+        let missing = (|| {
+            let was_published = ss::read_shared_import(db, repo.id)
+                .published_owner_branch
+                .is_some_and(|b| same_branch(&b, &dev));
+            Ok::<_, String>(
+                git_sync::rev_parse(git, root, &remote_ref(&dev))?.is_none()
+                    && (was_published
+                        || match git_sync::rev_parse(git, root, &local_ref(&dev))? {
+                            Some(local) => protocol_blob(git, root, &local)?.is_some(),
+                            None => false,
+                        }),
+            )
+        })();
+        match missing {
+            Ok(true) => {
+                pass.missing_published_dev = Some(dev.clone());
+                pass.note(
+                    SharedStatus::FetchFailed,
+                    format!("no fetched owner branch {dev}"),
+                );
+            }
+            Ok(false) => {}
+            Err(e) => pass.note(SharedStatus::FetchFailed, e),
+        }
+        if let Err(e) = remember_published_owner_branch(db, git, repo.id, root, &dev, expected) {
+            pass.note(SharedStatus::FetchFailed, e);
             return pass;
         }
     }
@@ -4215,6 +4312,29 @@ fn phase_a_main(
     }
     after_fetch(db, git, &mut pass, gen0);
     pass
+}
+
+fn remember_published_owner_branch(
+    db: &AppDb,
+    git: &GitBinary,
+    repo_id: i64,
+    root: &Path,
+    dev: &str,
+    generation: u64,
+) -> Result<(), String> {
+    let guard = specs_policy_guard(repo_id);
+    let _hold = guard.lock().unwrap();
+    if !lifecycle_is_current(repo_id, root, generation) {
+        return Err("shared repository changed before recording its fetched branch".into());
+    }
+    let mut import = ss::read_shared_import(db, repo_id);
+    if import.published_owner_branch.as_deref() != Some(dev)
+        && git_sync::rev_parse(git, root, &remote_ref(dev))?.is_some()
+    {
+        import.published_owner_branch = Some(dev.into());
+        ss::write_shared_import(db, repo_id, &import)?;
+    }
+    Ok(())
 }
 
 fn phase_a_foreign(
@@ -5203,6 +5323,7 @@ fn settle_recipient(
                         SDH_COMMIT_NAME,
                         SDH_COMMIT_EMAIL,
                         &shortcuts.corrections,
+                        &shortcuts.whole_file_resolutions,
                     )? {
                         git_sync::transport::Candidate::Merged(sha) => sha,
                         git_sync::transport::Candidate::Conflict { files, worktree } => {
@@ -6405,10 +6526,20 @@ fn ff_current(
                 ),
             });
         }
-        if shortcuts.corrections.is_empty() && merge_result_is_ours(git, root, &incoming, login) {
+        let transport = !merge_only
+            && !login.is_empty()
+            && commits_are_ours(git, root, &local, Some(&incoming), true, role == Role::Main)?;
+        if !transport
+            && shortcuts.corrections.is_empty()
+            && merge_result_is_ours(git, root, &incoming, login)
+        {
             return Ok(FfResult::Clean);
         }
-        let msg = sync_merge_msg(role, login, remote);
+        let msg = if transport {
+            format!("{TRANSPORT_MERGE_SUBJECT}\n\nSDH-Participant: {login}")
+        } else {
+            sync_merge_msg(role, login, remote)
+        };
         return Ok(
             match merge_checked(
                 git,
@@ -6419,6 +6550,7 @@ fn ff_current(
                 &incoming,
                 &msg,
                 &shortcuts.corrections,
+                &shortcuts.whole_file_resolutions,
             )? {
                 MergeAttempt::UpToDate => FfResult::Clean,
                 MergeAttempt::Merged => {
@@ -6479,9 +6611,11 @@ fn merge_checked(
     remote: &str,
     msg: &str,
     corrections: &[FileChange],
+    whole_file_resolutions: &BTreeSet<String>,
 ) -> Result<MergeAttempt, String> {
     verify_merge_inputs(git, root, branch, local, upstream, remote)?;
-    if corrections.is_empty() {
+    let transport = msg.starts_with(TRANSPORT_MERGE_SUBJECT);
+    if corrections.is_empty() && !transport {
         return git_sync::merge_or_abort_msg(git, root, remote, Some(msg), Some(branch));
     }
     // ort would take the non-base side without invoking the driver. Correct
@@ -6496,11 +6630,15 @@ fn merge_checked(
         SDH_COMMIT_NAME,
         SDH_COMMIT_EMAIL,
         corrections,
+        whole_file_resolutions,
     )? {
         git_sync::transport::Candidate::Conflict { files, .. } => {
             Ok(MergeAttempt::Conflict { files })
         }
         git_sync::transport::Candidate::Merged(sha) => {
+            if transport && !commits_are_ours(git, root, &sha, Some(remote), true, true)? {
+                return Err("the merge would include changes outside the shared transport".into());
+            }
             verify_merge_inputs(git, root, branch, local, upstream, remote)?;
             if !git_sync::transport::install_current(git, root, branch, local, &sha)? {
                 return Err("branch changed before installing clocked merge".into());
@@ -6518,7 +6656,7 @@ impl SharedSync {
     /// Phase B: write, commit, push and settle the statuses.
     #[cfg(test)]
     pub fn finish(self, db: &AppDb, git: Option<&GitBinary>) -> SharedOutcome {
-        self.finish_inner(db, git, false)
+        self.finish_inner(db, git, false, None)
     }
 
     pub(super) fn finish_with_activation(
@@ -6526,7 +6664,7 @@ impl SharedSync {
         db: &AppDb,
         git: Option<&GitBinary>,
     ) -> SharedOutcome {
-        self.finish_inner(db, git, true)
+        self.finish_inner(db, git, true, None)
     }
 
     fn finish_inner(
@@ -6534,6 +6672,7 @@ impl SharedSync {
         db: &AppDb,
         git: Option<&GitBinary>,
         auto_activate: bool,
+        requested: Option<i64>,
     ) -> SharedOutcome {
         let passes = std::mem::take(&mut self.passes);
         let mut out = SharedOutcome::default();
@@ -6600,11 +6739,19 @@ impl SharedSync {
                 && pass.issues.is_empty()
                 && pass.blocked.is_empty()
                 && pass.stale_refused.is_empty()
+                && pass.detached_only.is_empty()
                 && pass.owner_protocol.is_none()
             {
                 pass.lifecycle_gen.zip(pass.structure.as_ref()).and_then(
                     |(generation, structure)| {
                         let dev = &structure.main.dev_branch;
+                        if !pass.checked_merges.contains(&dev.to_ascii_lowercase())
+                            || structure.participants.iter().any(|p| {
+                                !pass.checked_merges.contains(&p.branch.to_ascii_lowercase())
+                            })
+                        {
+                            return None;
+                        }
                         let tip =
                             git_sync::rev_parse(git?, &pass.root, &remote_ref(dev)).ok()??;
                         Some((generation, dev, tip))
@@ -6613,6 +6760,27 @@ impl SharedSync {
             } else {
                 None
             };
+            let manual = requested == Some(pass.repo.id);
+            if manual && activation.is_none() {
+                out.requested_activation = Some(
+                    if !stale
+                        && !pass.cancelled
+                        && pass.fetched
+                        && pass.net_ok
+                        && pass.notes.is_empty()
+                        && pass.issues.is_empty()
+                        && pass.owner_protocol.is_some()
+                    {
+                        Ok(ActivationOutcome {
+                            commit: None,
+                            pushed: false,
+                            note: None,
+                        })
+                    } else {
+                        Err("shared branches have not converged on a fresh owner sync".into())
+                    },
+                );
+            }
             let issues = std::mem::take(&mut pass.issues);
             out.issues
                 .extend(fresh_issues(pass.repo.id, &pass.root, issues));
@@ -6632,22 +6800,24 @@ impl SharedSync {
             }
             drop(_guard);
             if let (Some(git), Some((generation, dev, tip))) = (git, activation) {
-                match activate_chronology_checked(
+                let result = activate_chronology_checked(
                     db,
                     git,
                     pass.repo.id,
-                    Some((&pass.root, generation, dev, &tip)),
-                ) {
+                    (&pass.root, generation, dev, &tip),
+                    manual,
+                );
+                match &result {
                     Ok(result) if result.commit.is_some() => {
                         let name = pass.repo.display_name();
                         if !out.committed.contains(&name) {
                             out.committed.push(name);
                         }
-                        if let Some(note) = result.note {
+                        if let Some(note) = &result.note {
                             out.issues.push(
                                 repo_issue(Code::SharedClockDegraded, &pass.repo)
                                     .target(PROTOCOL_PATH)
-                                    .detail(note),
+                                    .detail(note.clone()),
                             );
                         }
                     }
@@ -6655,8 +6825,11 @@ impl SharedSync {
                     Err(e) => out.issues.push(
                         repo_issue(Code::SharedClockDegraded, &pass.repo)
                             .target(PROTOCOL_PATH)
-                            .detail(e),
+                            .detail(e.clone()),
                     ),
+                }
+                if manual {
+                    out.requested_activation = Some(result);
                 }
             }
         }
@@ -7522,6 +7695,30 @@ fn push_recipients(
 ) {
     let root = pass.root.clone();
     let mut onto_remote: Vec<(String, String)> = Vec::new();
+    let mut fetched_tips = HashMap::new();
+    if pass.role == Some(Role::Main) && pass.owner_protocol.is_some() {
+        let verify = || -> Result<(), String> {
+            let local = pass
+                .structure
+                .as_ref()
+                .ok_or("no trusted owner structure")?;
+            let dev = git_sync::rev_parse(git, &root, &remote_ref(&local.main.dev_branch))?
+                .ok_or("the fetched owner branch is absent")?;
+            let trusted = fetched_activation_owner(db, git, &pass.repo, &root, &dev)?;
+            if trusted.main != local.main || !ss::logins_equal(&trusted.main.login, &pass.login) {
+                return Err("the owner identity or branch changed before publication".into());
+            }
+            Ok(())
+        };
+        if let Err(e) = verify() {
+            pass.issue(
+                repo_issue(Code::SharedClockDegraded, &pass.repo)
+                    .target(PROTOCOL_PATH)
+                    .detail(e),
+            );
+            return;
+        }
+    }
     for b in pass.recipients.clone() {
         let is_current = cur.is_some_and(|c| same_branch(c, &b));
         if pass.is_blocked(&b) {
@@ -7541,6 +7738,10 @@ fn push_recipients(
                 continue;
             }
         };
+        if remote.is_none() && pass.missing_published_dev.as_deref() == Some(&b) {
+            continue;
+        }
+        fetched_tips.insert(b.clone(), remote.clone());
         if remote.as_deref() == Some(local.as_str()) {
             if pass.owner_protocol.is_some() {
                 onto_remote.push((b, local));
@@ -7670,8 +7871,9 @@ fn push_recipients(
                 let planned = (|| {
                     let candidate =
                         activation_delivery(git, &root, &dev_tip, &marker, &tip, &pass.login)?;
-                    let remote = git_sync::rev_parse(git, &root, &remote_ref(&branch))?;
-                    Ok::<_, String>((remote.as_deref() != Some(&candidate)).then_some(candidate))
+                    Ok::<_, String>(
+                        (fetched_tips[&branch].as_deref() != Some(&candidate)).then_some(candidate),
+                    )
                 })();
                 match planned {
                     Ok(candidate) => candidate.map(|c| (branch, c)),
@@ -7690,15 +7892,15 @@ fn push_recipients(
     if onto_remote.is_empty() {
         return;
     }
-    if !net_slot(NetKind::Push, pass.repo.id, &root, min_net_interval()) {
+    if !net_slot(NetKind::Push, pass.repo.id, &root, min_net_interval()) && !pass.force_push_slot {
         return;
     }
     {
-        let refs: Vec<(&str, &str)> = onto_remote
+        let refs: Vec<(&str, &str, Option<&str>)> = onto_remote
             .iter()
-            .map(|(b, s)| (s.as_str(), b.as_str()))
+            .map(|(b, s)| (s.as_str(), b.as_str(), fetched_tips[b].as_deref()))
             .collect();
-        match git_sync::push_refs(git, &root, REMOTE, &refs) {
+        match git_sync::push_refs_checked(git, &root, REMOTE, &refs) {
             Err(e) => pass.note(SharedStatus::PushFailed, e.to_string()),
             Ok(results) => {
                 for (branch, outcome) in results {
@@ -9241,7 +9443,7 @@ fn version_gte(v: &str, min: &str) -> bool {
         let a = it.next()?.parse().ok()?;
         let b = it.next()?.parse().ok()?;
         let c = it.next()?.parse().ok()?;
-        Some((a, b, c))
+        it.next().is_none().then_some((a, b, c))
     };
     match (triple(v), triple(min)) {
         (Some(x), Some(m)) => x >= m,
@@ -9314,6 +9516,7 @@ fn version_blockers(
     blockers
 }
 
+#[derive(Debug)]
 pub struct ActivationOutcome {
     pub commit: Option<String>,
     pub pushed: bool,
@@ -9377,14 +9580,105 @@ pub fn activate_chronology(
     git: &GitBinary,
     repo_id: i64,
 ) -> Result<ActivationOutcome, String> {
-    activate_chronology_checked(db, git, repo_id, None)
+    let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
+    let root = repo_root(&repo)?;
+    let generation = lifecycle_generation(repo_id, &root);
+    let login = db.github_login().ok_or("the GitHub login is unknown")?;
+    let state = db.get_shared_state(repo_id).map_err(|e| e.to_string())?;
+    if !state.shared_mode || state.shared_role.as_deref() != Some("main") {
+        return Err("only the owner of a shared repo activates the chronology".into());
+    }
+    let local = get_repo_structure(db, Some(git), repo_id)?.ok_or("no trusted structure")?;
+    if !ss::logins_equal(&login, &local.main.login) {
+        return Err("the current login is not the shared owner".into());
+    }
+    {
+        let guard = specs_policy_guard(repo_id);
+        let _hold = guard.lock().unwrap();
+        if !lifecycle_is_current(repo_id, &root, generation) {
+            return Err("shared repository changed before fetch; retry".into());
+        }
+        git_sync::fetch_shared_heads(git, &root).map_err(|e| e.to_string())?;
+    }
+    let dev = &local.main.dev_branch;
+    let remote = git_sync::rev_parse(git, &root, &remote_ref(dev))?
+        .ok_or_else(|| format!("no freshly fetched tip for {dev}"))?;
+    let trusted = activation_structure(db, git, &repo, &root, &remote, &local)?;
+    if !lifecycle_is_current(repo_id, &root, generation) {
+        return Err("shared repository changed during fetch; retry".into());
+    }
+    if protocol_blob(git, &root, &remote)?.is_some() {
+        return Ok(ActivationOutcome {
+            commit: None,
+            pushed: false,
+            note: None,
+        });
+    }
+    for participant in &trusted.participants {
+        if git_sync::rev_parse(git, &root, &remote_ref(&participant.branch))?.is_none() {
+            return Err(format!(
+                "{} has no freshly fetched branch",
+                participant.login
+            ));
+        }
+    }
+    let mut pass = phase_a_main(db, git, &repo, &root, &login, generation, true);
+    pass.seal_lifecycle_gen(generation);
+    let mut sync = SharedSync::empty();
+    sync.passes.push(pass);
+    sync.finish_inner(db, Some(git), true, Some(repo_id))
+        .requested_activation
+        .unwrap_or_else(|| Err("shared branches have not converged on a fresh owner sync".into()))
+}
+
+fn activation_structure(
+    db: &AppDb,
+    git: &GitBinary,
+    repo: &Repository,
+    root: &Path,
+    tip: &str,
+    local: &ProjectStructure,
+) -> Result<ProjectStructure, String> {
+    let trusted = fetched_activation_owner(db, git, repo, root, tip)?;
+    if trusted.main != local.main || trusted.participants != local.participants {
+        return Err("the current owner or participants differ from fetched dev".into());
+    }
+    Ok(trusted)
+}
+
+fn fetched_activation_owner(
+    db: &AppDb,
+    git: &GitBinary,
+    repo: &Repository,
+    root: &Path,
+    tip: &str,
+) -> Result<ProjectStructure, String> {
+    let bytes =
+        git_sync::show_file_capped(git, root, tip, STRUCTURE_REL_PATH, ss::MAX_STRUCTURE_BYTES)?
+            .ok_or("the fetched dev does not contain a shared structure")?;
+    let trusted = ss::parse_structure(&bytes)?;
+    ss::validate_structure(
+        &trusted,
+        repo.github_name
+            .as_deref()
+            .ok_or("the owner repository has no GitHub name")?,
+        &ss::AdminVerified::load(db),
+    )?;
+    if !db
+        .github_login()
+        .is_some_and(|login| ss::logins_equal(&login, &trusted.main.login))
+    {
+        return Err("the current login is not the fetched shared owner".into());
+    }
+    Ok(trusted)
 }
 
 fn activate_chronology_checked(
     db: &AppDb,
     git: &GitBinary,
     repo_id: i64,
-    fresh: Option<(&Path, u64, &str, &str)>,
+    fresh: (&Path, u64, &str, &str),
+    manual: bool,
 ) -> Result<ActivationOutcome, String> {
     use crate::sync::edit_clocks::{render_protocol, value_hash, ClockEntry, FILE_KEY};
     let guard = specs_policy_guard(repo_id);
@@ -9398,9 +9692,8 @@ fn activate_chronology_checked(
             note: None,
         })
     };
-    if fresh.is_some_and(|(expected, generation, _, _)| {
-        expected != root || lifecycle_generation(repo_id, &root) != generation
-    }) {
+    let (expected, generation, branch, tip) = fresh;
+    if expected != root || lifecycle_generation(repo_id, &root) != generation {
         return noop();
     }
     let state = db.get_shared_state(repo_id).map_err(|e| e.to_string())?;
@@ -9411,11 +9704,8 @@ fn activate_chronology_checked(
         return Err("no trusted structure".to_string());
     };
     let dev = structure.main.dev_branch.clone();
-    if fresh.is_some_and(|(_, _, branch, _)| !same_branch(&dev, branch)) {
+    if !same_branch(&dev, branch) {
         return noop();
-    }
-    if fresh.is_none() {
-        git_sync::fetch(git, &root, REMOTE).map_err(|e| e.to_string())?;
     }
     let dev_ref = local_ref(&dev);
     let dev_tip = git_sync::rev_parse(git, &root, &dev_ref)?
@@ -9423,62 +9713,22 @@ fn activate_chronology_checked(
     let upstream = remote_ref(&dev);
     let remote_tip = git_sync::rev_parse(git, &root, &upstream)?
         .ok_or_else(|| format!("no freshly fetched tip for {dev}"))?;
-    if fresh.is_some_and(|(_, _, _, tip)| tip != remote_tip) {
+    if tip != remote_tip {
         return noop();
     }
+    let trusted = activation_structure(db, git, &repo, &root, &remote_tip, &structure)?;
     if protocol_active_in(git, &root, &[&dev_tip, &remote_tip])? {
-        if fresh.is_none()
-            && dev_tip != remote_tip
-            && protocol_blob(git, &root, &dev_tip)?.is_some()
-            && commits_are_ours(git, &root, &dev_tip, Some(&remote_tip), true, true)?
-        {
-            let pushed =
-                git_sync::push_refs(git, &root, REMOTE, &[(&dev_tip, &dev)]).is_ok_and(|r| {
-                    r.iter().any(|(b, o)| {
-                        b == &dev && matches!(o, PushOutcome::Pushed | PushOutcome::UpToDate)
-                    })
-                });
-            return Ok(ActivationOutcome {
-                commit: None,
-                pushed,
-                note: None,
-            });
-        }
         return noop();
     }
     if dev_tip != remote_tip {
-        if fresh.is_some() {
+        if !manual {
             return noop();
         }
         return Err(format!("{dev} has not converged with its fetched tip"));
     }
-    let trusted_bytes = git_sync::show_file_capped(
-        git,
-        &root,
-        &remote_tip,
-        STRUCTURE_REL_PATH,
-        ss::MAX_STRUCTURE_BYTES,
-    )?
-    .ok_or("the fetched dev does not contain a shared structure")?;
-    let trusted = ss::parse_structure(&trusted_bytes)?;
-    ss::validate_structure(
-        &trusted,
-        repo.github_name
-            .as_deref()
-            .ok_or("the owner repository has no GitHub name")?,
-        &ss::AdminVerified::load(db),
-    )?;
-    if trusted.main != structure.main
-        || trusted.participants != structure.participants
-        || !db
-            .github_login()
-            .is_some_and(|l| ss::logins_equal(&l, &trusted.main.login))
-    {
-        return Err("the locally trusted owners or participants differ from fetched dev".into());
-    }
     let blockers = version_blockers(git, &root, &remote_tip, &trusted, CHRONOLOGY_MIN_VERSION);
     if !blockers.is_empty() {
-        if fresh.is_some() {
+        if !manual {
             return noop();
         }
         return Err(format!(
@@ -9491,7 +9741,7 @@ fn activate_chronology_checked(
     // pre-activation stamps survive the baseline wherever they were written.
     let mut refs = Vec::new();
     for p in &structure.participants {
-        if fresh.is_some() && git_sync::rev_parse(git, &root, &remote_ref(&p.branch))?.is_none() {
+        if git_sync::rev_parse(git, &root, &remote_ref(&p.branch))?.is_none() {
             return noop();
         }
         refs.extend([local_ref(&p.branch), remote_ref(&p.branch)]);
@@ -9550,6 +9800,16 @@ fn activate_chronology_checked(
     let activation_login = db.github_login().unwrap_or_default();
     let file_spec = shared_pathspec(Role::Main, &activation_login, own_share_specs(db, repo_id));
     let dev_files = ls_tree(git, &root, &dev_tip, &file_spec)?;
+    if !migrate_clocks {
+        if let Some((clock, owners)) = legacy_clock_owners(dev_files.keys())
+            .into_iter()
+            .find(|(_, owners)| owners.len() > 1)
+        {
+            let mut diagnostics = Vec::new();
+            report_legacy_collision(&mut diagnostics, &clock, &owners);
+            return Err(diagnostics.join("; "));
+        }
+    }
     {
         for rel in dev_files.keys() {
             if !uses_whole_file_clock(rel) {
@@ -9620,12 +9880,13 @@ fn activate_chronology_checked(
     ) {
         eprintln!("[shared-sync] chronology activation event for {sha}: {e}");
     }
-    let remote = git_sync::rev_parse(git, &root, &remote_ref(&dev))?;
-    let pushed = commits_are_ours(git, &root, &sha, remote.as_deref(), true, true)?
-        && git_sync::push_refs(git, &root, REMOTE, &[(&sha, &dev)]).is_ok_and(|r| {
-            r.iter()
-                .any(|(b, o)| b == &dev && matches!(o, PushOutcome::Pushed | PushOutcome::UpToDate))
-        });
+    let pushed =
+        git_sync::push_refs_checked(git, &root, REMOTE, &[(&sha, &dev, Some(&remote_tip))])
+            .is_ok_and(|r| {
+                r.iter().any(|(b, o)| {
+                    b == &dev && matches!(o, PushOutcome::Pushed | PushOutcome::UpToDate)
+                })
+            });
     Ok(ActivationOutcome {
         commit: Some(sha),
         pushed,
@@ -9714,6 +9975,7 @@ pub fn merge_shared_upstream(
         &remote,
         &msg,
         &shortcuts.corrections,
+        &shortcuts.whole_file_resolutions,
     )?;
     Ok(match outcome {
         MergeAttempt::UpToDate => SharedMergeResult {
@@ -9896,6 +10158,9 @@ fn app_versions_at(git: &GitBinary, root: &Path, rev: &str) -> HashMap<String, S
             continue;
         };
         if !ss::is_valid_request_login(login) {
+            continue;
+        }
+        if *path != app_version_rel_path(login) {
             continue;
         }
         let Ok(Some(bytes)) =
@@ -15782,6 +16047,15 @@ mod tests {
 
     #[test]
     fn incoming_tasks_use_the_committed_clocks_and_author() {
+        assert_import_clocks_from_commit(false);
+    }
+
+    #[test]
+    fn clock_only_task_import_preserves_the_author() {
+        assert_import_clocks_from_commit(true);
+    }
+
+    fn assert_import_clocks_from_commit(clock_only: bool) {
         use crate::sync::clock_stamp::stamp_file_baseline;
         use crate::sync::edit_clocks::{ledger_path, render_protocol, ClockLedger};
         use crate::sync::merge_by_id::SharedFileKind;
@@ -15799,7 +16073,11 @@ mod tests {
         crate::sync::tasks::sync_tasks_for_repo(&db, id).unwrap();
         record_own_commit(&db, &gb(), root, id, None);
         assert_eq!(db.list_tasks_by_repo(id, "done").unwrap().len(), 1);
-        let todo = todo(&["T-000001"]).replace("| open |", "| in-progress |");
+        let todo = if clock_only {
+            std::fs::read_to_string(root.join(TODO_REL)).unwrap()
+        } else {
+            todo(&["T-000001"]).replace("| open |", "| in-progress |")
+        };
         let ledger = |rel, kind, text, t| {
             let mut l = ClockLedger::new(rel);
             stamp_file_baseline(kind, text, &mut l, t, "fixture");
@@ -16545,6 +16823,260 @@ mod tests {
         assert!(!version_gte("0.99.99", "1.25.0"));
         assert!(!version_gte("garbage", "1.25.0"));
         assert!(!version_gte("1.25.0", "garbage"));
+        assert!(!version_gte("1.25.1.extra", "1.25.1"));
+    }
+
+    #[test]
+    fn overlapping_req_edits_use_the_clock_winner_in_a_real_merge() {
+        assert_req_merge_uses_clock(false);
+    }
+
+    #[test]
+    fn a_req_rename_does_not_inherit_the_losing_edit() {
+        assert_req_merge_uses_clock(true);
+    }
+
+    fn assert_req_merge_uses_clock(rename: bool) {
+        use crate::sync::edit_clocks::{
+            ledger_path, render_protocol, value_hash, ClockEntry, ClockLedger, FILE_KEY,
+        };
+        let dir = stamp_fixture();
+        let root = dir.path();
+        let git = gb();
+        register_merge_driver(&git, root).unwrap();
+        crate::sync::shared_e2e_tests::arm_driver(root);
+        let path = "docs/backend-requirements/REQ-009.md";
+        let new_path = "docs/backend-requirements/REQ-010.md";
+        let clock = ledger_path(path);
+        let original = "# REQ-009\n\nbase value\n";
+        let winner = if rename {
+            original
+        } else {
+            "# REQ-009\n\nlater value\n"
+        };
+        let mut ledger = ClockLedger::new(path);
+        ledger.stamp(
+            FILE_KEY,
+            ClockEntry {
+                h: value_hash(original.as_bytes()),
+                t: 100,
+                src: "base".into(),
+                del: false,
+            },
+        );
+        write(root, &clock, &ledger.serialize().unwrap());
+        write(root, path, original);
+        write(
+            root,
+            PROTOCOL_PATH,
+            &render_protocol("2026-11-28T00:00:00Z", "abc"),
+        );
+        write(
+            root,
+            ".gitattributes",
+            ".sdh/edit-clocks/** merge=sdhclocks\n",
+        );
+        g(
+            root,
+            &["add", &clock, PROTOCOL_PATH, path, ".gitattributes"],
+        );
+        g(root, &["commit", "-qm", "baseline"]);
+        g(root, &["checkout", "-qb", "peer"]);
+        if rename {
+            g(root, &["mv", path, new_path]);
+            ledger.stamp(
+                FILE_KEY,
+                ClockEntry {
+                    h: String::new(),
+                    t: 300,
+                    src: "later".into(),
+                    del: true,
+                },
+            );
+            write(root, &clock, &ledger.serialize().unwrap());
+            let mut moved = ClockLedger::new(new_path);
+            moved.stamp(
+                FILE_KEY,
+                ClockEntry {
+                    h: value_hash(winner.as_bytes()),
+                    t: 300,
+                    src: "later".into(),
+                    del: false,
+                },
+            );
+            let moved_clock = ledger_path(new_path);
+            write(root, &moved_clock, &moved.serialize().unwrap());
+            g(root, &["add", &moved_clock]);
+        } else {
+            write(root, path, winner);
+            ledger.stamp(
+                FILE_KEY,
+                ClockEntry {
+                    h: value_hash(winner.as_bytes()),
+                    t: 300,
+                    src: "later".into(),
+                    del: false,
+                },
+            );
+            write(root, &clock, &ledger.serialize().unwrap());
+        }
+        g(root, &["commit", "-qam", "later edit"]);
+        g(root, &["checkout", "-q", "dev"]);
+        let other = "# REQ-009\n\nother value\n";
+        write(root, path, other);
+        let mut earlier = ClockLedger::new(path);
+        earlier.stamp(
+            FILE_KEY,
+            ClockEntry {
+                h: value_hash(other.as_bytes()),
+                t: 200,
+                src: "earlier".into(),
+                del: false,
+            },
+        );
+        write(root, &clock, &earlier.serialize().unwrap());
+        g(root, &["commit", "-qam", "earlier edit"]);
+        let local = g(root, &["rev-parse", "HEAD"]);
+        let remote = g(root, &["rev-parse", "peer"]);
+        let base = git_sync::merge_base(&git, root, &local, &remote).unwrap();
+        let plan = shortcuts::plan(
+            &git,
+            root,
+            &local,
+            &remote,
+            base.as_deref(),
+            &[
+                "docs/backend-requirements/".into(),
+                ".sdh/edit-clocks/".into(),
+            ],
+        )
+        .unwrap();
+        assert!(plan.whole_file_resolutions.contains(path));
+        let result = merge_checked(
+            &git,
+            root,
+            "dev",
+            &local,
+            "peer",
+            &remote,
+            "merge peer",
+            &plan.corrections,
+            &plan.whole_file_resolutions,
+        )
+        .unwrap();
+        assert!(matches!(result, MergeAttempt::Merged), "{result:?}");
+        assert_eq!(
+            std::fs::read_to_string(root.join(if rename { new_path } else { path }))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            winner
+        );
+        if rename {
+            assert!(!root.join(path).exists());
+        }
+    }
+
+    #[test]
+    fn current_transport_merge_remains_publishable() {
+        let dir = stamp_fixture();
+        let root = dir.path();
+        g(root, &["checkout", "-qb", "peer"]);
+        write(root, "docs/backend-requirements/REQ-002.md", "incoming\n");
+        g(root, &["add", "docs/backend-requirements"]);
+        g(root, &["commit", "-qm", "incoming"]);
+        let remote = g(root, &["rev-parse", "HEAD"]);
+        g(root, &["checkout", "-q", "dev"]);
+        let git = gb();
+        let parent = g(root, &["rev-parse", "HEAD"]);
+        let (subject, body) = commit_message("owner");
+        let local = git_sync::commit_files_onto_rev(
+            &git,
+            root,
+            &parent,
+            &[FileChange {
+                rel_path: "docs/backend-requirements/REQ-001.md".into(),
+                content: Some(FileContent::Bytes(b"local transport\n".to_vec())),
+            }],
+            &format!("{subject}\n\n{body}"),
+            SDH_COMMIT_NAME,
+            SDH_COMMIT_EMAIL,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(git_sync::transport::install_current(&git, root, "dev", &parent, &local).unwrap());
+        assert!(matches!(
+            ff_current(
+                &git,
+                root,
+                "refs/heads/peer",
+                &shared_pathspec(Role::Main, "owner", true),
+                Role::Main,
+                "owner",
+                "dev",
+                true,
+                false,
+            )
+            .unwrap(),
+            FfResult::Merged
+        ));
+        let merged = g(root, &["rev-parse", "HEAD"]);
+        assert!(commits_are_ours(&git, root, &merged, Some(&remote), true, true).unwrap());
+        assert_eq!(g(root, &["rev-parse", "HEAD^2"]), remote);
+    }
+
+    #[test]
+    fn deleted_shared_head_is_pruned_and_a_stale_lease_cannot_recreate_it() {
+        let fx = two_installs();
+        let root = &fx.main_dir;
+        let git = gb();
+        g(
+            root,
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/master:refs/remotes/origin/master",
+            ],
+        );
+        let tip = g(root, &["rev-parse", "HEAD"]);
+        g(&fx.origin, &["update-ref", "-d", "refs/heads/dev"]);
+        let result =
+            git_sync::push_refs_checked(&git, root, REMOTE, &[(&tip, "dev", Some(&tip))]).unwrap();
+        assert!(matches!(result[0].1, PushOutcome::RejectedNonFastForward));
+        git_sync::fetch_shared_heads(&git, root).unwrap();
+        assert!(git_sync::rev_parse(&git, root, "refs/remotes/origin/dev")
+            .unwrap()
+            .is_none());
+        assert!(fx.remote_rev("dev").is_none());
+        g(&fx.origin, &["update-ref", "refs/heads/dev", &tip]);
+        git_sync::fetch_shared_heads(&git, root).unwrap();
+        assert_eq!(
+            git_sync::rev_parse(&git, root, "refs/remotes/origin/dev")
+                .unwrap()
+                .as_deref(),
+            Some(tip.as_str())
+        );
+    }
+
+    #[test]
+    fn a_prepared_first_publication_is_not_a_deleted_owner_branch() {
+        let fx = two_installs();
+        let git = gb();
+        let root = &fx.main_dir;
+        g(&fx.origin, &["update-ref", "-d", "refs/heads/dev"]);
+        git_sync::fetch_shared_heads(&git, root).unwrap();
+        enable_shared_mode(&fx.main_db, &git, fx.main_repo, false).unwrap();
+        let mut pass = run_phase_a(&fx.main_db, Some(&git), Some(fx.project_id));
+        // The first commit succeeds locally, while its push is deferred.
+        for p in &mut pass.passes {
+            p.net_ok = false;
+        }
+        pass.finish(&fx.main_db, Some(&git));
+        assert!(fx.remote_rev("dev").is_none());
+        assert!(git_sync::blob_sha_at(&git, root, "dev", STRUCTURE_REL_PATH)
+            .unwrap()
+            .is_some());
+        fx.sync_main();
+        assert!(fx.remote_file("dev", STRUCTURE_REL_PATH).is_some());
     }
 
     #[test]

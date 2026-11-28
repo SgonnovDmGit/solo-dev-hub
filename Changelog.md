@@ -8,6 +8,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 - Shared repositories enable UTC chronology automatically after a successful fresh owner sync once all published versions meet the existing gate (T-000288).
 
 ### Fixed
+- Chronology activation waits for converged owner and participant branches; publishing is tied to verified branch tips and cannot recreate a deleted owner branch (T-000288, T-000290).
+- Clocked REQ merges retain the winning whole document, and task imports retain composed reopen decisions and the author of clock-only changes (T-000276, T-000281, T-000285).
+- Rule auto-approval rechecks manual competitor bindings without blocking UI database reads, and failed receipts are visible while they await retry (T-000287, T-000289).
 - Clock files with ambiguous legacy names move to separate validated paths once all writers support the new names. Mixed-version sync holds collisions without sharing or discarding either artifact's clocks (T-000283).
 - Automatic rule approval prepares identical proposals together and preserves pending receipts across retries. Proposal counts refresh after sync and decisions (T-000287).
 - Incoming task imports use the text, edit clocks, and author history from the same Git commit. A dirty working copy no longer causes a false close or reopen (T-000285).

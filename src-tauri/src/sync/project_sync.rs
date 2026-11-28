@@ -1915,7 +1915,9 @@ pub(crate) fn run_project_sync_in(
     if let Some(git) = git {
         autocommit_portfolio_repos(db, &git, &handled, &mut c);
     }
-    finish_rule_proposals(db, claude_dir.as_deref());
+    for error in finish_rule_proposals(db, claude_dir.as_deref()).errors {
+        c.push(SyncIssue::new(Code::RuleFailed, "Rule proposals").detail(error));
+    }
 
     // v0.20.0: record sync event. SyncResult fields per models.rs — copied + responses + migrated
     let total_changes = (c.copied + c.responses + c.migrated) as i64;

@@ -779,6 +779,15 @@ fn set_status(db: &AppDb, a: &mut RuleAcceptance, status: &str) -> Result<(), St
         a.canon_hash.as_deref(),
     )
     .map_err(|e| e.to_string())?;
+    if a.status == acceptance_status::PREPARED
+        && status == acceptance_status::DECIDED
+        && a.pub_state == acceptance_pub_state::BLOCKED
+    {
+        a.pub_state = acceptance_pub_state::PENDING.to_owned();
+    }
+    if status == acceptance_status::EXPIRED && a.pub_state == acceptance_pub_state::BLOCKED {
+        a.pub_state = acceptance_pub_state::OVERTAKEN.to_owned();
+    }
     a.status = status.to_string();
     Ok(())
 }
@@ -1007,6 +1016,8 @@ pub(crate) struct OpenScan {
 struct CatalogRevision {
     root: PathBuf,
     dev: String,
+    generation: u64,
+    mode: String,
     tips: (Option<String>, Option<String>),
 }
 
@@ -1061,8 +1072,10 @@ pub(crate) fn scan_open_candidates(db: &AppDb) -> OpenScan {
         out.catalogs.insert(
             repo.id,
             CatalogRevision {
+                generation: crate::sync::shared::lifecycle_generation(repo.id, &root),
                 root,
                 dev: dev_branch,
+                mode: state.rule_proposals_mode,
                 tips: cats.tips.clone(),
             },
         );
@@ -1199,9 +1212,15 @@ fn resume_auto_intents(db: &AppDb, claude_dir: Option<&Path>, out: &mut AutoDeci
                     .push(format!("{}: canon changed before application", row.rule));
             }
             Ok(_) => {}
-            Err(e) => out
-                .errors
-                .push(format!("{}.{}: {e}", a.rule, a.proposer_login)),
+            Err(e) => {
+                if a.status == acceptance_status::PREPARED {
+                    if let Err(mark) = db.block_prepared_rule_receipt(&a) {
+                        out.errors.push(mark.to_string());
+                    }
+                }
+                out.errors
+                    .push(format!("{}.{}: {e}", a.rule, a.proposer_login));
+            }
         }
     }
 }
@@ -1238,7 +1257,6 @@ fn prepare_auto_group(
     let git = git()?;
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
     let decided_by = db.github_login().unwrap_or_default().to_ascii_lowercase();
-    let mut checked = std::collections::BTreeSet::new();
     let mut intents = Vec::new();
     let tips = |root: &Path, dev: &str| -> Result<_, String> {
         Ok((
@@ -1247,19 +1265,6 @@ fn prepare_auto_group(
         ))
     };
     for c in eligible {
-        if checked.insert(c.repo_id) {
-            let repo = db.get_repository(c.repo_id).map_err(|e| e.to_string())?;
-            let state = db.get_shared_state(c.repo_id).map_err(|e| e.to_string())?;
-            if state.shared_role.as_deref() != Some("main") || state.rule_proposals_mode != "auto" {
-                return Err("owner or auto policy changed after scan".into());
-            }
-            let root = repo_root(&repo)?;
-            let dev = dev_branch_for(db, c.repo_id, &root).ok_or("dev branch changed")?;
-            let snapshot = &catalogs[&c.repo_id];
-            if root != snapshot.root || dev != snapshot.dev {
-                return Err("owner checkout or branch changed after scan".into());
-            }
-        }
         let receipt = RuleDecisionFile {
             format: 1,
             action: decision_action::ACCEPT.to_string(),
@@ -1287,11 +1292,26 @@ fn prepare_auto_group(
             updated_at: now.clone(),
         });
     }
-    let prepared = db.prepare_auto_acceptances(&intents, || {
-        // A new proposal in a manual repo invalidates the competition
-        // verdict just as a changed revision in the auto repo does.
-        for catalog in catalogs.values() {
-            if tips(&catalog.root, &catalog.dev)? != catalog.tips {
+    // Repo guards are ordered by id. No rule rendering or receipt delivery
+    // runs under them; this short preparation takes no rules guard.
+    let guards: Vec<_> = catalogs
+        .keys()
+        .map(|&id| crate::sync::shared::specs_policy_guard(id))
+        .collect();
+    let _holds: Vec<_> = guards.iter().map(|g| g.lock().unwrap()).collect();
+    let owners: Vec<_> = catalogs
+        .iter()
+        .map(|(&id, c)| (id, c.root.to_string_lossy().into_owned(), c.mode.clone()))
+        .collect();
+    let prepared = db.prepare_auto_acceptances(&intents, Some(&owners), || {
+        for (&id, catalog) in catalogs {
+            let repo = db.get_repository(id).map_err(|e| e.to_string())?;
+            let root = repo_root(&repo)?;
+            if root != catalog.root
+                || crate::sync::shared::lifecycle_generation(id, &root) != catalog.generation
+                || dev_branch_for(db, id, &root).as_deref() != Some(catalog.dev.as_str())
+                || tips(&root, &catalog.dev)? != catalog.tips
+            {
                 return Ok(false);
             }
         }
@@ -1382,7 +1402,7 @@ pub fn decide_rule_proposal(
 ///               (forced txn, then delivery resumes toward `rendered`);
 /// - `dismiss` — leave the local application (`superseded`); the receipt
 ///               keeps publishing regardless — `pub_state` lives its own life.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn resolve_rule_acceptance_conflict(
     db: State<AppDb>,
     repo_id: i64,

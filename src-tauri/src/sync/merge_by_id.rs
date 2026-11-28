@@ -380,6 +380,10 @@ enum Role {
     Attempts,
 }
 
+pub(super) fn todo_status_index(n: usize) -> Option<usize> {
+    (0..n).find(|&i| role_at(SharedFileKind::Todo, n, i) == Role::TaskStatus)
+}
+
 fn role_at(kind: SharedFileKind, n: usize, i: usize) -> Role {
     match kind {
         SharedFileKind::Todo => {

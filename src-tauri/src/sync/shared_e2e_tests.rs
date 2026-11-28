@@ -79,7 +79,7 @@ fn merge_driver_shim() {
 /// section the product registered to exist already (the include comes after it
 /// and so wins); does nothing before that. The flat `sdhflat` driver of inner
 /// recursive merges is redirected the same way (T-000260).
-fn arm_driver(dir: &Path) {
+pub(super) fn arm_driver(dir: &Path) {
     let cfg = dir.join(".git").join("config");
     let text = fs::read_to_string(&cfg).unwrap();
     if text.contains("sdh-test-driver.config") || !text.contains("[merge \"sdh\"]") {
@@ -145,6 +145,7 @@ fn transport_preview_runs_the_driver_on_the_recipient_and_leaves_conflicts_untou
             "sdh",
             "test@example.com",
             &[],
+            &std::collections::BTreeSet::new(),
         )
         .unwrap()
     };

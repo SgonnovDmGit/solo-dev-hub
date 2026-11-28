@@ -12,6 +12,7 @@ pub(super) struct Shortcuts {
     pub stale: Vec<String>,
     pub corrections: Vec<FileChange>,
     pub keep_absent: BTreeSet<String>,
+    pub whole_file_resolutions: BTreeSet<String>,
 }
 
 type Tree = BTreeMap<String, (String, String)>;
@@ -192,7 +193,35 @@ fn plan_trees(
                 }
             }
         }
-        if o == t || (o != b && t != b) {
+        let both_changed = o != t && o != b && t != b;
+        if both_changed && kind.is_none() && uses_whole_file_clock(p) && !sole_writer(p) {
+            let entry = union
+                .as_ref()
+                .and_then(|l| l.get(FILE_KEY))
+                .ok_or_else(|| format!("{p}: no whole-file clock resolves the changed inputs"))?;
+            let bytes =
+                |n: Option<&(String, String)>| n.map(|(_, s)| cat_blob(git, root, s)).transpose();
+            let winner = match file_winner(entry, bytes(o)?.as_deref(), bytes(t)?.as_deref()) {
+                FileWinner::OursHolds => content(o),
+                FileWinner::TheirsHolds => content(t),
+                FileWinner::Tombstone => {
+                    plan.keep_absent.insert(p.clone());
+                    None
+                }
+                FileWinner::NeitherHolds => {
+                    return Err(format!(
+                        "{p}: neither input contains the clocked whole-file winner"
+                    ));
+                }
+            };
+            plan.whole_file_resolutions.insert(p.clone());
+            plan.corrections.push(FileChange {
+                rel_path: p.into(),
+                content: winner,
+            });
+            continue;
+        }
+        if o == t || both_changed {
             continue;
         }
         let take_remote = o == b;

@@ -235,6 +235,7 @@ pub fn sync_tasks_incoming(
     head: (Option<&str>, Option<&str>),
     author_of: AuthorOf,
     clocks: Option<TaskClocks<'_>>,
+    previous_clocks: Option<TaskClocks<'_>>,
 ) -> Result<SyncTasksReport, String> {
     let mut changed: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Some(text) = head.0 {
@@ -263,6 +264,21 @@ pub fn sync_tasks_incoming(
             }
         }
     }
+    let now = chrono::Utc::now().timestamp();
+    let before = task_clock_choices(prev.0, prev.1, previous_clocks, now);
+    let after = task_clock_choices(
+        head.0.unwrap_or_default(),
+        head.1.unwrap_or_default(),
+        clocks,
+        now,
+    );
+    changed.extend(
+        before
+            .reopened
+            .symmetric_difference(&after.reopened)
+            .cloned(),
+    );
+    changed.extend(before.held.symmetric_difference(&after.held).cloned());
     if changed.is_empty() {
         return Ok(SyncTasksReport {
             imported: 0,
@@ -284,6 +300,56 @@ pub fn sync_tasks_incoming(
             clocks,
         },
     )
+}
+
+#[derive(Default)]
+struct TaskClockChoices {
+    reopened: std::collections::HashSet<String>,
+    held: std::collections::BTreeSet<String>,
+}
+
+fn task_clock_choices(
+    todo: &str,
+    done: &str,
+    clocks: Option<TaskClocks<'_>>,
+    now: i64,
+) -> TaskClockChoices {
+    use super::edit_clocks::{field_key, row_key};
+    use super::merge_by_id::{parse, todo_status_index, SharedFileKind};
+    let Some((tl, dl)) = clocks else {
+        return Default::default();
+    };
+    let todo = parse(SharedFileKind::Todo, todo);
+    let done = parse(SharedFileKind::Done, done);
+    let mut choices = TaskClockChoices::default();
+    for (id, &ti) in &todo.by_key {
+        let Some(&di) = done.by_key.get(id) else {
+            continue;
+        };
+        let key = row_key(id);
+        let row = &todo.ents[ti];
+        let Some(open) = tl.live_stamp(&key, row.raw.as_bytes(), now).or_else(|| {
+            // An independent status decision survives field merge without
+            // claiming a source row's hash describes the composed row.
+            tl.get(&key).filter(|e| !e.del && !e.is_quarantined(now))?;
+            let i = todo_status_index(row.fields.len())?;
+            tl.live_stamp(&field_key(id, i), row.fields[i].as_bytes(), now)
+        }) else {
+            continue;
+        };
+        match dl.live_stamp(&key, done.ents[di].raw.as_bytes(), now) {
+            Some(close) if open.t > close.t => {
+                choices.reopened.insert(id.clone());
+            }
+            None if dl.get(&key).is_some_and(|e| !e.del) => {
+                // A done row has no separate status field. When its
+                // binding is lost, neither side proves the ordering.
+                choices.held.insert(id.clone());
+            }
+            _ => {}
+        }
+    }
+    choices
 }
 
 fn sync_tasks_core(
@@ -384,28 +450,22 @@ fn sync_tasks_core(
         todo.require_unfrozen(now_secs)?;
         done.require_unfrozen(now_secs)?;
     }
-    use crate::sync::merge_by_id::{parse, SharedFileKind};
-    let clock_docs = opts.clocks.map(|_| {
-        (
-            parse(SharedFileKind::Todo, todo.unwrap_or_default()),
-            parse(SharedFileKind::Done, done.unwrap_or_default()),
-        )
-    });
-    let todo_wins = |id: &str| -> bool {
-        let Some(((tl, dl), (todo_doc, done_doc))) = opts.clocks.zip(clock_docs.as_ref()) else {
-            return false;
-        };
-        let Some((ti, di)) = todo_doc.by_key.get(id).zip(done_doc.by_key.get(id)) else {
-            return false;
-        };
-        let key = crate::sync::edit_clocks::row_key(id);
-        let te = tl.live_stamp(&key, todo_doc.ents[*ti].raw.as_bytes(), now_secs);
-        let de = dl.live_stamp(&key, done_doc.ents[*di].raw.as_bytes(), now_secs);
-        match (te, de) {
-            (Some(t), Some(d)) => t.t > d.t,
-            _ => false,
-        }
-    };
+    let choices = task_clock_choices(
+        todo.unwrap_or_default(),
+        done.unwrap_or_default(),
+        opts.clocks,
+        now_secs,
+    );
+    if let Some(id) = choices
+        .held
+        .iter()
+        .find(|id| opts.only_ids.is_none_or(|ids| ids.contains(*id)))
+    {
+        return Err(format!(
+            "{id}: cannot compare reopen with an unbound done row; task mirror held"
+        ));
+    }
+    let todo_wins = |id: &str| choices.reopened.contains(id);
     let todo_tasks: Vec<_> = todo_tasks
         .into_iter()
         .filter(|t| {
@@ -1467,7 +1527,16 @@ mod tests {
             "T-000001 | A | 1 | low | in-progress",
         );
         let by_helper = |_: &str| Some("helper".to_string());
-        sync_tasks_incoming(&db, rid, (prev, ""), (Some(&head), None), &by_helper, None).unwrap();
+        sync_tasks_incoming(
+            &db,
+            rid,
+            (prev, ""),
+            (Some(&head), None),
+            &by_helper,
+            None,
+            None,
+        )
+        .unwrap();
 
         let todos = db.list_tasks_by_repo(rid, "todo").unwrap();
         let status = |id: &str| {
@@ -1483,9 +1552,16 @@ mod tests {
         let evs = task_event_authors(&db, rid, "T-000001");
         assert_eq!(evs, vec![("taken".to_string(), Some("helper".to_string()))]);
         // nothing changed -> nothing done
-        let again =
-            sync_tasks_incoming(&db, rid, (&head, ""), (Some(&head), None), &by_helper, None)
-                .unwrap();
+        let again = sync_tasks_incoming(
+            &db,
+            rid,
+            (&head, ""),
+            (Some(&head), None),
+            &by_helper,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(again.events_emitted, 0);
     }
 
@@ -1610,6 +1686,58 @@ mod tests {
         sync_both_files_fixture(&db, &tmp, repo_id, true);
         assert!(db.list_tasks_by_repo(repo_id, "todo").unwrap().is_empty());
         assert_eq!(db.list_tasks_by_repo(repo_id, "done").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_bound_status_survives_a_composed_task_row() {
+        use crate::sync::edit_clocks::{field_key, value_hash, ClockEntry, ClockLedger};
+        use crate::sync::merge_by_id::{parse, todo_status_index, SharedFileKind};
+        let id = "T-000086";
+        let (db, tmp, repo_id) = setup_both_files(id);
+        let root = tmp.path();
+        write_clocks(root, "docs/todo.md", id, 500);
+        write_clocks(root, "docs/done.md", id, 300);
+        let rel = crate::sync::edit_clocks::ledger_path("docs/todo.md");
+        let mut ledger =
+            ClockLedger::parse_at(&std::fs::read(root.join(&rel)).unwrap(), &rel).unwrap();
+        let source = std::fs::read_to_string(root.join("docs/todo.md")).unwrap();
+        let doc = parse(SharedFileKind::Todo, &source);
+        let i = todo_status_index(doc.ents[0].fields.len()).unwrap();
+        ledger.stamp(
+            &field_key(id, i),
+            ClockEntry {
+                h: value_hash(doc.ents[0].fields[i].as_bytes()),
+                t: 500,
+                src: "reopen".into(),
+                del: false,
+            },
+        );
+        std::fs::write(root.join(rel), ledger.serialize().unwrap()).unwrap();
+        std::fs::write(
+            root.join("docs/todo.md"),
+            source.replace("Ghost task", "Merged description"),
+        )
+        .unwrap();
+        sync_both_files_fixture(&db, &tmp, repo_id, true);
+        assert_eq!(db.list_tasks_by_repo(repo_id, "todo").unwrap().len(), 1);
+        assert!(db.list_tasks_by_repo(repo_id, "done").unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_unbound_done_row_does_not_close_a_task_with_a_bound_reopen() {
+        let (db, tmp, repo_id) = setup_both_files("T-000086");
+        let root = tmp.path();
+        write_clocks(root, "docs/todo.md", "T-000086", 500);
+        write_clocks(root, "docs/done.md", "T-000086", 300);
+        sync_both_files_fixture(&db, &tmp, repo_id, true);
+        let path = root.join("docs/done.md");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("Ghost task", "Composed closure")).unwrap();
+        let repo = db.get_repository(repo_id).unwrap();
+        let error = sync_tasks_for_snapshot(&db, &repo, true).unwrap_err();
+        assert!(error.contains("unbound done row"), "{error}");
+        assert_eq!(db.list_tasks_by_repo(repo_id, "todo").unwrap().len(), 1);
+        assert!(db.list_tasks_by_repo(repo_id, "done").unwrap().is_empty());
     }
 
     #[test]

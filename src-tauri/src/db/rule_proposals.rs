@@ -481,18 +481,54 @@ impl AppDb {
         Ok(())
     }
 
-    /// Prepare the entire identical-text cohort before publishing any receipt
-    /// or changing canon. Revalidate Git snapshots while holding the DB CAS.
+    /// Prepare an identical-text cohort without holding the connection
+    /// while Git reads the catalog. Production also freezes the SDH writers
+    /// with the repo guards and checks owner membership in the transaction.
     pub fn prepare_auto_acceptances(
         &self,
         intents: &[RuleAcceptance],
+        owners: Option<&[(i64, String, String)]>,
         revisions_current: impl FnOnce() -> Result<bool, String>,
     ) -> Result<bool, String> {
         let Some(first) = intents.first() else {
             return Ok(false);
         };
+        if !revisions_current()? {
+            return Ok(false);
+        }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction().map_err(|e| e.to_string())?;
+        if let Some(owners) = owners {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, local_path, rule_proposals_mode FROM repositories
+                 WHERE shared_role='main' ORDER BY id",
+                )
+                .map_err(|e| e.to_string())?;
+            let actual = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            let actual = actual
+                .collect::<SqlResult<Vec<_>>>()
+                .map_err(|e| e.to_string())?;
+            if actual.len() != owners.len()
+                || actual.iter().zip(owners).any(
+                    |((id, path, mode), (expected_id, expected_path, expected_mode))| {
+                        id != expected_id
+                            || path.as_ref() != Some(expected_path)
+                            || mode != expected_mode
+                    },
+                )
+            {
+                return Ok(false);
+            }
+        }
         let name = format!("skill.{}.md.tmpl", first.rule);
         let current: Option<String> = tx
             .query_row(
@@ -504,8 +540,7 @@ impl AppDb {
             .map_err(|e| e.to_string())?;
         if !current.is_some_and(|text| {
             crate::sync::rule_proposals::sha256_hex(text.as_bytes()) == first.base_canon_hash
-        }) || !revisions_current()?
-        {
+        }) {
             return Ok(false);
         }
         for a in intents {
@@ -574,11 +609,28 @@ impl AppDb {
     pub fn count_blocked_rule_receipts(&self) -> SqlResult<u32> {
         let conn = self.conn.lock().unwrap();
         let n: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM rule_acceptances WHERE pub_state='blocked' OR status='conflicted'",
+            "SELECT COUNT(*) FROM rule_acceptances
+             WHERE (pub_state='blocked' AND status!='expired') OR status='conflicted'",
             [],
             |r| r.get(0),
         )?;
         Ok(n as u32)
+    }
+
+    pub fn block_prepared_rule_receipt(&self, a: &RuleAcceptance) -> SqlResult<()> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE rule_acceptances SET pub_state='blocked', updated_at=?5
+             WHERE repo_id=?1 AND rule=?2 AND proposer_login=?3 AND decided_rev=?4
+               AND status='prepared' AND pub_state='pending'",
+            rusqlite::params![
+                a.repo_id,
+                a.rule,
+                a.proposer_login,
+                a.decided_rev,
+                utc_now_rfc3339()
+            ],
+        )?;
+        Ok(())
     }
 
     /// T-000264: machine decisions of the last 72 hours — the persisted
@@ -638,7 +690,10 @@ impl AppDb {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE rule_acceptances SET status = ?5, canon_hash = COALESCE(?6, canon_hash),
-                 updated_at = ?7
+                 updated_at = ?7, pub_state = CASE
+                   WHEN ?5='expired' AND pub_state='blocked' THEN 'overtaken'
+                   WHEN status='prepared' AND ?5='decided' AND pub_state='blocked'
+                   THEN 'pending' ELSE pub_state END
              WHERE repo_id = ?1 AND rule = ?2 AND proposer_login = ?3 AND decided_rev = ?4",
             rusqlite::params![
                 repo_id,
@@ -786,6 +841,30 @@ mod tests {
     }
 
     #[test]
+    fn an_expired_prepared_receipt_no_longer_needs_attention() {
+        let db = db();
+        let mut a = acceptance(1, "sdh-a", "alice", "abc", "accept", "prepared", "pending");
+        a.auto_decided = true;
+        db.insert_rule_acceptance(&a).unwrap();
+        db.block_prepared_rule_receipt(&a).unwrap();
+        assert_eq!(db.count_blocked_rule_receipts().unwrap(), 1);
+        db.set_rule_acceptance_status(
+            1,
+            &a.rule,
+            &a.proposer_login,
+            &a.decided_rev,
+            "expired",
+            None,
+        )
+        .unwrap();
+        let row = db.list_rule_acceptances(1).unwrap().pop().unwrap();
+        assert_eq!(row.receipt_json, a.receipt_json);
+        assert_eq!(row.decided_rev, a.decided_rev);
+        assert_eq!(row.pub_state, "overtaken");
+        assert_eq!(db.count_blocked_rule_receipts().unwrap(), 0);
+    }
+
+    #[test]
     fn auto_cohort_checks_revision_and_canon_and_reuses_its_own_write() {
         let db = db();
         seed_canon(&db, "sdh-a", "BASE");
@@ -798,12 +877,18 @@ mod tests {
             a
         };
         let batch = [make("alice", "abc"), make("bob", "def")];
-        assert!(!db.prepare_auto_acceptances(&batch, || Ok(false)).unwrap());
+        assert!(!db
+            .prepare_auto_acceptances(&batch, None, || Ok(false))
+            .unwrap());
         seed_canon(&db, "sdh-a", "EXTERNAL");
-        assert!(!db.prepare_auto_acceptances(&batch, || Ok(true)).unwrap());
+        assert!(!db
+            .prepare_auto_acceptances(&batch, None, || Ok(true))
+            .unwrap());
         assert!(db.list_rule_acceptances(1).unwrap().is_empty());
         seed_canon(&db, "sdh-a", "BASE");
-        assert!(db.prepare_auto_acceptances(&batch, || Ok(true)).unwrap());
+        assert!(db
+            .prepare_auto_acceptances(&batch, None, || Ok(true))
+            .unwrap());
         for a in &batch {
             db.set_rule_acceptance_status(
                 a.repo_id,
