@@ -301,6 +301,11 @@ fn reconcile_bugs_in_checkout(
         None
     };
     let now_secs = chrono::Utc::now().timestamp();
+    if let Some(ledger) = &ledger {
+        // The database is another writer: a legacy restore could resurrect
+        // a frozen row even if both Git tips have already suppressed it.
+        ledger.require_unfrozen(now_secs)?;
+    }
 
     // Build lookup by numeric_id.
     let db_bugs = db
@@ -829,19 +834,21 @@ mod tests {
 
     #[test]
     fn test_quarantined_tombstone_deletes_nothing() {
-        // A far-future stamp decides nothing anywhere — the key is frozen, so
-        // the disappearance is not a fleet verdict and the restore stands.
+        // Reconciliation must neither delete the DB row nor restore it to MD.
         let (db, tmp, rid) = setup_active_bug_missing_from_md();
         let far_future = chrono::Utc::now().timestamp() + 48 * 3600;
         write_tombstone_ledger(tmp.path(), &["B-000001"], far_future);
 
-        reconcile_fixture(&db, &tmp, rid, true);
+        let before = read_bug_reports_md(tmp.path());
+        let error =
+            reconcile_bugs_in_checkout(&db, rid, tmp.path().to_str().unwrap(), true).unwrap_err();
+        assert!(error.contains("r:B-000001"), "{error}");
 
         assert!(
             db.get_bug_by_display_id(rid, "B-000001").unwrap().is_some(),
             "a quarantined tombstone must not delete"
         );
-        assert!(read_bug_reports_md(tmp.path()).contains("B-000001"));
+        assert_eq!(read_bug_reports_md(tmp.path()), before);
     }
 
     #[test]

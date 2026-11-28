@@ -16,6 +16,44 @@ use crate::sync::edit_clocks::{
 };
 use crate::sync::merge_by_id::{parse, skeleton_fingerprint, Doc, Line, SharedFileKind};
 
+/// A quarantined key is safe to carry only when its value does not change.
+/// Extract both snapshots with the same representation the writer stamps.
+pub(super) fn check_frozen(
+    kind: Option<SharedFileKind>,
+    before: Option<&[u8]>,
+    after: Option<&[u8]>,
+    ledger: &ClockLedger,
+    now: i64,
+) -> Result<(), String> {
+    if before == after {
+        return Ok(());
+    }
+    let keys = ledger.quarantined_keys(now);
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let Some(kind) = kind else {
+        return Err(format!("far-future stamp freezes {}", keys[0]));
+    };
+    let snapshot = |value: Option<&[u8]>| -> Result<ClockLedger, String> {
+        let mut snapshot = ClockLedger::new(&ledger.file);
+        if let Some(bytes) = value {
+            let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+            let lf = text.replace("\r\n", "\n");
+            stamp_file_delta(kind, "", &lf, &mut snapshot, now, "");
+        }
+        Ok(snapshot)
+    };
+    let left = snapshot(before)?;
+    let right = snapshot(after)?;
+    for key in keys {
+        if left.get(&key) != right.get(&key) {
+            return Err(format!("far-future stamp freezes {key}"));
+        }
+    }
+    Ok(())
+}
+
 fn entry(h: String, t: i64, src: &str, del: bool) -> ClockEntry {
     ClockEntry {
         h,

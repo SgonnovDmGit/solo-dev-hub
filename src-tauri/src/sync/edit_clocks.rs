@@ -183,9 +183,16 @@ impl ClockLedger {
     pub fn quarantined_keys(&self, now_utc: i64) -> Vec<String> {
         self.entries
             .iter()
-            .filter(|(_, e)| e.t > now_utc + MAX_FUTURE_SKEW_SECS)
+            .filter(|(_, e)| e.is_quarantined(now_utc))
             .map(|(k, _)| k.clone())
             .collect()
+    }
+
+    pub fn require_unfrozen(&self, now: i64) -> Result<(), String> {
+        match self.entries.iter().find(|(_, e)| e.is_quarantined(now)) {
+            Some((key, _)) => Err(format!("{}: far-future stamp freezes {key}", self.file)),
+            None => Ok(()),
+        }
     }
 
     /// The entry that decides `key`, if any — tombstones included.
@@ -197,11 +204,9 @@ impl ClockLedger {
 impl ClockEntry {
     /// True when the stamp lies beyond the trustable future — a wrong-clock
     /// machine wrote it. A quarantined entry never decides resolution: the
-    /// key freezes out of every winner/tombstone read (degraded fallback,
-    /// reported as a sync issue), but the stamp itself is never rewritten —
-    /// when the machine's clock is repaired its honest entries merge back in.
+    /// key may not be changed and the stamp itself is never rewritten.
     pub fn is_quarantined(&self, now_utc: i64) -> bool {
-        self.t > now_utc + MAX_FUTURE_SKEW_SECS
+        self.t > now_utc.saturating_add(MAX_FUTURE_SKEW_SECS)
     }
 }
 

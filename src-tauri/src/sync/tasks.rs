@@ -377,16 +377,16 @@ fn sync_tasks_core(
     // todo wins only strictly newer (ties stay with done, the legacy rule);
     // a missing entry on either side is degraded — the legacy rule stands,
     // because guessing here is how rows flap.
-    // T-000268 tail: a quarantined stamp (far-future, wrong-clock machine)
-    // decides nothing here either — the key is frozen out of the comparison
-    // exactly as in the merge resolution, and the legacy rule stands.
     let now_secs = chrono::Utc::now().timestamp();
+    if let Some((todo, done)) = opts.clocks {
+        todo.require_unfrozen(now_secs)?;
+        done.require_unfrozen(now_secs)?;
+    }
     let todo_wins = |id: &str| -> bool {
         let Some((tl, dl)) = opts.clocks else {
             return false;
         };
-        let live =
-            |e: &&crate::sync::edit_clocks::ClockEntry| !e.del && !e.is_quarantined(now_secs);
+        let live = |e: &&crate::sync::edit_clocks::ClockEntry| !e.del;
         let te = tl.get(&crate::sync::edit_clocks::row_key(id)).filter(live);
         let de = dl.get(&crate::sync::edit_clocks::row_key(id)).filter(live);
         match (te, de) {
@@ -1606,21 +1606,21 @@ mod tests {
 
     #[test]
     fn quarantined_todo_stamp_does_not_resurrect_the_todo_side() {
-        // A far-future todo stamp (wrong-clock machine) is numerically newer
-        // than any honest stamp — without the quarantine filter it would win
-        // every comparison forever. Frozen out, the comparison is degraded and
-        // the legacy done-wins rule stands.
+        // A future stamp must not emit either a deletion or a reopen event.
         let (db, tmp, repo_id) = setup_both_files("T-000086");
         let repo_path = tmp.path().to_path_buf();
         let far_future = chrono::Utc::now().timestamp() + 48 * 3600;
         write_clocks(&repo_path, "docs/todo.md", "T-000086", far_future);
         write_clocks(&repo_path, "docs/done.md", "T-000086", 300);
-        sync_both_files_fixture(&db, &tmp, repo_id, true);
+        let error =
+            sync_tasks_for_repo_in_checkout(&db, repo_id, repo_path.to_str().unwrap(), true)
+                .unwrap_err();
+        assert!(error.contains("r:T-000086"), "{error}");
         assert!(
             db.list_tasks_by_repo(repo_id, "todo").unwrap().is_empty(),
             "a quarantined todo stamp must decide nothing"
         );
-        assert_eq!(db.list_tasks_by_repo(repo_id, "done").unwrap().len(), 1);
+        assert!(db.list_tasks_by_repo(repo_id, "done").unwrap().is_empty());
         std::mem::forget(tmp);
     }
 

@@ -53,6 +53,7 @@ pub(super) fn single_side(
     let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
     let doc = parse(kind, text);
     let now = unix_now();
+    crate::sync::clock_stamp::check_frozen(Some(kind), Some(bytes), None, l, now)?;
     let mut stamped = false;
     let mut kept = 0;
     let mut out = String::new();
@@ -176,6 +177,19 @@ fn plan_trees(
             };
             if let Some(l) = &union {
                 l.serialize()?;
+                if o != t && !l.quarantined_keys(unix_now()).is_empty() {
+                    let bytes = |node: Option<&(String, String)>| {
+                        node.map(|(_, sha)| cat_blob(git, root, sha)).transpose()
+                    };
+                    crate::sync::clock_stamp::check_frozen(
+                        kind,
+                        bytes(o)?.as_deref(),
+                        bytes(t)?.as_deref(),
+                        l,
+                        unix_now(),
+                    )
+                    .map_err(|e| format!("{p}: {e}"))?;
+                }
             }
         }
         if o == t || (o != b && t != b) {
@@ -274,7 +288,7 @@ fn plan_trees(
                 };
                 result
             } else {
-                let Some(e) = l.get(FILE_KEY).filter(|e| !e.is_quarantined(unix_now())) else {
+                let Some(e) = l.get(FILE_KEY) else {
                     continue;
                 };
                 let winner = match file_winner(e, ob.as_deref(), tb.as_deref()) {

@@ -1189,7 +1189,15 @@ fn stamp_worktree(
                 git_sync::show_file_capped(git, root, &head, &clock, MAX_BYTES as u64)?;
             if ledger_only {
                 if let Some(bytes) = &wt_clock {
-                    ClockLedger::parse_at(bytes, &clock)?;
+                    let new = ClockLedger::parse_at(bytes, &clock)?;
+                    if let Some(bytes) = &head_clock {
+                        let old = ClockLedger::parse_at(bytes, &clock)?;
+                        for key in old.quarantined_keys(unix_now()) {
+                            if old.get(&key) != new.get(&key) {
+                                return Err(format!("far-future stamp freezes {key}"));
+                            }
+                        }
+                    }
                 } else if head_clock.is_some() {
                     return Err("a tracked edit-clock ledger cannot be deleted".into());
                 }
@@ -1214,6 +1222,20 @@ fn stamp_worktree(
             };
             let src = stamp_src_marker(&head, &rel);
             let now = unix_now();
+            if let Some(parent) = &parent {
+                for key in parent.quarantined_keys(now) {
+                    if parent.get(&key) != ledger.get(&key) {
+                        return Err(format!("far-future stamp freezes {key}"));
+                    }
+                }
+            }
+            crate::sync::clock_stamp::check_frozen(
+                kind,
+                old.as_deref(),
+                new.as_deref(),
+                &ledger,
+                now,
+            )?;
             let changed = if let Some(kind) = kind {
                 let old = normalize(old.unwrap_or_default());
                 let new = normalize(new.unwrap_or_default());
@@ -1334,10 +1356,8 @@ fn clock_verdict_for_adopt(
         }
     }
     union.serialize()?;
-    let Some(entry) = union
-        .get(FILE_KEY)
-        .filter(|e| !e.is_quarantined(unix_now()))
-    else {
+    union.require_unfrozen(unix_now())?;
+    let Some(entry) = union.get(FILE_KEY) else {
         return Ok(None);
     };
     if entry.del {
@@ -2080,6 +2100,29 @@ fn planned_clock(
         (Some(ledger), None) | (None, Some(ledger)) => ledger,
         (None, None) => return Ok(None),
     };
+    if let Some(rel) = artifact.filter(|_| active.0 || active.1) {
+        if ctx.ours.sha(rel) != ctx.theirs.get(rel).map(String::as_str)
+            && !merged.quarantined_keys(unix_now()).is_empty()
+        {
+            let source = ctx
+                .ours
+                .sha(rel)
+                .map(|sha| ctx.ours.bytes(git, root, rel, sha))
+                .transpose()?;
+            let dest = ctx
+                .theirs
+                .get(rel)
+                .map(|sha| cat_blob(git, root, sha))
+                .transpose()?;
+            crate::sync::clock_stamp::check_frozen(
+                kind_for_path(rel),
+                source.as_deref(),
+                dest.as_deref(),
+                &merged,
+                unix_now(),
+            )?;
+        }
+    }
     let text = merged.serialize()?;
     let change = (Some(text.as_bytes()) != theirs_bytes.as_deref())
         .then(|| FileContent::Bytes(text.into_bytes()));
@@ -2199,21 +2242,7 @@ fn shared_plan_changes(
         // stamp evidence and the positional arms below decide as before.
         let fclock: Option<crate::sync::edit_clocks::ClockEntry> =
             if chronology && wt != br && uses_whole_file_clock(path) && !sole_writer(path) {
-                let union = union();
-                match union.get(crate::sync::edit_clocks::FILE_KEY).cloned() {
-                    Some(e) if e.is_quarantined(unix_now()) => {
-                        // T-000267 quarantine consumption: a far-future stamp on
-                        // the file key freezes it — the winner decides nothing
-                        // (a wrong-clock machine must not rule the fleet), the
-                        // positional fallback takes over, and the freeze is loud.
-                        clock_diags.push(format!(
-                            "{}: file key frozen by a far-future stamp — positional fallback",
-                            path
-                        ));
-                        None
-                    }
-                    other => other,
-                }
+                union().get(crate::sync::edit_clocks::FILE_KEY).cloned()
             } else {
                 None
             };
@@ -2322,6 +2351,11 @@ fn shared_plan_changes(
                         Ok(m) if m.as_bytes() == theirs.as_slice() => Plan::Skip,
                         // Merged bytes are NEW content, not an existing blob.
                         Ok(m) => Plan::Write(FileContent::Bytes(m.into_bytes())),
+                        Err(e) if chronology => {
+                            clock_diags.push(format!("{path}: {e}; content and ledger held"));
+                            changes.retain(|c| c.rel_path != Path::new(&clock));
+                            continue;
+                        }
                         // Not text: leave the branch's copy alone.
                         Err(_) => Plan::Skip,
                     }
@@ -2822,7 +2856,10 @@ pub fn import_incoming(
     let active = protocol_blob(git, root, &head)?.is_some();
     let validate = |rel| {
         if active {
-            committed_ledger(git, root, &head, rel, head_blob[rel].is_some())?;
+            if let Some(ledger) = committed_ledger(git, root, &head, rel, head_blob[rel].is_some())?
+            {
+                ledger.require_unfrozen(unix_now())?;
+            }
         }
         Ok::<_, String>(())
     };
@@ -7094,6 +7131,9 @@ fn activation_delivery(
     for path in source.keys().chain(target.keys()).collect::<BTreeSet<_>>() {
         let owner = shortcuts::read_ledger(git, root, source.get(path), path)?;
         let receiver = shortcuts::read_ledger(git, root, target.get(path), path)?;
+        for ledger in [&owner, &receiver].into_iter().flatten() {
+            ledger.require_unfrozen(unix_now())?;
+        }
         let Some(owner) = owner else { continue };
         if source.get(path) == target.get(path) {
             continue;
@@ -8980,6 +9020,7 @@ pub fn activate_chronology(
         let content =
             String::from_utf8(normalize(content_bytes)).map_err(|e| format!("{rel}: {e}"))?;
         let (clock_rel, before, mut union) = baseline_union(git, &root, &dev_tip, &tips, rel)?;
+        union.require_unfrozen(now)?;
         crate::sync::clock_stamp::stamp_file_baseline(kind, &content, &mut union, now, &src);
         let after = union.serialize()?;
         if Some(after.as_bytes()) != before.as_deref() {
@@ -9003,6 +9044,7 @@ pub fn activate_chronology(
                 continue;
             }
             let (clock_rel, before, mut union) = baseline_union(git, &root, &dev_tip, &tips, rel)?;
+            union.require_unfrozen(now)?;
             let content_bytes = cat_blob(git, &root, &dev_files[rel])?;
             let h = value_hash(&content_bytes);
             let honest = union
@@ -15491,6 +15533,67 @@ mod tests {
     // ----- T-000273: file-level clocked resolution -------------------------
 
     const REQ_REL: &str = "docs/InOutBox/outbox/x/REQ-001_t.md";
+
+    #[test]
+    fn returning_participant_cannot_publish_a_future_tombstone() {
+        use crate::sync::edit_clocks::render_protocol;
+        // The participant's fork is not a recipient until reconnect. Neither
+        // side's version of the artifact should replace the other on return.
+        let dir = stamp_fixture();
+        let d = dir.path();
+        write(d, REQ_REL, "request\n");
+        let path = req_clock_rel();
+        let t = unix_now();
+        write(d, &path, &file_ledger(t - 120, "owner", Some("request\n")));
+        write(
+            d,
+            PROTOCOL_PATH,
+            &render_protocol("2026-11-27T00:00:00Z", "abc"),
+        );
+        g(d, &["add", "-A"]);
+        g(d, &["commit", "-qm", "active fleet"]);
+        g(d, &["checkout", "-qb", "offline"]);
+        std::fs::remove_file(d.join(REQ_REL)).unwrap();
+        let future = file_ledger(t + 48 * 3600, "wrong-clock", None);
+        write(d, &path, &future);
+        g(d, &["add", "-A"]);
+        g(d, &["commit", "-qm", "offline deletion"]);
+        let offline = g(d, &["rev-parse", "HEAD"]);
+        g(d, &["checkout", "-q", "dev"]);
+        write(d, REQ_REL, "owner updated request\n");
+        write(
+            d,
+            &path,
+            &file_ledger(t - 20, "owner", Some("owner updated request\n")),
+        );
+        g(d, &["add", "-A"]);
+        g(d, &["commit", "-qm", "edit while participant offline"]);
+        let spec = vec![REQ_REL.to_string(), path.clone()];
+        let mut diags = Vec::new();
+        let out = |diags: &mut Vec<String>| {
+            plumb_into_branch(&gb(), d, "offline", &spec, "owner", &[], &None, diags).unwrap()
+        };
+        assert_eq!(out(&mut diags), BranchCommit::NothingToCommit);
+        assert_eq!(g(d, &["rev-parse", "offline"]), offline);
+        assert!(
+            diags
+                .iter()
+                .any(|e| e.contains(&path) && e.contains("freezes file")),
+            "{diags:?}"
+        );
+        // The stopped participant repairs the authoritative future register
+        // before rejoining; the recorded deletion was later than the edit.
+        g(d, &["checkout", "-q", "offline"]);
+        let repaired = file_ledger(t - 10, "corrected", None);
+        write(d, &path, &repaired);
+        g(d, &["add", "-A"]);
+        g(d, &["commit", "-qm", "repair clock on affected tip"]);
+        g(d, &["checkout", "-q", "dev"]);
+        diags.clear();
+        assert_eq!(out(&mut diags), BranchCommit::NothingToCommit);
+        assert!(diags.iter().all(|e| !e.contains("far-future")), "{diags:?}");
+        assert_eq!(g(d, &["show", &format!("offline:{path}")]), repaired);
+    }
 
     fn req_clock_rel() -> String {
         format!(

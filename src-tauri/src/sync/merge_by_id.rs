@@ -39,6 +39,7 @@ pub enum MergeError {
     NonUtf8,
     /// The path is not one of the shared files.
     UnknownKind(String),
+    Frozen(String),
 }
 
 impl fmt::Display for MergeError {
@@ -46,6 +47,7 @@ impl fmt::Display for MergeError {
         match self {
             MergeError::NonUtf8 => write!(f, "input is not valid UTF-8"),
             MergeError::UnknownKind(p) => write!(f, "not a shared file: {}", p),
+            MergeError::Frozen(reason) => f.write_str(reason),
         }
     }
 }
@@ -869,6 +871,18 @@ pub fn merge_shared_file_clocked(
     theirs: &str,
     ledger: &ClockLedger,
 ) -> Result<(String, Vec<String>), MergeError> {
+    let clocks = Clocks::new(ledger);
+    let check = |a: &str, b: &str| {
+        crate::sync::clock_stamp::check_frozen(
+            Some(kind),
+            Some(a.as_bytes()),
+            Some(b.as_bytes()),
+            ledger,
+            clocks.now,
+        )
+        .map_err(MergeError::Frozen)
+    };
+    check(ours, theirs)?;
     let mut ent_overrides = entity_bases(
         kind, base, ancestry, versions, ours_seq, theirs_seq, ours, theirs,
     );
@@ -883,7 +897,6 @@ pub fn merge_shared_file_clocked(
         &mut ent_overrides,
         &mut hdr_overrides,
     );
-    let clocks = Clocks::new(ledger);
     let quarantined = ledger.quarantined_keys(clocks.now);
     if !quarantined.is_empty() {
         let shown: Vec<&str> = quarantined.iter().take(3).map(|s| s.as_str()).collect();
@@ -903,6 +916,7 @@ pub fn merge_shared_file_clocked(
         &hdr_overrides,
         Some(&clocks),
     )?;
+    check(ours, &text)?;
     let diags = clocks.diags.into_inner();
     Ok((text, diags))
 }
@@ -2735,12 +2749,8 @@ mod clocked_tests {
 
     #[test]
     fn quarantined_field_stamp_decides_nothing_and_reports() {
-        // Ours moved the status to zulu, theirs to alpha; the ledger stamps
-        // "alpha" in the FAR FUTURE — a wrong-clock machine. Without
-        // quarantine consumption that poisoned stamp wins every merge
-        // forever. Frozen, it decides nothing: the degraded deterministic
-        // fallback keeps ours ("zulu" > "alpha" in content order would pick
-        // zulu whichever machine merges), and the freeze is reported.
+        // Neither input is safe to install on the other when a frozen field
+        // differs. When the field agrees, unrelated edits can still merge.
         let ours = "## v1
 
 - [ ] T-000001 | task | 1 | low | zulu | 2026-10-01
@@ -2753,22 +2763,36 @@ mod clocked_tests {
             &field_key("T-000001", 4),
             ent("alpha", far_future(), "bad", false),
         )]);
-        let (text, diags) = merge6(BASE, ours, theirs, &l);
-        assert!(text.contains("| zulu |"), "{}", text);
-        assert!(!text.contains("| alpha |"), "{}", text);
+        for (a, b) in [(ours, theirs), (theirs, ours)] {
+            let error = merge_shared_file_clocked(
+                SharedFileKind::Todo,
+                BASE,
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
+                a,
+                b,
+                &l,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("r:T-000001.f4"), "{error}");
+        }
+        let independent = theirs.replace("| task |", "| renamed |");
+        let (text, diags) = merge6(theirs, theirs, &independent, &l);
         assert!(
-            diags.iter().any(|d| d.contains("far-future")),
-            "the freeze must be reported: {:?}",
-            diags
+            text.contains("| renamed |") && text.contains("| alpha |"),
+            "{text}"
         );
+        assert!(diags.iter().any(|d| d.contains("far-future")), "{diags:?}");
     }
 
     #[test]
     fn quarantined_tombstone_cannot_delete_a_honestly_edited_row() {
         // Ours edited the row (honest stamp t=100), theirs deleted it and a
         // wrong-clock machine stamped the tombstone in the far future.
-        // Unconsumed, the poisoned tombstone deletes the row on every merge.
-        // Frozen, the honest edit stamp stands alone and the row survives.
+        // Freeze protects both the live edit and the deletion from a write.
         let live = "- [ ] T-000001 | task | 1 | low | in-progress | 2026-10-01";
         let ours_with_row = format!(
             "## v1
@@ -2789,10 +2813,25 @@ mod clocked_tests {
         // the tombstone is the key's entry (later stamp won the CRDT merge),
         // so the freeze must come from quarantine, not from losing the union.
         let l = ledger_of(&[(&row_key("T-000001"), tomb)]);
-        let (text, _) = merge6(BASE, &ours_with_row, deleted_side, &l);
-        // With the tombstone frozen there is no deletion evidence at all;
-        // the row changed vs base, so the conservative survivor rule keeps it.
-        assert!(text.contains("T-000001"), "{}", text);
+        for (a, b) in [
+            (ours_with_row.as_str(), deleted_side),
+            (deleted_side, ours_with_row.as_str()),
+        ] {
+            let error = merge_shared_file_clocked(
+                SharedFileKind::Todo,
+                BASE,
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
+                a,
+                b,
+                &l,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("r:T-000001"), "{error}");
+        }
         // And sanity: a NON-quarantined tombstone still deletes it.
         let honest_tomb = {
             let mut e = ent("", 400, "sdel", true);
