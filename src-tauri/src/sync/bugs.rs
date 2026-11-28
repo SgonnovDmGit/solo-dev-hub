@@ -392,39 +392,26 @@ fn reconcile_bugs_in_checkout(
         if md_ids.contains(&db_bug.numeric_id) {
             continue;
         }
-        if db_bug.status == "confirmed" && db_bug.archived_from_md_at.is_none() {
+        // A winning committed deletion takes precedence over acknowledging
+        // a local confirmation. A missing whole document is not a row verdict.
+        let fleet_deleted = file_exists
+            && ledger.as_ref().is_some_and(|l| {
+                l.tombstone(
+                    &crate::sync::edit_clocks::row_key(&db_bug.display_id),
+                    now_secs,
+                )
+                .is_some()
+            });
+        if fleet_deleted {
+            db.delete_bug(db_bug.id).map_err(|e| e.to_string())?;
+        } else if db_bug.status == "confirmed" && db_bug.archived_from_md_at.is_none() {
             db.mark_bug_archived_from_md(db_bug.id)
                 .map_err(|e| e.to_string())?;
         } else if db_bug.status != "confirmed" {
-            // T-000268 (owner's decision 2026-11-29, spec open question 1
-            // variant b): a tombstone the merge resolution already honoured —
-            // the row is absent from the merged file — is a fleet deletion,
-            // not an LLM slip: the database row follows it, events and all
-            // (ON DELETE CASCADE). A locally authored deletion of an active
-            // row never survives long enough to be stamped, because this
-            // restore runs before the auto-commit in the same pass — so a
-            // tombstone present in the ledger can only have arrived from the
-            // fleet. Guards, each leaving the legacy restore in place: the
-            // file itself is gone (nothing is a row-level verdict then), no
-            // ledger entry, or a quarantined far-future stamp, which decides
-            // nothing anywhere.
-            let fleet_deleted = file_exists
-                && ledger
-                    .as_ref()
-                    .and_then(|l| l.get(&crate::sync::edit_clocks::row_key(&db_bug.display_id)))
-                    .is_some_and(|e| e.del && !e.is_quarantined(now_secs));
-            if fleet_deleted {
-                eprintln!(
-                    "[reconcile_bugs repo={}] bug {} tombstoned fleet-wide — deleting the DB row (owner decision)",
-                    repo_id, db_bug.display_id
-                );
-                db.delete_bug(db_bug.id).map_err(|e| e.to_string())?;
-            } else {
-                eprintln!(
-                    "[reconcile_bugs repo={}] bug {} deleted from MD by LLM — restore on regen",
-                    repo_id, db_bug.display_id
-                );
-            }
+            eprintln!(
+                "[reconcile_bugs repo={}] bug {} deleted from MD by LLM — restore on regen",
+                repo_id, db_bug.display_id
+            );
         }
     }
 
@@ -852,10 +839,10 @@ mod tests {
     }
 
     #[test]
-    fn test_confirmed_bug_archives_even_with_a_tombstone() {
-        // Confirmed rows never resurrect — their archive flow already converges.
-        // The tombstone changes nothing: archive-mark, not deletion (the history
-        // of a confirmed bug is kept in the DB).
+    fn confirmed_cleanup_tombstone_removes_confirmed_and_unconfirmed_mirrors() {
+        use crate::sync::clock_stamp::stamp_file_delta;
+        use crate::sync::edit_clocks::{ledger_path, ClockLedger};
+        use crate::sync::merge_by_id::SharedFileKind;
         let (db, tmp, rid) = setup_repo_with_dir();
         db.set_bugs_migrated_at(rid, "2026-03-01T00:00:00Z")
             .unwrap();
@@ -872,23 +859,35 @@ mod tests {
             Some("2026-03-05T00:00:00Z"),
         )
         .unwrap();
+        regenerate_bugs_md(&db, rid).unwrap();
+        let before = read_bug_reports_md(tmp.path());
+        assert!(before.contains("B-000001"));
         write_bug_reports_md(tmp.path(), &[]);
-        write_tombstone_ledger(
-            tmp.path(),
-            &["B-000001"],
-            chrono::Utc::now().timestamp() - 60,
+        let after = read_bug_reports_md(tmp.path());
+        let mut ledger = ClockLedger::new(BUG_REPORTS_REL);
+        stamp_file_delta(
+            SharedFileKind::Bugs,
+            &before,
+            &after,
+            &mut ledger,
+            100,
+            "confirmed cleanup",
         );
+        let (receiver, other, receiver_id) = setup_active_bug_missing_from_md();
+        for root in [tmp.path(), other.path()] {
+            let path = root.join(ledger_path(BUG_REPORTS_REL));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, ledger.serialize().unwrap()).unwrap();
+        }
 
         reconcile_fixture(&db, &tmp, rid, true);
-
-        let bug = db
-            .get_bug_by_display_id(rid, "B-000001")
+        reconcile_fixture(&receiver, &other, receiver_id, true);
+        assert!(db.get_bug_by_display_id(rid, "B-000001").unwrap().is_none());
+        assert!(receiver
+            .get_bug_by_display_id(receiver_id, "B-000001")
             .unwrap()
-            .expect("a confirmed bug is archived, never deleted");
-        assert!(
-            bug.archived_from_md_at.is_some(),
-            "archived, as the LLM-ack flow would"
-        );
+            .is_none());
+        assert!(!read_bug_reports_md(other.path()).contains("B-000001"));
     }
 
     #[test]

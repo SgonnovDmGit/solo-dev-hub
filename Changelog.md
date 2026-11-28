@@ -5,6 +5,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 ## [Unreleased]
 
 ### Fixed
+- A valid deletion clock takes precedence over local confirmation when a bug row is absent. The deletion also reaches participants who never saw the confirmation (T-000284).
 - Shared document merges honor deleted headings and notes without disturbing surviving notes. Both input orders use the same skeleton when no valid structure stamp exists (T-000282).
 - Task reconciliation compares stamps only when they match the actual row text. Row moves and checkbox changes use their own clock keys (T-000281).
 - Removing an unknown approval marker rejects paths and filesystem aliases of a live rule's marker. The neighboring rule text is left untouched (T-000286).
