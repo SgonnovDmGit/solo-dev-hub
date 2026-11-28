@@ -299,7 +299,9 @@ pub(crate) fn parse(kind: SharedFileKind, input: &str) -> Doc {
 // UTC-chronology resolution (T-000267 / spec 2026-11-27-shared-sync-utc-chronology)
 // ---------------------------------------------------------------------------
 
-use crate::sync::edit_clocks::{field_key, row_key, value_hash, ClockEntry, ClockLedger};
+use crate::sync::edit_clocks::{field_key, row_key, ClockEntry, ClockLedger};
+#[cfg(test)]
+use crate::sync::edit_clocks::value_hash;
 use std::cell::RefCell;
 
 /// The clocked-resolution context: the union ledger of both sides plus the
@@ -342,15 +344,7 @@ fn valid_stamp<'a>(
     value: &str,
     now: i64,
 ) -> Option<&'a ClockEntry> {
-    let e = ledger.get(key)?;
-    if e.is_quarantined(now) {
-        return None;
-    }
-    if !e.del && e.h == value_hash(value.as_bytes()) {
-        Some(e)
-    } else {
-        None
-    }
+    ledger.live_stamp(key, value.as_bytes(), now)
 }
 
 /// The clocked both-changed arbiter: the side whose value carries the later
@@ -515,6 +509,17 @@ fn merge_both(
     t: &Ent,
     clocks: Option<&Clocks>,
 ) -> Merged {
+    use crate::sync::edit_clocks::{row_marker_key, row_section_key};
+    let section = || {
+        pick(
+            Role::Other,
+            b.map(|b| b.section.as_str()),
+            &o.section,
+            &t.section,
+            clocks,
+            clocks.map(|_| row_section_key(&o.key)),
+        )
+    };
     // Fields of different arity (legacy lines): no positional merge possible.
     // Clocked mode: the whole row is one unit keyed by `r:<id>` (spec D2 —
     // legacy rows fall back to row-level stamps). Positional mode unchanged:
@@ -522,9 +527,8 @@ fn merge_both(
     if o.fields.len() != t.fields.len() {
         if let Some(c) = clocks {
             let w = pick_clocked(c, &row_key(&o.key), &o.raw, &t.raw);
-            let src_side = if w == t.raw { t } else { o };
             return Merged {
-                section: src_side.section.clone(),
+                section: section(),
                 line: w,
             };
         }
@@ -537,25 +541,13 @@ fn merge_both(
     }
     let n = o.fields.len();
     let bf = b.filter(|b| b.fields.len() == n);
-    // Marker and section carry no field index of their own — in clocked mode
-    // they resolve by the row-level stamp (granularity caveat: the row stamp
-    // is the row's latest edit of any kind, documented in the spec's D2).
-    let rowk = clocks.map(|_| row_key(&o.key));
     let marker = pick(
         Role::Other,
         b.map(|b| b.marker.as_str()),
         &o.marker,
         &t.marker,
         clocks,
-        rowk.clone(),
-    );
-    let section = pick(
-        Role::Other,
-        b.map(|b| b.section.as_str()),
-        &o.section,
-        &t.section,
-        clocks,
-        rowk,
+        clocks.map(|_| row_marker_key(&o.key)),
     );
     let fields: Vec<String> = (0..n)
         .map(|i| {
@@ -577,7 +569,10 @@ fn merge_both(
     } else {
         build_line(o, &marker, &fields)
     };
-    Merged { section, line }
+    Merged {
+        section: section(),
+        line,
+    }
 }
 
 fn decide(
@@ -856,9 +851,8 @@ pub fn merge_shared_file_with_ancestors(
 /// plus the diagnostics the caller surfaces as sync issues — a merge that had
 /// to decide without valid stamps is degraded, never silent.
 ///
-/// Slice 1 scope: entity fields, marker/section (row-level stamp) and
-/// existence. Structure keying (`__structure__`) and prose clocks land in the
-/// next slice — until then ordering and prose follow the positional assembly.
+/// Row existence, fields, section and marker use separate clock keys, each
+/// bound to the exact representation the decision compares.
 pub fn merge_shared_file_clocked(
     kind: SharedFileKind,
     base: &str,
@@ -2747,6 +2741,46 @@ mod clocked_tests {
             + 48 * 3600
     }
 
+    #[test]
+    fn section_and_marker_stamps_bind_to_their_own_values() {
+        use crate::sync::edit_clocks::{row_marker_key, row_section_key};
+        let kind = SharedFileKind::Todo;
+        let o = parse(
+            kind,
+            "## v9\n- [ ] T-000001 | a | 1 | low | open | 2026-10-01\n",
+        );
+        let t = parse(
+            kind,
+            "## v2\n- T-000001 | a | 1 | low | open | 2026-10-01\n",
+        );
+        let (o, t) = (&o.ents[0], &t.ents[0]);
+        let valid = ledger_of(&[
+            (
+                &row_section_key(&o.key),
+                ent(&t.section, 100, "section", false),
+            ),
+            (
+                &row_marker_key(&o.key),
+                ent(&t.marker, 100, "marker", false),
+            ),
+        ]);
+        let result = merge_both(kind, None, o, t, Some(&Clocks::new(&valid)));
+        assert_eq!(result.section, "v2");
+        assert_eq!(result.line, t.raw);
+        let legacy = ledger_of(&[(&row_key(&o.key), ent(&t.raw, 900, "legacy", false))]);
+        let clocks = Clocks::new(&legacy);
+        let result = merge_both(kind, None, o, t, Some(&clocks));
+        assert_eq!(result.section, "v9");
+        let diags = clocks.diags.into_inner();
+        assert!(
+            diags.iter().any(|d| d.contains(&row_section_key(&o.key))),
+            "{diags:?}"
+        );
+        assert!(
+            diags.iter().any(|d| d.contains(&row_marker_key(&o.key))),
+            "{diags:?}"
+        );
+    }
     #[test]
     fn quarantined_field_stamp_decides_nothing_and_reports() {
         // Neither input is safe to install on the other when a frozen field

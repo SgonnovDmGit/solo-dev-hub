@@ -12,7 +12,8 @@
 // rule internally: a stale pass can never overwrite a newer decision.
 
 use crate::sync::edit_clocks::{
-    field_key, header_key, prose_key, row_key, value_hash, ClockEntry, ClockLedger, STRUCTURE_KEY,
+    field_key, header_key, prose_key, row_key, row_marker_key, row_section_key, value_hash,
+    ClockEntry, ClockLedger, STRUCTURE_KEY,
 };
 use crate::sync::merge_by_id::{parse, skeleton_fingerprint, Doc, Line, SharedFileKind};
 
@@ -87,6 +88,20 @@ pub fn stamp_file_delta(
         let oe = o.by_key.get(key).map(|&i| &o.ents[i]);
         let ne = n.by_key.get(key).map(|&i| &n.ents[i]);
         let rk = row_key(key);
+        if let Some(next) = ne {
+            if oe.is_none_or(|e| e.section != next.section) {
+                changed |= ledger.stamp(
+                    &row_section_key(key),
+                    entry(value_hash(next.section.as_bytes()), now, src, false),
+                );
+            }
+            if oe.is_none_or(|e| e.marker != next.marker) {
+                changed |= ledger.stamp(
+                    &row_marker_key(key),
+                    entry(value_hash(next.marker.as_bytes()), now, src, false),
+                );
+            }
+        }
         match (oe, ne) {
             (Some(_), None) => {
                 // Deleted on this branch — the tombstone IS the decision.
@@ -118,14 +133,6 @@ pub fn stamp_file_delta(
                     }
                     // Different arity: row-level stamp alone carries the
                     // decision (spec D2 legacy fallback), no field keys.
-                } else if a.section != x.section {
-                    // A pure section move leaves the raw line untouched, so
-                    // the content diff above cannot see it — but the move IS
-                    // a decision about the row. Re-stamp the row key with the
-                    // same hash and the newer time: the stamp stays valid for
-                    // the value and the section resolution gets its time axis.
-                    changed |=
-                        ledger.stamp(&rk, entry(value_hash(x.raw.as_bytes()), now, src, false));
                 }
             }
             (None, None) => {}
@@ -454,19 +461,17 @@ mod tests {
     }
 
     #[test]
-    fn section_move_restamps_row_with_same_hash() {
+    fn section_move_stamps_only_position_not_row_bytes() {
         let base = "## v1\n\n- [ ] T-000001 | a | 1 | low | open | 2026-10-01\n\n## v2\n\n";
         let moved = "## v1\n\n\n## v2\n\n- [ ] T-000001 | a | 1 | low | open | 2026-10-01\n";
         let mut l = ledger();
         stamp_file_delta(SharedFileKind::Todo, base, moved, &mut l, 100, "c1");
         let e = l
-            .get(&row_key("T-000001"))
-            .expect("move must restamp the row");
-        assert_eq!(
-            e.h,
-            value_hash("- [ ] T-000001 | a | 1 | low | open | 2026-10-01".as_bytes())
-        );
+            .get(&row_section_key("T-000001"))
+            .expect("move must stamp the new section");
+        assert_eq!(e.h, value_hash(b"v2"));
         assert!(!e.del);
+        assert!(l.get(&row_key("T-000001")).is_none());
     }
 
     #[test]

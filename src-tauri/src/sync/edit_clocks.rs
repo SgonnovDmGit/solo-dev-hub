@@ -199,6 +199,11 @@ impl ClockLedger {
     pub fn get(&self, key: &str) -> Option<&ClockEntry> {
         self.entries.get(key)
     }
+
+    pub fn live_stamp(&self, key: &str, value: &[u8], now: i64) -> Option<&ClockEntry> {
+        self.get(key)
+            .filter(|e| !e.del && !e.is_quarantined(now) && e.h == value_hash(value))
+    }
 }
 
 impl ClockEntry {
@@ -269,6 +274,14 @@ pub fn render_protocol(activated_at: &str, baseline_commit: &str) -> String {
 
 pub fn row_key(id: &str) -> String {
     format!("r:{}", id)
+}
+
+pub fn row_section_key(id: &str) -> String {
+    format!("r:{id}.s")
+}
+
+pub fn row_marker_key(id: &str) -> String {
+    format!("r:{id}.m")
 }
 
 pub(crate) fn read_worktree_file(

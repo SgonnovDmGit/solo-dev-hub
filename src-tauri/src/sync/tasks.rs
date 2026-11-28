@@ -382,13 +382,23 @@ fn sync_tasks_core(
         todo.require_unfrozen(now_secs)?;
         done.require_unfrozen(now_secs)?;
     }
+    use crate::sync::merge_by_id::{parse, SharedFileKind};
+    let clock_docs = opts.clocks.map(|_| {
+        (
+            parse(SharedFileKind::Todo, todo.unwrap_or_default()),
+            parse(SharedFileKind::Done, done.unwrap_or_default()),
+        )
+    });
     let todo_wins = |id: &str| -> bool {
-        let Some((tl, dl)) = opts.clocks else {
+        let Some(((tl, dl), (todo_doc, done_doc))) = opts.clocks.zip(clock_docs.as_ref()) else {
             return false;
         };
-        let live = |e: &&crate::sync::edit_clocks::ClockEntry| !e.del;
-        let te = tl.get(&crate::sync::edit_clocks::row_key(id)).filter(live);
-        let de = dl.get(&crate::sync::edit_clocks::row_key(id)).filter(live);
+        let Some((ti, di)) = todo_doc.by_key.get(id).zip(done_doc.by_key.get(id)) else {
+            return false;
+        };
+        let key = crate::sync::edit_clocks::row_key(id);
+        let te = tl.live_stamp(&key, todo_doc.ents[*ti].raw.as_bytes(), now_secs);
+        let de = dl.live_stamp(&key, done_doc.ents[*di].raw.as_bytes(), now_secs);
         match (te, de) {
             (Some(t), Some(d)) => t.t > d.t,
             _ => false,
@@ -1479,18 +1489,23 @@ mod tests {
     // T-000268: the clocked todo/done split-state resolution.
     fn write_clocks(repo_path: &std::path::Path, file: &str, id: &str, t: i64) {
         use crate::sync::edit_clocks::{
-            ledger_file_name, row_key, ClockEntry, ClockLedger, CLOCKS_DIR,
+            ledger_file_name, row_key, value_hash, ClockEntry, ClockLedger, CLOCKS_DIR,
         };
+        use crate::sync::merge_by_id::{kind_for_path, parse};
+        let text = std::fs::read_to_string(repo_path.join(file)).unwrap();
+        let doc = parse(kind_for_path(file).unwrap(), &text);
         let mut l = ClockLedger::new(file);
-        l.entries.insert(
-            row_key(id),
-            ClockEntry {
-                h: String::new(),
-                t,
-                src: format!("src{}", t),
-                del: false,
-            },
-        );
+        if let Some(i) = doc.by_key.get(id) {
+            l.entries.insert(
+                row_key(id),
+                ClockEntry {
+                    h: value_hash(doc.ents[*i].raw.as_bytes()),
+                    t,
+                    src: format!("src{}", t),
+                    del: false,
+                },
+            );
+        }
         let dir = repo_path.join(CLOCKS_DIR);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(ledger_file_name(file)), l.serialize().unwrap()).unwrap();
@@ -1579,6 +1594,19 @@ mod tests {
         );
         assert_eq!(db.list_tasks_by_repo(repo_id, "done").unwrap().len(), 1);
         std::mem::forget(tmp);
+    }
+
+    #[test]
+    fn a_later_stamp_for_different_todo_bytes_does_not_reopen() {
+        let (db, tmp, repo_id) = setup_both_files("T-000086");
+        write_clocks(tmp.path(), "docs/todo.md", "T-000086", 500);
+        write_clocks(tmp.path(), "docs/done.md", "T-000086", 300);
+        let todo = tmp.path().join("docs/todo.md");
+        let text = std::fs::read_to_string(&todo).unwrap();
+        std::fs::write(&todo, text.replace("Ghost task", "Different text")).unwrap();
+        sync_both_files_fixture(&db, &tmp, repo_id, true);
+        assert!(db.list_tasks_by_repo(repo_id, "todo").unwrap().is_empty());
+        assert_eq!(db.list_tasks_by_repo(repo_id, "done").unwrap().len(), 1);
     }
 
     #[test]
