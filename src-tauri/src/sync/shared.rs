@@ -12838,11 +12838,18 @@ mod tests {
                 helper_todo
             );
         }
-        // Main's own dev diverged from the helper's push to it: this pass
-        // retries it after phase B's commit. A rejected push is not a
-        // confirmed merge conflict and must not arm the manual Merge button.
+        // The dirty owner checkout deferred the merge, but the shared
+        // payload already reached origin/dev on top of the helper's push.
         assert_eq!(fx.main_status(), None);
-        assert!(codes(&out).contains(&Code::SharedMergeDeferred));
+        assert!(
+            out.issues.is_empty(),
+            "a successful detached publish must not warn: {:?}",
+            out.issues
+        );
+        let dev_todo = fx.remote_file("dev", "docs/todo.md").unwrap();
+        for id in ["T-000001", "T-500000", "T-500001"] {
+            assert!(dev_todo.contains(id), "origin/dev lacks {id}:\n{dev_todo}");
+        }
         // Neither checkout was touched by the plumbing.
         assert_eq!(
             g(&fx.helper_dir, &["branch", "--show-current"]),
