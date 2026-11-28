@@ -2,12 +2,15 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Changelog.ru.md](Changelog.ru.md).
 
-## [Unreleased]
+## [1.25.1] — 2026-11-29
 
 ### Changed
 - Shared repositories enable UTC chronology automatically after a successful fresh owner sync once all published versions meet the existing gate (T-000288).
 
 ### Fixed
+- The Dashboard remains usable during the first portfolio sync. Rule delivery and repository reconciliation run in order in the background (T-000289).
+- Shared sync fast-forwards clean linked worktrees and merges verified transport-only histories without publishing personal commits. It asks for a manual merge only when it confirms a conflict (T-000290).
+- Announcement acknowledgments still travel through Git, but their validity depends on the reader and the announcement revision, not the file's edit clock (T-000278).
 - Chronology activation waits for converged owner and participant branches; publishing is tied to verified branch tips and cannot recreate a deleted owner branch (T-000288, T-000290).
 - Clocked REQ merges retain the winning whole document, and task imports retain composed reopen decisions and the author of clock-only changes (T-000276, T-000281, T-000285).
 - Rule auto-approval rechecks manual competitor bindings without blocking UI database reads, and failed receipts are visible while they await retry (T-000287, T-000289).
