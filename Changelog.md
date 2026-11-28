@@ -8,6 +8,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 - Shared repositories enable UTC chronology automatically after a successful fresh owner sync once all published versions meet the existing gate (T-000288).
 
 ### Fixed
+- Clock files with ambiguous legacy names move to separate validated paths once all writers support the new names. Mixed-version sync holds collisions without sharing or discarding either artifact's clocks (T-000283).
 - Automatic rule approval prepares identical proposals together and preserves pending receipts across retries. Proposal counts refresh after sync and decisions (T-000287).
 - Incoming task imports use the text, edit clocks, and author history from the same Git commit. A dirty working copy no longer causes a false close or reopen (T-000285).
 - A valid deletion clock takes precedence over local confirmation when a bug row is absent. The deletion also reaches participants who never saw the confirmation (T-000284).

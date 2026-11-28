@@ -2,7 +2,9 @@
 //! file change. Check the tree it would select against the same UTC clocks
 //! as plumbing, before moving a ref or touching a checkout.
 use super::*;
-use crate::sync::edit_clocks::{ledger_file_name, ClockLedger, CLOCKS_DIR, FILE_KEY, MAX_BYTES};
+use crate::sync::edit_clocks::{
+    encoded_ledger_path, ledger_path, read_pair, ClockLedger, FILE_KEY, MAX_BYTES,
+};
 use crate::sync::merge_by_id::{parse, Line, SharedFileKind};
 
 #[derive(Default)]
@@ -46,7 +48,7 @@ pub(super) fn single_side(
     l: &ClockLedger,
     keep_unstamped: bool,
 ) -> Result<Option<Option<Vec<u8>>>, String> {
-    use crate::sync::edit_clocks::{row_key, value_hash};
+    use crate::sync::edit_clocks::row_key;
     if l.entries.is_empty() {
         return Ok(None);
     }
@@ -60,18 +62,12 @@ pub(super) fn single_side(
     for (line, raw) in doc.lines.iter().zip(text.split_inclusive('\n')) {
         if let Line::Ent(i) = line {
             let row = &doc.ents[*i];
-            let decision = l
-                .get(&row_key(&row.key))
-                .filter(|e| !e.is_quarantined(now))
-                .and_then(|e| {
-                    if e.del {
-                        Some(false)
-                    } else if e.h == value_hash(row.raw.as_bytes()) {
-                        Some(true)
-                    } else {
-                        None
-                    }
-                });
+            let key = row_key(&row.key);
+            let decision = if l.tombstone(&key, now).is_some() {
+                Some(false)
+            } else {
+                l.live_stamp(&key, row.raw.as_bytes(), now).map(|_| true)
+            };
             stamped |= decision.is_some();
             if !decision.unwrap_or(keep_unstamped) {
                 continue;
@@ -152,18 +148,22 @@ fn plan_trees(
     for p in ours.keys().chain(theirs.keys()).collect::<BTreeSet<_>>() {
         let (o, t, b) = (ours.get(p), theirs.get(p), ancestor.get(p));
         let kind = kind_for_path(p);
-        let clock = format!("{CLOCKS_DIR}/{}", ledger_file_name(p));
+        let clock = ledger_path(p);
+        let encoded =
+            encoded_ledger_path(p).filter(|e| ours.contains_key(e) || theirs.contains_key(e));
         let mut union = None;
         if (kind.is_some() || uses_whole_file_clock(p))
-            && (o != t || ours.get(&clock) != theirs.get(&clock))
+            && (o != t
+                || ours.get(&clock) != theirs.get(&clock)
+                || encoded
+                    .as_ref()
+                    .is_some_and(|e| ours.get(e) != theirs.get(e)))
         {
-            let side = |tree: &Tree, present, active, name| match read_ledger(
-                git,
-                root,
-                tree.get(&clock),
-                &clock,
+            let side = |tree: &Tree, present, active, name| match read_pair(
+                p,
+                encoded.as_deref(),
+                |rel| read_ledger(git, root, tree.get(rel), rel),
             )? {
-                Some(l) if l.file != *p => Err(format!("{clock}: ledger belongs to {}", l.file)),
                 None if active && (present || b.is_some()) => {
                     Err(format!("{clock}: missing edit clocks on {name} for {p}"))
                 }

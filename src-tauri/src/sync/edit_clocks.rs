@@ -42,16 +42,37 @@ fn hex_lower(bytes: &[u8]) -> String {
     s
 }
 
-/// Encode a repo-relative shared path into a ledger file name:
-/// `docs/todo.md` -> `docs--todo.md.json`. Slashes are the only separator
-/// in repo paths; `--` cannot collide with real names since `/` never
-/// appears inside a single path component.
+/// The legacy filename. A literal `--` can alias one or more separators.
 pub fn ledger_file_name(repo_path: &str) -> String {
     format!("{}.json", repo_path.replace(['/', '\\'], "--"))
 }
 
 pub fn ledger_path(repo_path: &str) -> String {
     format!("{CLOCKS_DIR}/{}", ledger_file_name(repo_path))
+}
+
+/// Shared folders under docs have distinct, fixed names. Within each folder,
+/// nested components and literal double dashes are ambiguous in the old
+/// namespace. Top-level standalone files and plain leaf names stay legacy.
+pub fn encoded_ledger_path(rel: &str) -> Option<String> {
+    let tail = rel.strip_prefix("docs/")?.split_once('/')?.1;
+    if !tail.contains(['/', '\\']) && !tail.contains("--") {
+        return None;
+    }
+    if rel
+        .split('/')
+        .any(|p| p.is_empty() || matches!(p, "." | ".."))
+    {
+        return None;
+    }
+    // Hex is case-invariant on Windows. Bound each component independently
+    // of the maximum length of the original basename.
+    let hex = hex_lower(rel.as_bytes());
+    let chunks: Vec<_> = (0..hex.len())
+        .step_by(120)
+        .map(|i| &hex[i..(i + 120).min(hex.len())])
+        .collect();
+    Some(format!("{CLOCKS_DIR}/v2/{}.json", chunks.join("/")))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,18 +149,11 @@ impl ClockLedger {
         Ok(())
     }
 
-    pub fn parse_for(bytes: &[u8], rel: &str) -> Result<Self, String> {
-        let path = ledger_path(rel);
-        let ledger = Self::parse(bytes, &path)?;
-        if ledger.file != rel {
-            return Err(format!("{path}: ledger belongs to {}", ledger.file));
-        }
-        Ok(ledger)
-    }
-
     pub fn parse_at(bytes: &[u8], path: &str) -> Result<Self, String> {
         let ledger = Self::parse(bytes, path)?;
-        if ledger_path(&ledger.file) != path {
+        if ledger_path(&ledger.file) != path
+            && encoded_ledger_path(&ledger.file).as_deref() != Some(path)
+        {
             return Err(format!("{path}: ledger belongs to {}", ledger.file));
         }
         Ok(ledger)
@@ -211,6 +225,35 @@ impl ClockLedger {
         self.get(key)
             .filter(|e| e.del && e.h.is_empty() && !e.is_quarantined(now))
     }
+}
+
+/// After migration a ref may retain the previous legacy register. Merge
+/// that evidence only for its actual owner, never for the colliding path.
+pub(super) fn read_pair(
+    rel: &str,
+    encoded: Option<&str>,
+    mut read: impl FnMut(&str) -> Result<Option<ClockLedger>, String>,
+) -> Result<Option<ClockLedger>, String> {
+    let legacy = ledger_path(rel);
+    let old = match read(&legacy)? {
+        Some(l) if l.file != rel && encoded.is_none() => {
+            return Err(format!("{legacy}: ledger belongs to {}, not {rel}", l.file));
+        }
+        old => old.filter(|l| l.file == rel),
+    };
+    let new = match encoded {
+        Some(path) => read(path)?,
+        None => None,
+    };
+    if let Some(l) = &new {
+        if l.file != rel {
+            return Err(format!("encoded ledger belongs to {}, not {rel}", l.file));
+        }
+    }
+    Ok(match (old, new) {
+        (Some(l), Some(r)) => Some(l.merge(&r)),
+        (l, r) => l.or(r),
+    })
 }
 
 impl ClockEntry {
@@ -296,6 +339,9 @@ pub(crate) fn read_worktree_file(
     rel: &str,
     max_bytes: Option<usize>,
 ) -> Result<Option<Vec<u8>>, String> {
+    if rel.starts_with(".sdh/edit-clocks/") {
+        check_clock_parents(repo, rel)?;
+    }
     let path = repo.join(rel);
     let meta = match std::fs::symlink_metadata(&path) {
         Ok(meta) => meta,
@@ -321,14 +367,34 @@ pub(crate) fn read_worktree_file(
     Ok(Some(bytes))
 }
 
+pub(super) fn check_clock_parents(repo: &Path, rel: &str) -> Result<(), String> {
+    let mut path = repo.to_path_buf();
+    let (parents, _) = rel.rsplit_once('/').ok_or("clock path has no directory")?;
+    for segment in parents.split('/') {
+        path.push(segment);
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_dir() => {}
+            Ok(_) => return Err(format!("{}: not a regular clock directory", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn load_worktree_ledger(
     repo: &Path,
     rel: &str,
     required: bool,
 ) -> Result<Option<ClockLedger>, String> {
     let path = ledger_path(rel);
-    match read_worktree_file(repo, &path, Some(MAX_BYTES))? {
-        Some(bytes) => ClockLedger::parse_for(&bytes, rel).map(Some),
+    let encoded = encoded_ledger_path(rel);
+    match read_pair(rel, encoded.as_deref(), |location| {
+        read_worktree_file(repo, location, Some(MAX_BYTES))?
+            .map(|b| ClockLedger::parse_at(&b, location))
+            .transpose()
+    })? {
+        Some(ledger) => Ok(Some(ledger)),
         None if required => Err(format!("{path}: missing edit clocks for {rel}")),
         None => Ok(None),
     }
