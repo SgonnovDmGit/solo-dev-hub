@@ -204,6 +204,13 @@ impl ClockLedger {
         self.get(key)
             .filter(|e| !e.del && !e.is_quarantined(now) && e.h == value_hash(value))
     }
+
+    pub fn tombstone(&self, key: &str, now: i64) -> Option<&ClockEntry> {
+        // The existing wire representation of an absent value is an empty
+        // hash, distinct from the SHA-256 of present but empty content.
+        self.get(key)
+            .filter(|e| e.del && e.h.is_empty() && !e.is_quarantined(now))
+    }
 }
 
 impl ClockEntry {

@@ -300,8 +300,6 @@ pub(crate) fn parse(kind: SharedFileKind, input: &str) -> Doc {
 // ---------------------------------------------------------------------------
 
 use crate::sync::edit_clocks::{field_key, row_key, ClockEntry, ClockLedger};
-#[cfg(test)]
-use crate::sync::edit_clocks::value_hash;
 use std::cell::RefCell;
 
 /// The clocked-resolution context: the union ledger of both sides plus the
@@ -592,10 +590,7 @@ fn decide(
                 // the deletion legitimately resurrects). The positional
                 // "status/section-only" exception is abolished.
                 let key = row_key(&x.key);
-                let tomb = c
-                    .ledger
-                    .get(&key)
-                    .filter(|e| e.del && !e.is_quarantined(c.now));
+                let tomb = c.ledger.tombstone(&key, c.now);
                 let edit = valid_stamp(c.ledger, &key, &x.raw, c.now);
                 let keep = match (tomb, edit) {
                     (Some(d), Some(e)) => e.t > d.t || (e.t == d.t && e.src > d.src),
@@ -1243,7 +1238,7 @@ fn header_occurrences(input: &str) -> HashMap<String, Vec<String>> {
 /// section-header keys and entity keys — exactly what `__structure__` stamps
 /// bind to. Prose lines are deliberately outside the fingerprint: prose carries
 /// its own content-hash keys and never reorders entities.
-pub(crate) fn skeleton_fingerprint(doc: &Doc) -> String {
+fn skeleton_value(doc: &Doc) -> String {
     let mut s = String::new();
     for l in &doc.lines {
         match l {
@@ -1260,44 +1255,38 @@ pub(crate) fn skeleton_fingerprint(doc: &Doc) -> String {
             _ => {}
         }
     }
-    crate::sync::edit_clocks::value_hash(s.as_bytes())
+    s
 }
 
-/// Which side's skeleton the assembly follows in clocked mode: the side whose
-/// fingerprint the `__structure__` stamp validly binds to. The ledger holds at
-/// most one structure entry, so at most one side can match; a neither-match is
-/// degraded — ours keeps the skeleton (positional assembly is unchanged) and
-/// the key is reported.
-fn structure_prefers_theirs(clocks: &Clocks, o: &Doc, t: &Doc) -> bool {
+pub(crate) fn skeleton_fingerprint(doc: &Doc) -> String {
+    crate::sync::edit_clocks::value_hash(skeleton_value(doc).as_bytes())
+}
+
+/// Follow a hash-bound skeleton; on missing evidence use the changed side
+/// off the base, then a stable order that does not depend on caller position.
+fn structure_prefers_theirs(
+    clocks: &Clocks,
+    base: &Doc,
+    o: &Doc,
+    t: &Doc,
+    raw: (&str, &str),
+) -> bool {
     use crate::sync::edit_clocks::STRUCTURE_KEY;
-    let ho = skeleton_fingerprint(o);
-    let ht = skeleton_fingerprint(t);
-    if ho == ht {
-        return false;
+    let (lo, lt) = (skeleton_value(o), skeleton_value(t));
+    if lo == lt {
+        return raw.0 < raw.1;
     }
-    let e = match clocks.ledger.get(STRUCTURE_KEY) {
-        Some(e) if !e.del && !e.is_quarantined(clocks.now) => e,
-        _ => {
-            // Diverging skeletons with no structure stamp at all is degraded
-            // mode: the positional fallback below is ours-relative, so it
-            // must be loud — the caller turns this into a sync issue.
-            clocks.diag(format!(
-                "missing {} stamp for diverging skeletons — ordering is positional",
-                STRUCTURE_KEY
-            ));
-            return false;
-        }
-    };
-    match (e.h == ho, e.h == ht) {
-        (true, _) => false,
-        (false, true) => true,
-        (false, false) => {
-            clocks.diag(format!(
-                "no valid {} stamp for either skeleton — ours keeps the ordering",
-                STRUCTURE_KEY
-            ));
-            false
-        }
+    if let Some(value) = stamped_choice(clocks, STRUCTURE_KEY, &lo, &lt) {
+        return value == lt;
+    }
+    clocks.diag(format!(
+        "no valid {STRUCTURE_KEY} stamp for either skeleton"
+    ));
+    let lb = skeleton_value(base);
+    match (lo == lb, lt == lb) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => lo < lt,
     }
 }
 
@@ -1317,7 +1306,14 @@ fn merge_with_bases(
     // verbatim must honour the first-occurrence header policy (D5c): it is
     // allowed only when theirs' header occurrences per key match ours'
     // exactly, or the full path runs and keeps ours' later duplicates.
-    if ours == theirs {
+    if ours == theirs
+        && !clocks.is_some_and(|c| {
+            c.ledger.entries.iter().any(|(key, _)| {
+                (key.starts_with("h:") || key.starts_with("p:"))
+                    && c.ledger.tombstone(key, c.now).is_some()
+            })
+        })
+    {
         return Ok(ours.to_string());
     }
     if clocks.is_none() && overrides.is_empty() && header_overrides.is_empty() {
@@ -1339,8 +1335,16 @@ fn merge_with_bases(
     // is direction-independent under clocks, so swapping the parses for the
     // whole pipeline below cannot skew content, only ordering and prose.
     let (o, t) = match clocks {
-        Some(c) if structure_prefers_theirs(c, &o, &t) => (t, o),
+        Some(c) if structure_prefers_theirs(c, &b, &o, &t, (ours, theirs)) => (t, o),
         _ => (o, t),
+    };
+    use crate::sync::edit_clocks::{header_key, prose_key, value_hash};
+    let header_deleted =
+        |key: &str| clocks.is_some_and(|c| c.ledger.tombstone(&header_key(key), c.now).is_some());
+    let prose_key_for = |line: &str| prose_key(&value_hash(line.trim().as_bytes()));
+    let prose_deleted = |line: &str| {
+        !line.trim().is_empty()
+            && clocks.is_some_and(|c| c.ledger.tombstone(&prose_key_for(line), c.now).is_some())
     };
 
     // Decide every entity.
@@ -1355,7 +1359,13 @@ fn merge_with_bases(
         };
         let eo = o.by_key.get(&e.key).map(|&i| &o.ents[i]);
         let et = t.by_key.get(&e.key).map(|&i| &t.ents[i]);
-        merged.insert(e.key.clone(), decide(kind, eb, eo, et, clocks));
+        let mut row = decide(kind, eb, eo, et, clocks);
+        if let Some(row) = &mut row {
+            if header_deleted(&row.section) {
+                row.section.clear();
+            }
+        }
+        merged.insert(e.key.clone(), row);
     }
 
     // Step A: ours skeleton.
@@ -1363,11 +1373,11 @@ fn merge_with_bases(
     let mut placed: HashSet<String> = HashSet::new();
     for l in &o.lines {
         match l {
-            Line::Header { key, text } => out.push(OLine {
+            Line::Header { key, text } if !header_deleted(key) => out.push(OLine {
                 text: text.clone(),
                 kind: OKind::Header(key.clone()),
             }),
-            Line::Other(s) | Line::Dup(s) => out.push(OLine::other(s)),
+            Line::Other(s) | Line::Dup(s) if !prose_deleted(s) => out.push(OLine::other(s)),
             Line::Ent(i) => {
                 let e = &o.ents[*i];
                 if let Some(Some(m)) = merged.get(&e.key) {
@@ -1380,6 +1390,7 @@ fn merge_with_bases(
                     }
                 }
             }
+            _ => {}
         }
     }
 
@@ -1415,7 +1426,7 @@ fn merge_with_bases(
     for (i, l) in t.lines.iter().enumerate() {
         match l {
             Line::Header { key, text } => {
-                if !seen_hdr.insert(key.clone()) {
+                if header_deleted(key) || !seen_hdr.insert(key.clone()) {
                     continue;
                 }
                 if let Some(otext) = o_hdr.get(key) {
@@ -1451,15 +1462,26 @@ fn merge_with_bases(
                         Some(h) => h.is_some(),
                         None => b_hdr.contains_key(key),
                     };
-                    if !base_had && find_header(&out, key).is_none() {
+                    let live = clocks.is_some_and(|c| {
+                        valid_stamp(c.ledger, &header_key(key), text, c.now).is_some()
+                    });
+                    if (live || !base_had) && find_header(&out, key).is_none() {
                         let anchor = anchor_for(&t, i, &out);
                         insert_header(&mut out, anchor, key, text);
                     }
                 }
             }
-            Line::Other(s) => {
+            Line::Other(s) if !prose_deleted(s) => {
                 let tr = s.trim();
-                if !tr.is_empty() && !known.contains(tr) {
+                let live = clocks
+                    .is_some_and(|c| valid_stamp(c.ledger, &prose_key_for(s), tr, c.now).is_some());
+                if !tr.is_empty()
+                    && (!known.contains(tr)
+                        || (live
+                            && !out
+                                .iter()
+                                .any(|l| matches!(l.kind, OKind::Other) && l.text.trim() == tr)))
+                {
                     let anchor = anchor_for(&t, i, &out);
                     let at = anchor.map_or(out.len(), |a| a + 1);
                     out.insert(at, OLine::other(s));
@@ -1471,54 +1493,57 @@ fn merge_with_bases(
     }
 
     // Step C: entities that are not in place yet (theirs-only or moved).
-    for (ti, te) in t.ents.iter().enumerate() {
-        let m = match merged.get(&te.key) {
-            Some(Some(m)) => m,
-            _ => continue,
-        };
-        if placed.contains(&te.key) {
-            continue;
-        }
-        let line = OLine {
-            text: m.line.clone(),
-            kind: OKind::Ent(te.key.clone(), m.section.clone()),
-        };
-        // Right after its predecessor in theirs, when that sits in the same section.
-        if ti > 0 {
-            let pk = &t.ents[ti - 1].key;
-            if let Some(p) = out
-                .iter()
-                .position(|l| matches!(&l.kind, OKind::Ent(k, s) if k == pk && *s == m.section))
-            {
-                out.insert(p + 1, line);
+    let extra = clocks.is_some().then_some(&o);
+    for from in std::iter::once(&t).chain(extra) {
+        for (ti, te) in from.ents.iter().enumerate() {
+            let m = match merged.get(&te.key) {
+                Some(Some(m)) => m,
+                _ => continue,
+            };
+            if !placed.insert(te.key.clone()) {
                 continue;
             }
-        }
-        if m.section.is_empty() {
-            let mut pos = out.iter().position(|l| l.is_header()).unwrap_or(out.len());
-            while pos > 0 && out[pos - 1].blank() {
-                pos -= 1;
+            let line = OLine {
+                text: m.line.clone(),
+                kind: OKind::Ent(te.key.clone(), m.section.clone()),
+            };
+            // Right after its predecessor in theirs, when that sits in the same section.
+            if ti > 0 {
+                let pk = &from.ents[ti - 1].key;
+                if let Some(p) = out
+                    .iter()
+                    .position(|l| matches!(&l.kind, OKind::Ent(k, s) if k == pk && *s == m.section))
+                {
+                    out.insert(p + 1, line);
+                    continue;
+                }
             }
-            out.insert(pos, line);
-            continue;
+            if m.section.is_empty() {
+                let mut pos = out.iter().position(|l| l.is_header()).unwrap_or(out.len());
+                while pos > 0 && out[pos - 1].blank() {
+                    pos -= 1;
+                }
+                out.insert(pos, line);
+                continue;
+            }
+            if find_header(&out, &m.section).is_none() {
+                let text = t
+                    .hdrs
+                    .get(&m.section)
+                    .or_else(|| o.hdrs.get(&m.section))
+                    .or_else(|| b.hdrs.get(&m.section))
+                    .cloned()
+                    .unwrap_or_else(|| format!("## {}", m.section));
+                let anchor = t
+                    .lines
+                    .iter()
+                    .position(|l| matches!(l, Line::Header { key, .. } if *key == m.section))
+                    .and_then(|hi| anchor_for(&t, hi, &out));
+                insert_header(&mut out, anchor, &m.section, &text);
+            }
+            let h = find_header(&out, &m.section).expect("header just ensured");
+            insert_under_header(&mut out, h, line);
         }
-        if find_header(&out, &m.section).is_none() {
-            let text = t
-                .hdrs
-                .get(&m.section)
-                .or_else(|| o.hdrs.get(&m.section))
-                .or_else(|| b.hdrs.get(&m.section))
-                .cloned()
-                .unwrap_or_else(|| format!("## {}", m.section));
-            let anchor = t
-                .lines
-                .iter()
-                .position(|l| matches!(l, Line::Header { key, .. } if *key == m.section))
-                .and_then(|hi| anchor_for(&t, hi, &out));
-            insert_header(&mut out, anchor, &m.section, &text);
-        }
-        let h = find_header(&out, &m.section).expect("header just ensured");
-        insert_under_header(&mut out, h, line);
     }
 
     // Render with ours' conventions.
@@ -2780,6 +2805,46 @@ mod clocked_tests {
             diags.iter().any(|d| d.contains(&row_marker_key(&o.key))),
             "{diags:?}"
         );
+    }
+
+    #[test]
+    fn clocked_header_and_prose_deletions_keep_neighbor_order() {
+        use crate::sync::clock_stamp::stamp_file_delta;
+        let base = "## v1 Old\n\nold note\n\n## v2 Keep\n\nfirst note\nsecond note\n";
+        let deleted = "## v2 Keep\n\nfirst note\nsecond note\n";
+        let with_edit = base.replace("## v2 Keep", "## v2 Renamed");
+        let mut l = ClockLedger::new("docs/todo.md");
+        stamp_file_delta(SharedFileKind::Todo, base, deleted, &mut l, 200, "delete");
+        stamp_file_delta(
+            SharedFileKind::Todo,
+            base,
+            &with_edit,
+            &mut l,
+            300,
+            "rename",
+        );
+        let (text, _) = merge6(base, deleted, &with_edit, &l);
+        let (reverse, _) = merge6(base, &with_edit, deleted, &l);
+        assert_eq!(text, reverse);
+        assert!(
+            !text.contains("## v1") && !text.contains("old note"),
+            "{text}"
+        );
+        assert!(
+            text.contains("## v2 Renamed\n\nfirst note\nsecond note"),
+            "{text}"
+        );
+        assert_eq!(merge6(base, &text, &text, &l).0, text);
+    }
+
+    #[test]
+    fn missing_structure_binding_still_assembles_commutatively() {
+        let o = "## v2 Ours\n\nanother note\n";
+        let t = "## v3 Theirs\n\nnew note\n";
+        let l = ledger_of(&[(STRUCTURE_KEY, ent("not either skeleton", 500, "bad", false))]);
+        let (text, diags) = merge6("## v1\n", o, t, &l);
+        assert_eq!(text, merge6("## v1\n", t, o, &l).0);
+        assert!(diags.iter().any(|d| d.contains(STRUCTURE_KEY)));
     }
     #[test]
     fn quarantined_field_stamp_decides_nothing_and_reports() {
