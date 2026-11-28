@@ -828,27 +828,35 @@ pub(crate) fn apply_decision(
             .unwrap_or_default();
         let cur_hash = rp::sha256_hex(current.as_bytes());
         let prop_hash = rp::sha256_hex(a.proposal_text.as_bytes());
-        let new_status = if cur_hash == a.base_canon_hash || cur_hash == prop_hash {
-            acceptance_status::APPLIED
+        let new_status = if a.auto_decided {
+            if db.apply_auto_acceptance(&a).map_err(|e| e.to_string())? {
+                acceptance_status::APPLIED
+            } else {
+                acceptance_status::CONFLICTED
+            }
         } else {
-            acceptance_status::CONFLICTED
+            let status = if cur_hash == a.base_canon_hash || cur_hash == prop_hash {
+                acceptance_status::APPLIED
+            } else {
+                acceptance_status::CONFLICTED
+            };
+            if status == acceptance_status::APPLIED && cur_hash != prop_hash {
+                db.upsert_template_file("_global", &file_name, &a.proposal_text, true)
+                    .map_err(|e| e.to_string())?;
+            }
+            db.set_rule_acceptance_status(
+                a.repo_id,
+                &a.rule,
+                &a.proposer_login,
+                &a.decided_rev,
+                status,
+                Some(&prop_hash),
+            )
+            .map_err(|e| e.to_string())?;
+            status
         };
-        if new_status == acceptance_status::APPLIED && cur_hash != prop_hash {
-            db.upsert_template_file("_global", &file_name, &a.proposal_text, true)
-                .map_err(|e| e.to_string())?;
-        }
-        let canon_hash = rp::sha256_hex(a.proposal_text.as_bytes());
-        db.set_rule_acceptance_status(
-            a.repo_id,
-            &a.rule,
-            &a.proposer_login,
-            &a.decided_rev,
-            new_status,
-            Some(&canon_hash),
-        )
-        .map_err(|e| e.to_string())?;
         a.status = new_status.to_string();
-        a.canon_hash = Some(canon_hash);
+        a.canon_hash = Some(prop_hash);
         let note = format!("receipt {}", a.decided_rev);
         let _ = db.insert_rule_event(
             &a.rule,
@@ -885,6 +893,26 @@ pub(crate) fn decide(
     expected_rev: &str,
     action: &str,
 ) -> Result<RuleAcceptance, String> {
+    decide_in(
+        db,
+        repo_id,
+        rule,
+        proposer_login,
+        expected_rev,
+        action,
+        dirs::home_dir().as_deref(),
+    )
+}
+
+fn decide_in(
+    db: &AppDb,
+    repo_id: i64,
+    rule: &str,
+    proposer_login: &str,
+    expected_rev: &str,
+    action: &str,
+    claude_dir: Option<&Path>,
+) -> Result<RuleAcceptance, String> {
     let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
     let root = repo_root(&repo)?;
     let git = git()?;
@@ -910,7 +938,7 @@ pub(crate) fn decide(
     } else {
         a
     };
-    apply_decision(db, &a, dirs::home_dir().as_deref())
+    apply_decision(db, &a, claude_dir)
 }
 
 // ---------------------------------------------------------------------------
@@ -1076,17 +1104,24 @@ pub(crate) fn scan_open_candidates(db: &AppDb) -> OpenScan {
     out
 }
 
-pub(crate) fn auto_decide_rule_proposals(db: &AppDb) -> AutoDecideOutcome {
+pub(crate) fn auto_decide_rule_proposals(
+    db: &AppDb,
+    claude_dir: Option<&Path>,
+) -> AutoDecideOutcome {
+    static SWEEP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _sweep = SWEEP.lock().unwrap();
     let mut out = AutoDecideOutcome {
         accepted: 0,
         held: 0,
         errors: Vec::new(),
     };
+    // Prepared intents are not open candidates, even after a failed receipt.
     // Step 1 — the scan (shared with the chip's summary command). Steps
     // 2+3 — verdicts, then decisions. The competition set of a rule is
     // the texts of ALL its unresolved candidates portfolio-wide: same
     // text from two repos is one intent, distinct texts are the conflict.
     let scan = scan_open_candidates(db);
+    resume_auto_intents(db, claude_dir, &mut out);
     if !scan.scan_errors.is_empty() {
         // Fail closed: one unreadable repo can hide a competitor for any
         // rule, because all repos target the same global canon on this
@@ -1095,42 +1130,22 @@ pub(crate) fn auto_decide_rule_proposals(db: &AppDb) -> AutoDecideOutcome {
         out.errors.extend(scan.scan_errors);
         return out;
     }
-    let candidates = scan.candidates;
-    for c in &candidates {
-        if !c.auto {
-            continue;
-        }
-        let texts: Vec<&str> = candidates
-            .iter()
-            .filter(|o| o.rule == c.rule)
-            .map(|o| o.text.as_str())
-            .collect();
-        let canon = db
-            .get_template_file("_global", &format!("skill.{}.md.tmpl", c.rule))
-            .ok()
-            .flatten()
-            .map(|t| t.content)
-            .unwrap_or_default();
-        let canon_hash = rp::sha256_hex(canon.as_bytes());
-        let verdict = rp::auto_verdict(c.base_canon_hash.as_deref(), &canon_hash, &texts);
-        if verdict != rp::AutoVerdict::Clean {
-            out.held += 1;
-            continue;
-        }
-        match decide(
-            db,
-            c.repo_id,
-            &c.rule,
-            &c.login,
-            &c.rev,
-            decision_action::ACCEPT,
-        ) {
-            Ok(_) => {
-                let _ = db.mark_rule_acceptance_auto_decided(c.repo_id, &c.rule, &c.login, &c.rev);
-                out.accepted += 1;
+    let mut groups = std::collections::BTreeMap::<&str, Vec<&AutoCandidate>>::new();
+    for c in &scan.candidates {
+        groups.entry(&c.rule).or_default().push(c);
+    }
+    let prepared_before = out.accepted;
+    for (rule, group) in groups {
+        match prepare_auto_group(db, rule, &group) {
+            Ok((prepared, held)) => {
+                out.accepted += prepared;
+                out.held += held;
             }
-            Err(e) => out.errors.push(format!("{}.{}: {}", c.rule, c.login, e)),
+            Err(e) => out.errors.push(format!("{rule}: {e}")),
         }
+    }
+    if out.accepted > prepared_before {
+        resume_auto_intents(db, claude_dir, &mut out);
     }
     if out.accepted > 0 || out.held > 0 {
         eprintln!(
@@ -1141,6 +1156,149 @@ pub(crate) fn auto_decide_rule_proposals(db: &AppDb) -> AutoDecideOutcome {
         );
     }
     out
+}
+
+fn resume_auto_intents(db: &AppDb, claude_dir: Option<&Path>, out: &mut AutoDecideOutcome) {
+    let pending = match db.list_unfinished_rule_acceptances() {
+        Ok(rows) => rows,
+        Err(e) => {
+            out.errors.push(e.to_string());
+            return;
+        }
+    };
+    for a in pending
+        .into_iter()
+        .filter(|a| a.auto_decided && a.status != acceptance_status::RENDERED)
+    {
+        match decide_in(
+            db,
+            a.repo_id,
+            &a.rule,
+            &a.proposer_login,
+            &a.decided_rev,
+            &a.action,
+            claude_dir,
+        ) {
+            Ok(row) if row.status == acceptance_status::CONFLICTED => {
+                out.errors
+                    .push(format!("{}: canon changed before application", row.rule));
+            }
+            Ok(_) => {}
+            Err(e) => out
+                .errors
+                .push(format!("{}.{}: {e}", a.rule, a.proposer_login)),
+        }
+    }
+}
+
+fn prepare_auto_group(
+    db: &AppDb,
+    rule: &str,
+    group: &[&AutoCandidate],
+) -> Result<(u32, u32), String> {
+    let texts: Vec<_> = group.iter().map(|c| c.text.as_str()).collect();
+    let Some(canon) = db
+        .get_template_file("_global", &format!("skill.{rule}.md.tmpl"))
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok((0, group.iter().filter(|c| c.auto).count() as u32));
+    };
+    let base = rp::sha256_hex(canon.content.as_bytes());
+    let mut held = 0;
+    let eligible: Vec<_> = group
+        .iter()
+        .copied()
+        .filter(|c| c.auto)
+        .filter(|c| {
+            let clean = rp::auto_verdict(c.base_canon_hash.as_deref(), &base, &texts)
+                == rp::AutoVerdict::Clean;
+            held += u32::from(!clean);
+            clean
+        })
+        .collect();
+    if eligible.is_empty() {
+        return Ok((0, held));
+    }
+    let git = git()?;
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let decided_by = db.github_login().unwrap_or_default().to_ascii_lowercase();
+    let mut snapshots = std::collections::BTreeMap::new();
+    let mut intents = Vec::new();
+    let tips = |root: &Path, dev: &str| -> Result<_, String> {
+        Ok((
+            crate::git_sync::rev_parse(&git, root, &format!("refs/heads/{dev}"))?,
+            crate::git_sync::rev_parse(&git, root, &format!("refs/remotes/origin/{dev}"))?,
+        ))
+    };
+    for c in eligible {
+        if let std::collections::btree_map::Entry::Vacant(slot) = snapshots.entry(c.repo_id) {
+            let repo = db.get_repository(c.repo_id).map_err(|e| e.to_string())?;
+            let state = db.get_shared_state(c.repo_id).map_err(|e| e.to_string())?;
+            if state.shared_role.as_deref() != Some("main") || state.rule_proposals_mode != "auto" {
+                return Err("owner or auto policy changed after scan".into());
+            }
+            let root = repo_root(&repo)?;
+            let dev = dev_branch_for(db, c.repo_id, &root).ok_or("dev branch changed")?;
+            let refs = tips(&root, &dev)?;
+            let (cats, issues) = catalogs_with_issues(Some(&git), &root, &dev, db);
+            if !issues.is_empty() {
+                return Err(issues.join("; "));
+            }
+            slot.insert((root, dev, refs, cats));
+        }
+        let cats = &snapshots[&c.repo_id].3;
+        let u = cats
+            .proposals
+            .get(&rp::proposal_file_name(rule, &c.login))
+            .filter(|u| u.effective_shas.contains(&c.rev))
+            .filter(|u| u.proposal.status == proposal_status::OPEN)
+            .filter(|u| {
+                !cats.decisions.entries.values().any(|(_, d)| {
+                    d.rule == rule
+                        && ss::logins_equal(&d.login, &c.login)
+                        && u.effective_shas.contains(&d.decided_rev)
+                })
+            })
+            .ok_or(ERR_PROPOSAL_CHANGED)?;
+        let receipt = RuleDecisionFile {
+            format: 1,
+            action: decision_action::ACCEPT.to_string(),
+            login: c.login.clone(),
+            rule: c.rule.clone(),
+            decided_by: decided_by.clone(),
+            decided_at: now.clone(),
+            decided_rev: c.rev.clone(),
+            seq: u.proposal.seq,
+        };
+        intents.push(RuleAcceptance {
+            repo_id: c.repo_id,
+            rule: c.rule.clone(),
+            proposer_login: c.login.clone(),
+            decided_rev: c.rev.clone(),
+            action: receipt.action.clone(),
+            receipt_json: serde_json::to_string(&receipt).map_err(|e| e.to_string())?,
+            proposal_text: c.text.clone(),
+            status: acceptance_status::PREPARED.into(),
+            pub_state: acceptance_pub_state::PENDING.into(),
+            base_canon_hash: base.clone(),
+            canon_hash: None,
+            auto_decided: true,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        });
+    }
+    let prepared = db.prepare_auto_acceptances(&intents, || {
+        for (root, dev, refs, _) in snapshots.values() {
+            if tips(root, dev)? != *refs {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })?;
+    if !prepared {
+        return Err("canonical text or proposal revision changed after scan".into());
+    }
+    Ok((intents.len() as u32, held))
 }
 
 /// What the header chip shows. All three numbers derive from live state —

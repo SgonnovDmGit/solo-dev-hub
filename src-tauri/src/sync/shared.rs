@@ -5536,6 +5536,7 @@ fn contributor_proposals_transport(
                     &d.status,
                     &d.text,
                     &d.at,
+                    d.base_canon_hash.as_deref(),
                 );
             }
             Effective::Local => {
@@ -17405,9 +17406,8 @@ mod tests {
         propose(&fx, "PROPOSED");
         fx.sync_helper();
         fx.sync_main();
-        // No click anywhere — the post-pass sweep is what the production
-        // hook calls; invoking it here directly tests the machine itself.
-        let outcome = crate::commands::rule_proposals::auto_decide_rule_proposals(&fx.main_db);
+        // Call the production post-pass with rendering scoped to the fixture.
+        let outcome = super::super::project_sync::finish_rule_proposals(&fx.main_db, None);
         assert_eq!(outcome.accepted, 1, "{:?}", outcome.errors);
         assert_eq!(outcome.held, 0);
         assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
@@ -17448,7 +17448,7 @@ mod tests {
         // A second sweep is a no-op: the acceptance row exists, so the
         // proposal never re-enters the candidate set (idempotence is what
         // makes the per-pass hook safe).
-        let again = crate::commands::rule_proposals::auto_decide_rule_proposals(&fx.main_db);
+        let again = super::super::project_sync::finish_rule_proposals(&fx.main_db, None);
         assert_eq!(again.accepted, 0);
         assert_eq!(again.held, 0);
         assert!(again.errors.is_empty(), "{:?}", again.errors);

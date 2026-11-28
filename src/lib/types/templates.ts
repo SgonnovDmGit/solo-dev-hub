@@ -144,6 +144,7 @@ export interface RuleAcceptance {
   pub_state: string;
   base_canon_hash: string;
   canon_hash: string | null;
+  auto_decided: boolean;
   created_at: string;
   updated_at: string;
 }

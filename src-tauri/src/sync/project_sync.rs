@@ -1915,6 +1915,7 @@ pub(crate) fn run_project_sync_in(
     if let Some(git) = git {
         autocommit_portfolio_repos(db, &git, &handled, &mut c);
     }
+    finish_rule_proposals(db, claude_dir.as_deref());
 
     // v0.20.0: record sync event. SyncResult fields per models.rs — copied + responses + migrated
     let total_changes = (c.copied + c.responses + c.migrated) as i64;
@@ -1927,6 +1928,14 @@ pub(crate) fn run_project_sync_in(
     );
 
     Ok(c.into_result())
+}
+
+pub(super) fn finish_rule_proposals(
+    db: &AppDb,
+    claude_dir: Option<&Path>,
+) -> crate::commands::rule_proposals::AutoDecideOutcome {
+    // Receipt resumption and new decisions run without a repo policy guard.
+    crate::commands::rule_proposals::auto_decide_rule_proposals(db, claude_dir)
 }
 
 /// T-000137: the portfolio-wide auto-commit pass, extracted for the

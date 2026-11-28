@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { refreshProposalsSummary } from '$lib/stores/proposals';
 import type { SyncResult, RequirementInfo, RepoRename, CodexEdgeInfo, PeerChannelInfo, InitDocsOutcome, SyncGlobalClaudeResult, SharedPreflight, SharedMergeResult, SharedDisableResult, ApproveJoinResult, JoinRequest, ProjectStructure, ParticipantActivity, ChronologyGate, ActivationOutcome } from '$lib/types';
 
 
@@ -13,14 +14,18 @@ export async function initDocsForRepo(repoId: number): Promise<InitDocsOutcome> 
 }
 
 export async function syncProject(projectId: number): Promise<SyncResult> {
-  return invoke<SyncResult>('sync_project', { projectId });
+  const result = await invoke<SyncResult>('sync_project', { projectId });
+  void refreshProposalsSummary();
+  return result;
 }
 
 /** F-000044: probe the repos that are in no shared project yet for the owner's
  *  shared structure and sync every project they land in (the contributor's
  *  join: project created, role assigned, join request sent). */
 export async function probeSharedRepos(): Promise<SyncResult> {
-  return invoke<SyncResult>('probe_shared_repos');
+  const result = await invoke<SyncResult>('probe_shared_repos');
+  void refreshProposalsSummary();
+  return result;
 }
 
 /** T-000198: the branch the repo's checkout is on now (live, not stored);
