@@ -1,15 +1,13 @@
 <script lang="ts">
-  import { toastSyncIssues } from '$lib/utils/sync-issues';
   import { onMount } from 'svelte';
   import {
     currentPeriod,
     dashboardData,
     dashboardLoading,
-    loadDashboard,
+    reconcileProgress,
+    refreshDashboard,
   } from '$lib/stores/dashboard';
-  import { tStore } from '$lib/i18n';
-  import { reconcileAllProjects } from '$lib/api/tauri-commands';
-  import { addToast } from '$lib/stores/ui';
+  import { tf, tStore } from '$lib/i18n';
   import DashboardFilters from './DashboardFilters.svelte';
   import DashboardKpi from './DashboardKpi.svelte';
   import DashboardTopHot from './DashboardTopHot.svelte';
@@ -17,35 +15,9 @@
   import DashboardCategoryBars from './DashboardCategoryBars.svelte';
   import DashboardActivityFeed from './DashboardActivityFeed.svelte';
 
-  let refreshing = $state(false);
-
   onMount(() => {
-    // Mount = same semantics as the ↻ button — pick up any MD-side changes
-    // (LLM-edited bug-reports.md / todo.md / done.md) that happened while the
-    // app was closed or while user was on a different screen, then read DB.
-    handleRefresh();
+    void refreshDashboard();
   });
-
-  // B-000016 (dogfood follow-up): ↻ runs portfolio-wide MD→DB reconcile
-  // (bugs + tasks across every repo) and THEN reloads dashboard data. Without
-  // the reconcile step, LLM-edited bug-reports.md / todo.md / done.md changes
-  // wouldn't reflect until the user manually syncs the matching project.
-  async function handleRefresh() {
-    if (refreshing) return;
-    refreshing = true;
-    try {
-      const report = await reconcileAllProjects();
-      if (report.errors.length > 0) {
-        // T-000198: one translated line per issue under a counted header.
-        const header = $tStore('sync.errors').replace('{0}', String(report.errors.length));
-        toastSyncIssues(`${header}\n{0}`, report.errors, 'warning');
-      }
-    } catch (e) {
-      addToast(String(e), 'error');
-    }
-    await loadDashboard();
-    refreshing = false;
-  }
 
   function rateFmt(v: number): string {
     return `${Math.round(v)}%`;
@@ -66,16 +38,21 @@
       <h2 class="dash-title">{$tStore('dashboard.title' as any)}</h2>
       <div class="range-line">
         <span class="period">{rangeText($currentPeriod)}</span>
+        {#if $reconcileProgress}
+          <span role="status">{$reconcileProgress === 'waiting'
+            ? $tStore('dashboard.preparing')
+            : tf('dashboard.checking', ...$reconcileProgress)}</span>
+        {/if}
       </div>
     </div>
     <div class="header-actions">
       <DashboardFilters />
       <button
         class="ghost mini refresh-btn"
-        onclick={handleRefresh}
-        disabled={refreshing || $dashboardLoading}
+        onclick={refreshDashboard}
+        disabled={!!$reconcileProgress || $dashboardLoading}
         title={$tStore('dashboard.refresh' as any)}
-        type="button">{refreshing || $dashboardLoading ? '⟳' : '↻'}</button>
+        type="button">{$reconcileProgress || $dashboardLoading ? '⟳' : '↻'}</button>
     </div>
   </div>
 

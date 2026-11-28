@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core';
+import { Channel, invoke } from '@tauri-apps/api/core';
 import type { FileBugNote, ReadBugsResult, BugView, MigrationReport, SyncIssue } from '$lib/types';
 
 
@@ -30,8 +30,9 @@ export interface ReconcileAllReport {
 }
 
 /** Portfolio-wide MD→DB reconcile for bugs + tasks (no cross-repo file copies). */
-export async function reconcileAllProjects(): Promise<ReconcileAllReport> {
-  return invoke<ReconcileAllReport>('reconcile_all_projects');
+export async function reconcileAllProjects(onProgress: (counts: [number, number]) => void): Promise<ReconcileAllReport> {
+  const progress = new Channel<[number, number]>(onProgress);
+  return invoke<ReconcileAllReport>('reconcile_all_projects', { progress });
 }
 
 export async function readBugsFromDb(repoId: number, includeConfirmed: boolean): Promise<BugView[]> {

@@ -6,6 +6,7 @@ mod git_sync;
 mod keyring_store;
 mod merge_driver;
 mod models;
+mod startup;
 mod sync;
 mod template_meta;
 mod template_render;
@@ -87,47 +88,14 @@ pub fn run() {
     // only fires when new service has no entry yet.
     keyring_store::migrate_legacy_pat();
 
-    // Seed bundled templates (e.g. flutter_web) if language is missing in DB.
-    //
-    // T-000203: a build can carry new rule text into the bundle, and the seeder
-    // writes it into the database right here — but nothing used to render it
-    // outwards, so the agents went on reading the previous text until someone
-    // happened to press the global-rules button or sync a project. Deliver it on
-    // the launch that actually changed something; an unchanged bundle renders
-    // nothing, and the render itself skips files that already match.
-    //
-    // T-000207: `deliver_rules_at_startup` collects pending hand-backs across the
-    // portfolio on every launch, before the seed and before rendering over them.
-    // What it found is held in managed state until the frontend asks for it once
-    // (`take_startup_rules_report`).
-    let claude_dir = dirs::home_dir().map(|h| h.join(".claude"));
-    let startup_rules =
-        sync::deliver_rules_at_startup(&db, claude_dir.as_deref()).and_then(|report| {
-            for issue in &report.errors {
-                eprintln!("Warning: rule delivery at startup: {}", issue);
-            }
-            // Only when something was actually rendered — a report can carry
-            // collection findings alone.
-            if report.skills > 0 || report.repos > 0 {
-                eprintln!(
-                    "[startup] rules delivered: {} skills, {} repositories",
-                    report.skills, report.repos
-                );
-            }
-            Some(report).filter(|r| !r.is_quiet())
-        });
-
-    // T-000241: the rule-proposal channel's startup sweep — unfinished
-    // decisions resume, owed receipts retry, terminal proposal rows are
-    // GC'd. Per-repo, best effort; failures only delay a retry.
-    commands::rule_proposals::sweep_rule_channels_at_startup(&db);
-
+    let (startup, ready) = startup::Startup::pending();
     tauri::Builder::default()
+        .manage(startup)
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
-        .setup(|_app| {
+        .setup(move |app| {
             // B-000017 v5 (reverted v3+v4 set_icon override): comparing
             // against a sibling Tauri-2 + Svelte app (MySafeSpace) on the
             // same Win11 high-DPI display revealed that the default Tauri
@@ -154,13 +122,11 @@ pub fn run() {
             // Generator + explored override variants left at
             // docs/superpowers/plans/2026-05-24-sdh-icon-v2.html for
             // history.
+            startup::Startup::start(app.handle(), ready);
             Ok(())
         })
         .manage(db)
-        .manage(commands::templates::StartupRulesReport(
-            std::sync::Mutex::new(startup_rules),
-        ))
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(startup::ordered(tauri::generate_handler![
             // Projects
             commands::project::create_project,
             commands::project::list_projects,
@@ -339,7 +305,7 @@ pub fn run() {
             commands::deploy::upsert_bundle_item,
             commands::deploy::delete_bundle_item,
             commands::deploy::get_bundle_decrypted,
-        ])
+        ]))
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

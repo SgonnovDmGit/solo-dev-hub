@@ -1,0 +1,352 @@
+//! Move a sync recipient to a previously planned commit. A checked-out ref
+//! and its checkout must move together; raw ref CAS is for unoccupied refs.
+
+use super::{
+    failure, refuse_protected, rev_parse, run_git, run_ok, same_branch, stdout_text,
+    update_ref_cas, validate_branch, RunOpts,
+};
+use crate::git_ops::{current_branch, GitBinary};
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::{fs, io};
+
+fn checkout(git: &GitBinary, root: &Path, branch: &str) -> Result<Option<PathBuf>, String> {
+    let out = run_ok(git, root, &["worktree", "list", "--porcelain", "-z"])?;
+    let listing = std::str::from_utf8(&out.stdout).map_err(|e| e.to_string())?;
+    let mut found = None;
+    for record in listing.split("\0\0") {
+        let mut fields = record.split('\0');
+        let Some(path) = fields.next().and_then(|f| f.strip_prefix("worktree ")) else {
+            if record.is_empty() {
+                continue;
+            }
+            return Err("unrecognized worktree record".into());
+        };
+        // During rebase/bisect HEAD can be detached although Git still
+        // reserves the original branch for that worktree.
+        if fields.clone().any(|f| f == "detached") {
+            let dir = git_path(git, Path::new(path), "--absolute-git-dir")?;
+            for name in [
+                "rebase-merge/head-name",
+                "rebase-apply/head-name",
+                "BISECT_START",
+            ] {
+                match fs::read_to_string(dir.join(name)) {
+                    Ok(b) if same_branch(b.trim_end(), branch) => {
+                        return Err(format!("{branch}: {path}: operation in progress: {name}"));
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("{path}: {name}: {e}")),
+                }
+            }
+        }
+        if !fields
+            .clone()
+            .filter_map(|f| f.strip_prefix("branch refs/heads/"))
+            .any(|b| same_branch(b, branch))
+        {
+            continue;
+        }
+        if let Some(reason) = fields
+            .filter(|s| !s.is_empty())
+            .find(|s| matches!(s.split(' ').next(), Some("locked" | "prunable")))
+        {
+            return Err(format!("{branch}: {path}: {reason}"));
+        }
+        if found.replace(PathBuf::from(path)).is_some() {
+            return Err(format!("{branch}: checked out in multiple worktrees"));
+        }
+    }
+    Ok(found)
+}
+
+fn git_path(git: &GitBinary, root: &Path, flag: &str) -> Result<PathBuf, String> {
+    let out = run_ok(git, root, &["rev-parse", "--path-format=absolute", flag])?;
+    let path = std::str::from_utf8(&out.stdout)
+        .map_err(|e| e.to_string())?
+        .strip_suffix('\n')
+        .ok_or("missing git path")?;
+    Path::new(path)
+        .canonicalize()
+        .map_err(|e| format!("{path}: {e}"))
+}
+
+fn ready_for_update(git: &GitBinary, root: &Path, wt: &Path) -> Result<(), String> {
+    let path = wt.canonicalize().map_err(|e| e.to_string())?;
+    if path == root.canonicalize().map_err(|e| e.to_string())?
+        || git_path(git, wt, "--show-toplevel")? != path
+        || git_path(git, wt, "--git-common-dir")? != git_path(git, root, "--git-common-dir")?
+    {
+        return Err("checkout binding changed".into());
+    }
+    let dir = git_path(git, wt, "--absolute-git-dir")?;
+    for name in [
+        "index.lock",
+        "MERGE_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "sequencer",
+        "BISECT_START",
+    ] {
+        if dir.join(name).try_exists().map_err(|e| e.to_string())? {
+            return Err(format!("operation in progress: {name}"));
+        }
+    }
+    let status = run_ok(
+        git,
+        wt,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=normal",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    if !status.stdout.is_empty() {
+        return Err("worktree or index has local changes".into());
+    }
+    Ok(())
+}
+
+/// Both ids belong to the caller's snapshot. `new` is either the verified
+/// remote descendant, or a commit built with `old` as its parent.
+pub(crate) fn advance(
+    git: &GitBinary,
+    root: &Path,
+    branch: &str,
+    old: Option<&str>,
+    new: &str,
+) -> Result<bool, String> {
+    refuse_protected(branch)?;
+    validate_branch(branch)?;
+    let Some(wt) = checkout(git, root, branch)? else {
+        return update_ref_cas(git, root, &format!("refs/heads/{branch}"), new, old);
+    };
+    let apply = || -> Result<bool, String> {
+        ready_for_update(git, root, &wt)?;
+        if old.is_none()
+            || rev_parse(git, &wt, "HEAD")?.as_deref() != old
+            || current_branch(git, &wt)?.as_deref() != Some(branch)
+            || checkout(git, root, branch)?.as_deref() != Some(wt.as_path())
+        {
+            return Ok(false);
+        }
+        run_ok(
+            git,
+            &wt,
+            &[
+                "merge",
+                "--ff-only",
+                "--no-autostash",
+                "--no-squash",
+                "--no-overwrite-ignore",
+                new,
+            ],
+        )?;
+        if rev_parse(git, &wt, "HEAD")?.as_deref() != Some(new) {
+            return Ok(false);
+        }
+        Ok(true)
+    };
+    apply().map_err(|e| format!("{branch}: {}: {e}", wt.display()))
+}
+
+pub(crate) enum Candidate {
+    Merged(String),
+    Conflict {
+        files: Vec<String>,
+        worktree: Option<PathBuf>,
+    },
+}
+
+/// A planned commit is built on an exact tip. Git installs it in
+/// the selected checkout without staging, stashing, or copying user files.
+pub(crate) fn install_planned(
+    git: &GitBinary,
+    root: &Path,
+    dev: &str,
+    old: &str,
+    new: &str,
+) -> Result<bool, String> {
+    refuse_protected(dev)?;
+    validate_branch(dev)?;
+    if current_branch(git, root)?.as_deref() != Some(dev) {
+        return advance(git, root, dev, Some(old), new);
+    }
+    install_current(git, root, dev, old, new)
+}
+
+pub(crate) fn install_current(
+    git: &GitBinary,
+    root: &Path,
+    dev: &str,
+    old: &str,
+    new: &str,
+) -> Result<bool, String> {
+    refuse_protected(dev)?;
+    if super::repo_state(git, root)? != super::RepoState::Clean
+        || rev_parse(git, root, "HEAD")?.as_deref() != Some(old)
+        || current_branch(git, root)?.as_deref() != Some(dev)
+    {
+        return Ok(false);
+    }
+    run_ok(
+        git,
+        root,
+        &[
+            "merge",
+            "--ff-only",
+            "--no-autostash",
+            "--no-squash",
+            "--no-overwrite-ignore",
+            new,
+        ],
+    )?;
+    Ok(rev_parse(git, root, &format!("refs/heads/{dev}"))?.as_deref() == Some(new))
+}
+
+/// Run ort without writing a user's index or files. The SDH driver consults
+/// HEAD for history, so even an unoccupied ref needs its own checkout context.
+pub(crate) fn merge_candidate(
+    git: &GitBinary,
+    root: &Path,
+    branch: &str,
+    local: &str,
+    remote: &str,
+    message: &str,
+    name: &str,
+    email: &str,
+    corrections: &[super::FileChange],
+    whole_file_resolutions: &std::collections::BTreeSet<String>,
+) -> Result<Candidate, String> {
+    refuse_protected(branch)?;
+    validate_branch(branch)?;
+    let linked = checkout(git, root, branch)?;
+    let scratch = std::env::temp_dir().join(format!("sdh-merge-{}", uuid::Uuid::new_v4()));
+    let wt = linked.as_deref().unwrap_or(&scratch);
+    if linked.is_some() {
+        // merge-tree only reads this checkout. For a linked worktree, keep
+        // the existing binding/cleanliness checks before any planned move.
+        if wt.canonicalize().map_err(|e| e.to_string())?
+            != root.canonicalize().map_err(|e| e.to_string())?
+        {
+            ready_for_update(git, root, wt).map_err(|e| format!("{}: {e}", wt.display()))?;
+        }
+        if current_branch(git, wt)?.as_deref() != Some(branch) {
+            return Err(format!("{branch}: checkout changed; retry after fetch"));
+        }
+    } else {
+        run_ok(
+            git,
+            root,
+            &[
+                OsStr::new("worktree"),
+                OsStr::new("add"),
+                OsStr::new("--detach"),
+                wt.as_os_str(),
+                OsStr::new(local),
+            ],
+        )?;
+    }
+    let result = (|| {
+        if rev_parse(git, wt, "HEAD")?.as_deref() != Some(local) {
+            return Err(format!("{branch}: local tip changed; retry after fetch"));
+        }
+        // Unlike `git merge`, merge-tree doesn't export GITHEAD_<oid> for
+        // external drivers. Give the history-aware SDH driver the pinned input.
+        let key = format!("GITHEAD_{remote}");
+        let env = [(key.as_str(), OsStr::new(remote))];
+        let opts = RunOpts {
+            env: &env,
+            ..RunOpts::LOCAL
+        };
+        let mut args = Vec::new();
+        if !whole_file_resolutions.is_empty() {
+            // The register addresses are paths. Ort must not carry the
+            // losing bytes across a rename into a different register.
+            args.extend(["-c", "merge.renames=false"]);
+        }
+        args.extend([
+            "merge-tree",
+            "--write-tree",
+            "-z",
+            "--name-only",
+            "--messages",
+            local,
+            remote,
+        ]);
+        let out = run_git(git, wt, &args, &opts).map_err(|e| e.to_string())?;
+        let mut fields = out.stdout.split(|b| *b == 0);
+        // An external driver can print lines before ort writes its first NUL
+        // record (the tree id). Do not parse those messages as conflict paths.
+        let header = fields.next().unwrap_or_default();
+        let tree = std::str::from_utf8(header.rsplit(|b| *b == b'\n').next().unwrap_or_default())
+            .unwrap_or("");
+        if !matches!(out.status.code(), Some(0 | 1)) {
+            return Err(failure("merge-tree", &out));
+        }
+        if tree.len() != local.len() || !tree.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err("merge-tree returned no valid result tree".into());
+        }
+        if out.status.code() == Some(1) {
+            let files: Vec<_> = fields
+                .take_while(|s| !s.is_empty())
+                .map(|s| String::from_utf8_lossy(s).into_owned())
+                .collect();
+            if files.is_empty() {
+                return Err(failure("merge-tree", &out));
+            }
+            if files
+                .iter()
+                .any(|path| !whole_file_resolutions.contains(path))
+            {
+                return Ok(Candidate::Conflict {
+                    files,
+                    worktree: linked.clone(),
+                });
+            }
+        }
+        let corrected;
+        let tree = if corrections.is_empty() {
+            tree
+        } else {
+            corrected = super::tree_with_changes(git, wt, tree, corrections)?;
+            &corrected
+        };
+        let commit = run_ok(
+            git,
+            wt,
+            &[
+                "-c",
+                &format!("user.name={name}"),
+                "-c",
+                &format!("user.email={email}"),
+                "commit-tree",
+                tree,
+                "-p",
+                local,
+                "-p",
+                remote,
+                "-m",
+                message,
+            ],
+        )?;
+        Ok(Candidate::Merged(stdout_text(&commit)))
+    })();
+    if linked.is_none() {
+        // Never force removal. If a hook or another process dirtied the scratch
+        // checkout, leave it intact and do not install the candidate.
+        run_ok(
+            git,
+            root,
+            &[OsStr::new("worktree"), OsStr::new("remove"), wt.as_os_str()],
+        )
+        .map_err(|e| format!("{}: {e}", wt.display()))?;
+    }
+    result
+}

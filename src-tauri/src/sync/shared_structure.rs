@@ -531,7 +531,7 @@ fn ensure_sdh_dir_safe(repo_root: &Path) -> Result<(), String> {
     ensure_not_symlink(&repo_root.join(".sdh"))
 }
 
-fn parse_structure(bytes: &[u8]) -> Result<ProjectStructure, String> {
+pub(super) fn parse_structure(bytes: &[u8]) -> Result<ProjectStructure, String> {
     serde_json::from_slice(bytes)
         .map_err(|e| format!("{}: invalid JSON: {}", STRUCTURE_REL_PATH, e))
 }
@@ -1178,6 +1178,8 @@ pub fn humanize_untrusted_reason(reason: &str) -> String {
 pub struct SharedImport {
     #[serde(default)]
     pub pinned_dev_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_owner_branch: Option<String>,
     #[serde(default)]
     pub blobs: BTreeMap<String, String>,
     /// Unix seconds of the last probe of this repo for a shared structure

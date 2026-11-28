@@ -168,6 +168,14 @@ export function describeSharedStatus(
       if (!m) {
         return line(code, 'warn', '⚠', 'shared.status.needsMergeUnknown', [], 'merge');
       }
+      const conflict = parseObject(detail);
+      const files = Array.isArray(conflict?.files) ? conflict.files.filter((p): p is string => typeof p === 'string') : [];
+      if (files.length) {
+        if (typeof conflict?.worktree === 'string') {
+          return line(code, 'warn', '⚠', 'shared.status.conflictInWorktree', [m.branch, conflict.worktree, files.join(', ')], null);
+        }
+        return line(code, 'warn', '⚠', 'shared.status.conflictFiles', [m.branch, files.join(', ')], m.current ? 'merge' : null);
+      }
       return m.current
         ? line(code, 'warn', '⚠', 'shared.status.needsMergeCurrent', [m.branch], 'merge')
         : line(code, 'warn', '⚠', 'shared.status.needsMergeOther', [m.branch], null);

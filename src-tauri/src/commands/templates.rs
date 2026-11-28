@@ -349,16 +349,13 @@ fn resolve_rule_conflict_in(
     Ok(rendered_outcome(rules, Vec::new(), claude_dir.is_none()))
 }
 
-/// T-000207: what the startup rule delivery found, held until the frontend has
-/// loaded and can show it. `None` once taken, or when the launch rendered nothing.
-#[derive(Default)]
-pub struct StartupRulesReport(pub std::sync::Mutex<Option<RulesRefresh>>);
-
 /// Returns the startup rule report once, then clears it, so a reload of the
 /// window does not repeat the same toast.
 #[tauri::command]
-pub fn take_startup_rules_report(state: State<StartupRulesReport>) -> Option<RulesRefresh> {
-    state.0.lock().ok().and_then(|mut slot| slot.take())
+pub async fn take_startup_rules_report(
+    state: State<'_, crate::startup::Startup>,
+) -> Result<Option<RulesRefresh>, String> {
+    state.take_report().await
 }
 
 /// Async for the same reason as a save: resetting a skill re-renders the whole

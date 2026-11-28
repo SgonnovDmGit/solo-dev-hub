@@ -16,6 +16,8 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::Path;
 
 pub const CLOCKS_DIR: &str = ".sdh/edit-clocks";
 pub const FORMAT_VERSION: u32 = 1;
@@ -40,12 +42,37 @@ fn hex_lower(bytes: &[u8]) -> String {
     s
 }
 
-/// Encode a repo-relative shared path into a ledger file name:
-/// `docs/todo.md` -> `docs--todo.md.json`. Slashes are the only separator
-/// in repo paths; `--` cannot collide with real names since `/` never
-/// appears inside a single path component.
+/// The legacy filename. A literal `--` can alias one or more separators.
 pub fn ledger_file_name(repo_path: &str) -> String {
     format!("{}.json", repo_path.replace(['/', '\\'], "--"))
+}
+
+pub fn ledger_path(repo_path: &str) -> String {
+    format!("{CLOCKS_DIR}/{}", ledger_file_name(repo_path))
+}
+
+/// Shared folders under docs have distinct, fixed names. Within each folder,
+/// nested components and literal double dashes are ambiguous in the old
+/// namespace. Top-level standalone files and plain leaf names stay legacy.
+pub fn encoded_ledger_path(rel: &str) -> Option<String> {
+    let tail = rel.strip_prefix("docs/")?.split_once('/')?.1;
+    if !tail.contains(['/', '\\']) && !tail.contains("--") {
+        return None;
+    }
+    if rel
+        .split('/')
+        .any(|p| p.is_empty() || matches!(p, "." | ".."))
+    {
+        return None;
+    }
+    // Hex is case-invariant on Windows. Bound each component independently
+    // of the maximum length of the original basename.
+    let hex = hex_lower(rel.as_bytes());
+    let chunks: Vec<_> = (0..hex.len())
+        .step_by(120)
+        .map(|i| &hex[i..(i + 120).min(hex.len())])
+        .collect();
+    Some(format!("{CLOCKS_DIR}/v2/{}.json", chunks.join("/")))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +109,7 @@ impl ClockLedger {
     /// Canonical serialization: sorted keys (BTreeMap), compact separators —
     /// byte-stable across machines so identical content never dirties git.
     pub fn serialize(&self) -> Result<String, String> {
+        self.check_entry_count()?;
         let out = serde_json::to_string(self).map_err(|e| format!("serialize clocks: {}", e))?;
         if out.len() > MAX_BYTES {
             return Err(format!(
@@ -99,14 +127,34 @@ impl ClockLedger {
                 file_hint, MAX_BYTES
             ));
         }
-        let text = std::str::from_utf8(bytes).map_err(|e| format!("clocks utf8: {}", e))?;
-        let ledger: ClockLedger = serde_json::from_str(text)
+        let ledger: ClockLedger = serde_json::from_slice(bytes)
             .map_err(|e| format!("parse clocks for {}: {}", file_hint, e))?;
-        if ledger.entries.len() > MAX_ENTRIES {
+        if ledger.format != FORMAT_VERSION {
+            return Err(format!(
+                "{file_hint}: unsupported ledger format {}",
+                ledger.format
+            ));
+        }
+        ledger.check_entry_count()?;
+        Ok(ledger)
+    }
+
+    fn check_entry_count(&self) -> Result<(), String> {
+        if self.entries.len() > MAX_ENTRIES {
             return Err(format!(
                 "edit-clock ledger for {} exceeds {} entries",
-                file_hint, MAX_ENTRIES
+                self.file, MAX_ENTRIES
             ));
+        }
+        Ok(())
+    }
+
+    pub fn parse_at(bytes: &[u8], path: &str) -> Result<Self, String> {
+        let ledger = Self::parse(bytes, path)?;
+        if ledger_path(&ledger.file) != path
+            && encoded_ledger_path(&ledger.file).as_deref() != Some(path)
+        {
+            return Err(format!("{path}: ledger belongs to {}", ledger.file));
         }
         Ok(ledger)
     }
@@ -149,25 +197,71 @@ impl ClockLedger {
     pub fn quarantined_keys(&self, now_utc: i64) -> Vec<String> {
         self.entries
             .iter()
-            .filter(|(_, e)| e.t > now_utc + MAX_FUTURE_SKEW_SECS)
+            .filter(|(_, e)| e.is_quarantined(now_utc))
             .map(|(k, _)| k.clone())
             .collect()
+    }
+
+    pub fn require_unfrozen(&self, now: i64) -> Result<(), String> {
+        match self.entries.iter().find(|(_, e)| e.is_quarantined(now)) {
+            Some((key, _)) => Err(format!("{}: far-future stamp freezes {key}", self.file)),
+            None => Ok(()),
+        }
     }
 
     /// The entry that decides `key`, if any — tombstones included.
     pub fn get(&self, key: &str) -> Option<&ClockEntry> {
         self.entries.get(key)
     }
+
+    pub fn live_stamp(&self, key: &str, value: &[u8], now: i64) -> Option<&ClockEntry> {
+        self.get(key)
+            .filter(|e| !e.del && !e.is_quarantined(now) && e.h == value_hash(value))
+    }
+
+    pub fn tombstone(&self, key: &str, now: i64) -> Option<&ClockEntry> {
+        // The existing wire representation of an absent value is an empty
+        // hash, distinct from the SHA-256 of present but empty content.
+        self.get(key)
+            .filter(|e| e.del && e.h.is_empty() && !e.is_quarantined(now))
+    }
+}
+
+/// After migration a ref may retain the previous legacy register. Merge
+/// that evidence only for its actual owner, never for the colliding path.
+pub(super) fn read_pair(
+    rel: &str,
+    encoded: Option<&str>,
+    mut read: impl FnMut(&str) -> Result<Option<ClockLedger>, String>,
+) -> Result<Option<ClockLedger>, String> {
+    let legacy = ledger_path(rel);
+    let old = match read(&legacy)? {
+        Some(l) if l.file != rel && encoded.is_none() => {
+            return Err(format!("{legacy}: ledger belongs to {}, not {rel}", l.file));
+        }
+        old => old.filter(|l| l.file == rel),
+    };
+    let new = match encoded {
+        Some(path) => read(path)?,
+        None => None,
+    };
+    if let Some(l) = &new {
+        if l.file != rel {
+            return Err(format!("encoded ledger belongs to {}, not {rel}", l.file));
+        }
+    }
+    Ok(match (old, new) {
+        (Some(l), Some(r)) => Some(l.merge(&r)),
+        (l, r) => l.or(r),
+    })
 }
 
 impl ClockEntry {
     /// True when the stamp lies beyond the trustable future — a wrong-clock
     /// machine wrote it. A quarantined entry never decides resolution: the
-    /// key freezes out of every winner/tombstone read (degraded fallback,
-    /// reported as a sync issue), but the stamp itself is never rewritten —
-    /// when the machine's clock is repaired its honest entries merge back in.
+    /// key may not be changed and the stamp itself is never rewritten.
     pub fn is_quarantined(&self, now_utc: i64) -> bool {
-        self.t > now_utc + MAX_FUTURE_SKEW_SECS
+        self.t > now_utc.saturating_add(MAX_FUTURE_SKEW_SECS)
     }
 }
 
@@ -207,22 +301,14 @@ pub struct ProtocolFile {
     pub baseline_commit: String,
 }
 
-/// Parse the protocol file — `None` when absent, malformed, or not yet at
-/// the chronology version this binary understands. A corrupt protocol file
-/// post-activation is a sync issue for the caller to raise, not a silent
-/// legacy fallback: the caller distinguishes absent (None, pre-activation)
-/// from corrupt (Err) exactly for that reason.
-pub fn parse_protocol(bytes: &[u8]) -> Result<Option<ProtocolFile>, String> {
-    let text = match std::str::from_utf8(bytes) {
-        Ok(t) if !t.trim().is_empty() => t,
-        _ => return Ok(None),
-    };
+/// Absence is a tree lookup result, never a property of a present file.
+pub fn parse_protocol(bytes: &[u8]) -> Result<ProtocolFile, String> {
     let pf: ProtocolFile =
-        serde_json::from_str(text).map_err(|e| format!("parse protocol.json: {}", e))?;
-    if pf.chronology < CHRONOLOGY_VERSION {
-        return Ok(None);
+        serde_json::from_slice(bytes).map_err(|e| format!("parse protocol.json: {}", e))?;
+    if pf.chronology != CHRONOLOGY_VERSION {
+        return Err(format!("unsupported chronology version {}", pf.chronology));
     }
-    Ok(Some(pf))
+    Ok(pf)
 }
 
 pub fn render_protocol(activated_at: &str, baseline_commit: &str) -> String {
@@ -240,16 +326,78 @@ pub fn row_key(id: &str) -> String {
     format!("r:{}", id)
 }
 
-/// T-000268: the edit-clock ledger of one shared file, read from the repo
-/// worktree's `.sdh/edit-clocks/` — `None` when absent or unreadable. The
-/// absence keeps every consumer in its legacy rule (pre-activation repos);
-/// a corrupt ledger reads as absent too — the sync layer already reports
-/// ledger corruption as its own sync issue (spec D1a), so double-reporting
-/// from a consumer would only spam.
-pub(crate) fn load_worktree_ledger(repo: &std::path::Path, rel: &str) -> Option<ClockLedger> {
-    let path = repo.join(CLOCKS_DIR).join(ledger_file_name(rel));
-    let bytes = std::fs::read(path).ok()?;
-    ClockLedger::parse(&bytes, rel).ok()
+pub fn row_section_key(id: &str) -> String {
+    format!("r:{id}.s")
+}
+
+pub fn row_marker_key(id: &str) -> String {
+    format!("r:{id}.m")
+}
+
+pub(crate) fn read_worktree_file(
+    repo: &Path,
+    rel: &str,
+    max_bytes: Option<usize>,
+) -> Result<Option<Vec<u8>>, String> {
+    if rel.starts_with(".sdh/edit-clocks/") {
+        check_clock_parents(repo, rel)?;
+    }
+    let path = repo.join(rel);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{rel}: {e}")),
+    };
+    if !meta.file_type().is_file() {
+        return Err(format!("{rel}: not a regular file"));
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("{rel}: {e}"))?;
+    let mut bytes = Vec::new();
+    match max_bytes {
+        Some(max) => file.take(max as u64 + 1).read_to_end(&mut bytes),
+        None => (&file).read_to_end(&mut bytes),
+    }
+    .map_err(|e| format!("{rel}: {e}"))?;
+    if max_bytes.is_some_and(|max| bytes.len() > max) {
+        return Err(format!(
+            "{rel}: edit-clock ledger exceeds {} bytes",
+            bytes.len() - 1
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+pub(super) fn check_clock_parents(repo: &Path, rel: &str) -> Result<(), String> {
+    let mut path = repo.to_path_buf();
+    let (parents, _) = rel.rsplit_once('/').ok_or("clock path has no directory")?;
+    for segment in parents.split('/') {
+        path.push(segment);
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_dir() => {}
+            Ok(_) => return Err(format!("{}: not a regular clock directory", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn load_worktree_ledger(
+    repo: &Path,
+    rel: &str,
+    required: bool,
+) -> Result<Option<ClockLedger>, String> {
+    let path = ledger_path(rel);
+    let encoded = encoded_ledger_path(rel);
+    match read_pair(rel, encoded.as_deref(), |location| {
+        read_worktree_file(repo, location, Some(MAX_BYTES))?
+            .map(|b| ClockLedger::parse_at(&b, location))
+            .transpose()
+    })? {
+        Some(ledger) => Ok(Some(ledger)),
+        None if required => Err(format!("{path}: missing edit clocks for {rel}")),
+        None => Ok(None),
+    }
 }
 
 pub fn field_key(id: &str, field_index: usize) -> String {
@@ -422,19 +570,18 @@ mod tests {
     #[test]
     fn protocol_roundtrip_and_gate() {
         let text = render_protocol("2026-11-27T10:00:00Z", "deadbeef");
-        let pf = parse_protocol(text.as_bytes()).unwrap().unwrap();
+        let pf = parse_protocol(text.as_bytes()).unwrap();
         assert_eq!(pf.chronology, CHRONOLOGY_VERSION);
         assert_eq!(pf.baseline_commit, "deadbeef");
-        // empty and absent parse as no-protocol
-        assert!(parse_protocol(b"").unwrap().is_none());
-        assert!(parse_protocol(b"  ").unwrap().is_none());
-        // corrupt is an Err, never a silent fallback
-        assert!(parse_protocol(b"{not json").is_err());
-        // a future/older chronology version below the gate is inactive
-        assert!(parse_protocol(
-            b"{\"chronology\":0,\"activated_at\":\"x\",\"baseline_commit\":\"y\"}"
-        )
-        .unwrap()
-        .is_none());
+        for bytes in [b"".as_slice(), b" \n", b"{not json", b"\xff"] {
+            assert!(
+                parse_protocol(bytes).is_err(),
+                "present invalid protocol is not absence"
+            );
+        }
+        for version in [0, CHRONOLOGY_VERSION + 1] {
+            let other = text.replace("\"chronology\": 1", &format!("\"chronology\": {version}"));
+            assert!(parse_protocol(other.as_bytes()).is_err());
+        }
     }
 }

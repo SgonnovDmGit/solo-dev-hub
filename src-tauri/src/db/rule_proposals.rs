@@ -282,15 +282,15 @@ impl AppDb {
         // overwrite. No canon at all is no provable base — NULL, and the
         // proposal stays manual like every legacy one.
         let key = format!("skill.{}.md.tmpl", rule);
-        let prior_base: Option<String> = tx
+        let prior_base: Option<Option<String>> = tx
             .query_row(
                 "SELECT base_canon_hash FROM rule_proposals
-                 WHERE repo_id = ?1 AND file_name = ?2 AND status = 'open'",
+                 WHERE repo_id = ?1 AND file_name = ?2 AND status = 'open'
+                   AND resolved_action IS NULL",
                 rusqlite::params![repo_id, file_name],
                 |r| r.get(0),
             )
-            .optional()?
-            .flatten();
+            .optional()?;
         let canon_now: Option<String> = tx
             .query_row(
                 "SELECT content FROM templates WHERE language_key = '_global' AND file_name = ?1",
@@ -298,7 +298,7 @@ impl AppDb {
                 |r| r.get(0),
             )
             .optional()?;
-        let base_canon_hash = prior_base.or_else(|| {
+        let base_canon_hash = prior_base.unwrap_or_else(|| {
             canon_now.map(|c| {
                 use sha2::Digest;
                 let mut h = sha2::Sha256::new();
@@ -379,12 +379,13 @@ impl AppDb {
         status: &str,
         text: &str,
         at: &str,
+        base_canon_hash: Option<&str>,
     ) -> SqlResult<bool> {
         let conn = self.conn.lock().unwrap();
         let n = conn.execute(
             "UPDATE rule_proposals SET seq=?5, status=?6, text=?7, at=?8,
                  resolved_action=NULL, resolved_by=NULL, resolved_at=NULL,
-                 resolved_rev=NULL, updated_at=?9
+                 resolved_rev=NULL, updated_at=?9, base_canon_hash=?10
              WHERE repo_id=?1 AND file_name=?2 AND seq=?3 AND updated_at=?4",
             rusqlite::params![
                 repo_id,
@@ -395,7 +396,8 @@ impl AppDb {
                 status,
                 text,
                 at,
-                utc_now_rfc3339()
+                utc_now_rfc3339(),
+                base_canon_hash
             ],
         )?;
         Ok(n == 1)
@@ -443,6 +445,16 @@ impl AppDb {
     /// immutable from this point, `seq` already assigned inside them.
     pub fn insert_rule_acceptance(&self, a: &RuleAcceptance) -> SqlResult<()> {
         let conn = self.conn.lock().unwrap();
+        Self::insert_acceptance_on(&conn, a)
+    }
+
+    fn insert_acceptance_on(conn: &rusqlite::Connection, a: &RuleAcceptance) -> SqlResult<()> {
+        let now = utc_now_rfc3339();
+        let timestamps = if a.auto_decided {
+            (&a.created_at, &a.updated_at)
+        } else {
+            (&now, &now)
+        };
         conn.execute(
             "INSERT INTO rule_acceptances (repo_id, rule, proposer_login,
                  decided_rev, action, receipt_json, proposal_text, status,
@@ -462,30 +474,134 @@ impl AppDb {
                 a.base_canon_hash,
                 a.canon_hash,
                 a.auto_decided,
-                utc_now_rfc3339(),
-                utc_now_rfc3339()
+                timestamps.0,
+                timestamps.1
             ],
         )?;
         Ok(())
     }
 
-    /// T-000264: mark the row machine-decided. Runs right after the
-    /// auto-decider's `decide` succeeds — same thread, same sweep, so no
-    /// race with the owner is possible here.
-    pub fn mark_rule_acceptance_auto_decided(
+    /// Prepare an identical-text cohort without holding the connection
+    /// while Git reads the catalog. Production also freezes the SDH writers
+    /// with the repo guards and checks owner membership in the transaction.
+    pub fn prepare_auto_acceptances(
         &self,
-        repo_id: i64,
-        rule: &str,
-        proposer_login: &str,
-        decided_rev: &str,
-    ) -> SqlResult<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE rule_acceptances SET auto_decided = 1
-             WHERE repo_id=?1 AND rule=?2 AND proposer_login=?3 AND decided_rev=?4",
-            rusqlite::params![repo_id, rule, proposer_login, decided_rev],
+        intents: &[RuleAcceptance],
+        owners: Option<&[(i64, String, String)]>,
+        revisions_current: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<bool, String> {
+        let Some(first) = intents.first() else {
+            return Ok(false);
+        };
+        if !revisions_current()? {
+            return Ok(false);
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        if let Some(owners) = owners {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, local_path, rule_proposals_mode FROM repositories
+                 WHERE shared_role='main' ORDER BY id",
+                )
+                .map_err(|e| e.to_string())?;
+            let actual = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            let actual = actual
+                .collect::<SqlResult<Vec<_>>>()
+                .map_err(|e| e.to_string())?;
+            if actual.len() != owners.len()
+                || actual.iter().zip(owners).any(
+                    |((id, path, mode), (expected_id, expected_path, expected_mode))| {
+                        id != expected_id
+                            || path.as_ref() != Some(expected_path)
+                            || mode != expected_mode
+                    },
+                )
+            {
+                return Ok(false);
+            }
+        }
+        let name = format!("skill.{}.md.tmpl", first.rule);
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT content FROM templates WHERE language_key='_global' AND file_name=?1",
+                [&name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if !current.is_some_and(|text| {
+            crate::sync::rule_proposals::sha256_hex(text.as_bytes()) == first.base_canon_hash
+        }) {
+            return Ok(false);
+        }
+        for a in intents {
+            Self::insert_acceptance_on(&tx, a).map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    /// Canon and status move together. A matching text alone is not proof
+    /// that this batch installed it (an external edit could be identical).
+    pub fn apply_auto_acceptance(&self, a: &RuleAcceptance) -> SqlResult<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let name = format!("skill.{}.md.tmpl", a.rule);
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT content FROM templates WHERE language_key='_global' AND file_name=?1",
+                [&name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let unchanged = current.as_ref().is_some_and(|text| {
+            crate::sync::rule_proposals::sha256_hex(text.as_bytes()) == a.base_canon_hash
+        });
+        let cohort_installed = if current.as_deref() == Some(a.proposal_text.as_str()) {
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM rule_acceptances
+                  WHERE auto_decided=1 AND rule=?1 AND created_at=?2 AND base_canon_hash=?3
+                    AND proposal_text=?4 AND status IN ('applied','rendered'))",
+                rusqlite::params![a.rule, a.created_at, a.base_canon_hash, a.proposal_text],
+                |row| row.get::<_, bool>(0),
+            )?
+        } else {
+            false
+        };
+        let applied = unchanged || cohort_installed;
+        let hash = crate::sync::rule_proposals::sha256_hex(a.proposal_text.as_bytes());
+        let n = tx.execute(
+            "UPDATE rule_acceptances SET status=?5, canon_hash=?6, updated_at=?7
+             WHERE repo_id=?1 AND rule=?2 AND proposer_login=?3 AND decided_rev=?4
+               AND status='decided'",
+            rusqlite::params![
+                a.repo_id,
+                a.rule,
+                a.proposer_login,
+                a.decided_rev,
+                if applied { "applied" } else { "conflicted" },
+                hash,
+                utc_now_rfc3339()
+            ],
         )?;
-        Ok(())
+        if n == 1 && unchanged && current.as_deref() != Some(a.proposal_text.as_str()) {
+            tx.execute(
+                "UPDATE templates SET content=?2, is_custom=1, updated_at=CURRENT_TIMESTAMP
+                 WHERE language_key='_global' AND file_name=?1",
+                rusqlite::params![name, a.proposal_text],
+            )?;
+        }
+        tx.commit()?;
+        Ok(applied && n == 1)
     }
 
     /// T-000264: receipts whose publication is blocked — the attention
@@ -493,11 +609,28 @@ impl AppDb {
     pub fn count_blocked_rule_receipts(&self) -> SqlResult<u32> {
         let conn = self.conn.lock().unwrap();
         let n: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM rule_acceptances WHERE pub_state='blocked'",
+            "SELECT COUNT(*) FROM rule_acceptances
+             WHERE (pub_state='blocked' AND status!='expired') OR status='conflicted'",
             [],
             |r| r.get(0),
         )?;
         Ok(n as u32)
+    }
+
+    pub fn block_prepared_rule_receipt(&self, a: &RuleAcceptance) -> SqlResult<()> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE rule_acceptances SET pub_state='blocked', updated_at=?5
+             WHERE repo_id=?1 AND rule=?2 AND proposer_login=?3 AND decided_rev=?4
+               AND status='prepared' AND pub_state='pending'",
+            rusqlite::params![
+                a.repo_id,
+                a.rule,
+                a.proposer_login,
+                a.decided_rev,
+                utc_now_rfc3339()
+            ],
+        )?;
+        Ok(())
     }
 
     /// T-000264: machine decisions of the last 72 hours — the persisted
@@ -557,7 +690,10 @@ impl AppDb {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE rule_acceptances SET status = ?5, canon_hash = COALESCE(?6, canon_hash),
-                 updated_at = ?7
+                 updated_at = ?7, pub_state = CASE
+                   WHEN ?5='expired' AND pub_state='blocked' THEN 'overtaken'
+                   WHEN status='prepared' AND ?5='decided' AND pub_state='blocked'
+                   THEN 'pending' ELSE pub_state END
              WHERE repo_id = ?1 AND rule = ?2 AND proposer_login = ?3 AND decided_rev = ?4",
             rusqlite::params![
                 repo_id,
@@ -705,6 +841,75 @@ mod tests {
     }
 
     #[test]
+    fn an_expired_prepared_receipt_no_longer_needs_attention() {
+        let db = db();
+        let mut a = acceptance(1, "sdh-a", "alice", "abc", "accept", "prepared", "pending");
+        a.auto_decided = true;
+        db.insert_rule_acceptance(&a).unwrap();
+        db.block_prepared_rule_receipt(&a).unwrap();
+        assert_eq!(db.count_blocked_rule_receipts().unwrap(), 1);
+        db.set_rule_acceptance_status(
+            1,
+            &a.rule,
+            &a.proposer_login,
+            &a.decided_rev,
+            "expired",
+            None,
+        )
+        .unwrap();
+        let row = db.list_rule_acceptances(1).unwrap().pop().unwrap();
+        assert_eq!(row.receipt_json, a.receipt_json);
+        assert_eq!(row.decided_rev, a.decided_rev);
+        assert_eq!(row.pub_state, "overtaken");
+        assert_eq!(db.count_blocked_rule_receipts().unwrap(), 0);
+    }
+
+    #[test]
+    fn auto_cohort_checks_revision_and_canon_and_reuses_its_own_write() {
+        let db = db();
+        seed_canon(&db, "sdh-a", "BASE");
+        let base = crate::sync::rule_proposals::sha256_hex(b"BASE");
+        let make = |login, rev| {
+            let mut a = acceptance(1, "sdh-a", login, rev, "accept", "prepared", "pending");
+            a.base_canon_hash = base.clone();
+            a.created_at = "2026-11-29T00:00:00.000000001Z".into();
+            a.auto_decided = true;
+            a
+        };
+        let batch = [make("alice", "abc"), make("bob", "def")];
+        assert!(!db
+            .prepare_auto_acceptances(&batch, None, || Ok(false))
+            .unwrap());
+        seed_canon(&db, "sdh-a", "EXTERNAL");
+        assert!(!db
+            .prepare_auto_acceptances(&batch, None, || Ok(true))
+            .unwrap());
+        assert!(db.list_rule_acceptances(1).unwrap().is_empty());
+        seed_canon(&db, "sdh-a", "BASE");
+        assert!(db
+            .prepare_auto_acceptances(&batch, None, || Ok(true))
+            .unwrap());
+        for a in &batch {
+            db.set_rule_acceptance_status(
+                a.repo_id,
+                &a.rule,
+                &a.proposer_login,
+                &a.decided_rev,
+                "decided",
+                None,
+            )
+            .unwrap();
+            assert!(db.apply_auto_acceptance(a).unwrap());
+        }
+        let mut outsider = make("carol", "123");
+        outsider.created_at = "2026-11-29T00:00:01Z".into();
+        outsider.status = "decided".into();
+        db.insert_rule_acceptance(&outsider).unwrap();
+        assert!(!db.apply_auto_acceptance(&outsider).unwrap());
+        assert_eq!(db.count_blocked_rule_receipts().unwrap(), 1);
+    }
+
+    #[test]
     fn scan_missing_root_is_an_error_and_auto_decides_nothing() {
         let db = db();
         let tmp = tempfile::TempDir::new().unwrap();
@@ -723,7 +928,7 @@ mod tests {
         );
         assert!(scan.candidates.is_empty());
 
-        let outcome = crate::commands::rule_proposals::auto_decide_rule_proposals(&db);
+        let outcome = crate::commands::rule_proposals::auto_decide_rule_proposals(&db, None);
         assert_eq!(outcome.accepted, 0);
         assert_eq!(outcome.held, 0);
         assert!(
@@ -1041,7 +1246,8 @@ mod tests {
                 2,
                 "open",
                 "V2",
-                "2026-11-09T00:00:00Z"
+                "2026-11-09T00:00:00Z",
+                None,
             )
             .unwrap());
         // A pull naming the row it read lands and clears the overlay.
@@ -1054,12 +1260,14 @@ mod tests {
                 2,
                 proposal_status::WITHDRAWN,
                 "V2",
-                "2026-11-09T00:00:00Z"
+                "2026-11-09T00:00:00Z",
+                Some("new base"),
             )
             .unwrap());
         let after = db.get_rule_proposal(1, "sdh-a.p.json").unwrap().unwrap();
         assert_eq!(after.seq, 2);
         assert_eq!(after.status, proposal_status::WITHDRAWN);
+        assert_eq!(after.base_canon_hash.as_deref(), Some("new base"));
         assert_eq!(after.text, "V2");
     }
 }

@@ -16,6 +16,8 @@
 // Consumed by the contributor-mode tasks that follow (T-000218, T-000220).
 #![allow(dead_code)]
 
+pub(crate) mod transport;
+
 use crate::git_ops::{self, GitBinary, RepoState};
 use std::ffi::OsStr;
 use std::fmt;
@@ -578,6 +580,34 @@ pub fn fetch_with_timeout(
     remote: &str,
     timeout: Duration,
 ) -> Result<(), NetError> {
+    fetch_args(git, repo, remote, timeout, &[])
+}
+
+/// Shared sync needs the actual branch namespace, even in a single-branch
+/// clone. Pruning also lets callers distinguish a deleted head from a tip
+/// that simply has not moved.
+pub(crate) fn fetch_shared_heads(git: &GitBinary, repo: &Path) -> Result<(), NetError> {
+    fetch_args(
+        git,
+        repo,
+        "origin",
+        NET_TIMEOUT,
+        &[
+            "--prune",
+            "--no-tags",
+            "--refmap=",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+    )
+}
+
+fn fetch_args(
+    git: &GitBinary,
+    repo: &Path,
+    remote: &str,
+    timeout: Duration,
+    extra: &[&str],
+) -> Result<(), NetError> {
     validate_rev(remote).map_err(|m| NetError {
         kind: NetErrorKind::Other,
         message: m,
@@ -585,6 +615,7 @@ pub fn fetch_with_timeout(
     let env = net_env();
     let mut args: Vec<&str> = LOW_SPEED_ARGS.to_vec();
     args.extend(["fetch", remote]);
+    args.extend_from_slice(extra);
     let out = run_git(git, repo, &args, &net_opts(&env, timeout)).map_err(net_error_from_run)?;
     if out.status.success() {
         Ok(())
@@ -615,6 +646,32 @@ pub fn rev_parse(git: &GitBinary, repo: &Path, rev: &str) -> Result<Option<Strin
         return Ok(None);
     }
     Err(failure("rev-parse", &out))
+}
+
+/// Resolve a sequencer label by object identity only, never as a ref name.
+pub(crate) fn unique_commit_prefix(
+    git: &GitBinary,
+    repo: &Path,
+    prefix: &str,
+) -> Result<String, String> {
+    if !(4..=64).contains(&prefix.len()) || !prefix.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err("incoming label has no commit id".into());
+    }
+    let out = run_ok(
+        git,
+        repo,
+        &["rev-parse", &format!("--disambiguate={prefix}")],
+    )?;
+    let ids = stdout_text(&out);
+    let mut lines = ids.lines();
+    let id = lines
+        .next()
+        .filter(|_| lines.next().is_none())
+        .ok_or_else(|| format!("unknown or ambiguous incoming object {prefix}"))?;
+    if rev_parse(git, repo, id)?.as_deref() != Some(id) {
+        return Err(format!("incoming object {id} is not a commit"));
+    }
+    Ok(id.to_owned())
 }
 
 pub fn merge_base(
@@ -710,7 +767,17 @@ pub fn show_file_capped(
     let Some(sha) = blob_sha_at(git, repo, rev, path)? else {
         return Ok(None);
     };
-    let size = run_ok(git, repo, &["cat-file", "-s", sha.as_str()])?;
+    blob_capped(git, repo, &sha, max_len).map(Some)
+}
+
+pub(crate) fn blob_capped(
+    git: &GitBinary,
+    repo: &Path,
+    sha: &str,
+    max_len: u64,
+) -> Result<Vec<u8>, String> {
+    validate_rev(sha)?;
+    let size = run_ok(git, repo, &["cat-file", "-s", sha])?;
     let size: u64 = stdout_text(&size)
         .parse()
         .map_err(|e| format!("git cat-file -s: bad size: {}", e))?;
@@ -720,8 +787,8 @@ pub fn show_file_capped(
             size, max_len
         ));
     }
-    let out = run_ok(git, repo, &["cat-file", "blob", sha.as_str()])?;
-    Ok(Some(out.stdout))
+    let out = run_ok(git, repo, &["cat-file", "blob", sha])?;
+    Ok(out.stdout)
 }
 
 // ---------------------------------------------------------------------------
@@ -1328,6 +1395,54 @@ fn commit_tree_onto(
     if changes.is_empty() {
         return Ok(None);
     }
+    let tree = tree_with_changes(git, repo, base, changes)?;
+    let old_tree_spec = format!("{}^{{tree}}", base);
+    let old_tree = stdout_text(&run_ok(
+        git,
+        repo,
+        &["rev-parse", "--verify", old_tree_spec.as_str()],
+    )?);
+    if tree == old_tree {
+        return Ok(None);
+    }
+
+    let mut msg = message.to_string();
+    if !msg.ends_with('\n') {
+        msg.push('\n');
+    }
+    let name_cfg = format!("user.name={}", author_name);
+    let email_cfg = format!("user.email={}", author_email);
+    let commit_opts = RunOpts {
+        env: &[],
+        stdin: Some(msg.as_bytes()),
+        timeout: LOCAL_TIMEOUT,
+    };
+    let new = stdout_text(&run_ok_with(
+        git,
+        repo,
+        &[
+            "-c",
+            name_cfg.as_str(),
+            "-c",
+            email_cfg.as_str(),
+            "-c",
+            "commit.gpgsign=false",
+            "commit-tree",
+            tree.as_str(),
+            "-p",
+            base,
+        ],
+        &commit_opts,
+    )?);
+    Ok(Some(new))
+}
+
+fn tree_with_changes(
+    git: &GitBinary,
+    repo: &Path,
+    base: &str,
+    changes: &[FileChange],
+) -> Result<String, String> {
     // Validate every path before creating anything.
     let paths: Vec<String> = changes
         .iter()
@@ -1380,46 +1495,12 @@ fn commit_tree_onto(
             }
         }
     }
-    let tree = stdout_text(&run_ok_with(git, repo, &["write-tree"], &idx_opts)?);
-    let old_tree_spec = format!("{}^{{tree}}", base);
-    let old_tree = stdout_text(&run_ok(
+    Ok(stdout_text(&run_ok_with(
         git,
         repo,
-        &["rev-parse", "--verify", old_tree_spec.as_str()],
-    )?);
-    if tree == old_tree {
-        return Ok(None);
-    }
-
-    let mut msg = message.to_string();
-    if !msg.ends_with('\n') {
-        msg.push('\n');
-    }
-    let name_cfg = format!("user.name={}", author_name);
-    let email_cfg = format!("user.email={}", author_email);
-    let commit_opts = RunOpts {
-        env: &[],
-        stdin: Some(msg.as_bytes()),
-        timeout: LOCAL_TIMEOUT,
-    };
-    let new = stdout_text(&run_ok_with(
-        git,
-        repo,
-        &[
-            "-c",
-            name_cfg.as_str(),
-            "-c",
-            email_cfg.as_str(),
-            "-c",
-            "commit.gpgsign=false",
-            "commit-tree",
-            tree.as_str(),
-            "-p",
-            base,
-        ],
-        &commit_opts,
-    )?);
-    Ok(Some(new))
+        &["write-tree"],
+        &idx_opts,
+    )?))
 }
 
 // ---------------------------------------------------------------------------
@@ -1482,6 +1563,49 @@ pub fn push_refs(
     remote: &str,
     refs: &[(&str, &str)],
 ) -> Result<Vec<(String, PushOutcome)>, NetError> {
+    push_refspecs(git, repo, remote, refs, &[])
+}
+
+/// A lease is only a compare-and-swap here: we separately prove every
+/// update fast-forwards the exact object in its lease.
+pub(crate) fn push_refs_checked(
+    git: &GitBinary,
+    repo: &Path,
+    remote: &str,
+    refs: &[(&str, &str, Option<&str>)],
+) -> Result<Vec<(String, PushOutcome)>, NetError> {
+    let mut pairs = Vec::with_capacity(refs.len());
+    let mut leases = Vec::with_capacity(refs.len());
+    for &(src, branch, expected) in refs {
+        if let Some(old) = expected {
+            if !is_ancestor(git, repo, old, src).map_err(|message| NetError {
+                kind: NetErrorKind::Other,
+                message,
+            })? {
+                return Err(NetError {
+                    kind: NetErrorKind::Other,
+                    message: format!(
+                        "{branch}: proposed update does not fast-forward the fetched tip"
+                    ),
+                });
+            }
+        }
+        pairs.push((src, branch));
+        leases.push(format!(
+            "--force-with-lease=refs/heads/{branch}:{}",
+            expected.unwrap_or("")
+        ));
+    }
+    push_refspecs(git, repo, remote, &pairs, &leases)
+}
+
+fn push_refspecs(
+    git: &GitBinary,
+    repo: &Path,
+    remote: &str,
+    refs: &[(&str, &str)],
+    leases: &[String],
+) -> Result<Vec<(String, PushOutcome)>, NetError> {
     let refuse = |m: String| NetError {
         kind: NetErrorKind::Other,
         message: m,
@@ -1496,7 +1620,9 @@ pub fn push_refs(
         return Ok(Vec::new());
     }
     let mut args: Vec<String> = LOW_SPEED_ARGS.iter().map(|a| a.to_string()).collect();
-    args.extend(["push".into(), "--porcelain".into(), remote.into()]);
+    args.extend(["push".into(), "--porcelain".into()]);
+    args.extend_from_slice(leases);
+    args.push(remote.into());
     for (src, b) in refs {
         args.push(format!("{}:refs/heads/{}", src, b));
     }

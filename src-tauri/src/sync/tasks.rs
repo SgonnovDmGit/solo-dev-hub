@@ -38,6 +38,10 @@ pub struct SyncTasksReport {
 /// Who an event belongs to: given the id of a task, the GitHub login of the
 /// participant whose commit caused it (`None` = this install).
 type AuthorOf<'a> = &'a dyn Fn(&str) -> Option<String>;
+type TaskClocks<'a> = (
+    &'a crate::sync::edit_clocks::ClockLedger,
+    &'a crate::sync::edit_clocks::ClockLedger,
+);
 
 struct CoreOpts<'a> {
     author: AuthorOf<'a>,
@@ -72,7 +76,16 @@ struct CoreOpts<'a> {
 /// with counts of imported rows and emitted events.
 pub fn sync_tasks_for_repo(db: &AppDb, repo_id: i64) -> Result<SyncTasksReport, String> {
     let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
+    let active = super::shared::chronology_for_mirror(db, &repo)?;
+    sync_tasks_for_snapshot(db, &repo, active)
+}
 
+pub(crate) fn sync_tasks_for_snapshot(
+    db: &AppDb,
+    repo: &crate::models::Repository,
+    active: bool,
+) -> Result<SyncTasksReport, String> {
+    let repo_id = repo.id;
     let local_path = match repo.local_path.clone() {
         Some(p) => p,
         None => {
@@ -88,9 +101,6 @@ pub fn sync_tasks_for_repo(db: &AppDb, repo_id: i64) -> Result<SyncTasksReport, 
     // Pre-activation ledgers are written so their honest timestamps accumulate,
     // but they are inert for MD↔DB resolution until the protocol reaches dev.
     // No git binary or no readable protocol means inactive here.
-    let active = crate::git_ops::cached_git()
-        .map(|git| crate::sync::shared::chronology_active_for_repo(&git, Path::new(&local_path)))
-        .unwrap_or(false);
     sync_tasks_for_repo_in_checkout(db, repo_id, &local_path, active)
 }
 
@@ -111,9 +121,12 @@ fn sync_tasks_for_repo_in_checkout(
 
     // T-000268: the edit-clock ledgers ride next to the files they stamp.
     // Before activation they are write-only evidence, never a resolution input;
-    // after activation their absence or corruption degrades to the legacy
-    // done-wins rule (corruption itself is reported by the sync layer).
-    let clock_ledgers = clock_ledgers_if_active(root, chronology_active);
+    // An unreadable active pair cannot safely decide whether a task moved.
+    let clock_ledgers = clock_ledgers_if_active(
+        root,
+        chronology_active,
+        (todo_text.is_some(), done_text.is_some()),
+    )?;
     let clocks = clock_ledgers.as_ref().map(|pair| (&pair.0, &pair.1));
 
     let none = |_: &str| None;
@@ -138,20 +151,26 @@ fn sync_tasks_for_repo_in_checkout(
 fn clock_ledgers_if_active(
     repo: &Path,
     active: bool,
-) -> Option<(
-    crate::sync::edit_clocks::ClockLedger,
-    crate::sync::edit_clocks::ClockLedger,
-)> {
+    present: (bool, bool),
+) -> Result<
+    Option<(
+        crate::sync::edit_clocks::ClockLedger,
+        crate::sync::edit_clocks::ClockLedger,
+    )>,
+    String,
+> {
+    use crate::sync::edit_clocks::{load_worktree_ledger, ClockLedger};
     if !active {
-        return None;
+        return Ok(None);
     }
-    load_clock_ledger(repo, "docs/todo.md").zip(load_clock_ledger(repo, "docs/done.md"))
-}
-
-/// The edit-clock ledger of one shared file, read from the repo's
-/// `.sdh/edit-clocks/` — `None` when absent or unreadable.
-fn load_clock_ledger(repo: &Path, rel: &str) -> Option<crate::sync::edit_clocks::ClockLedger> {
-    crate::sync::edit_clocks::load_worktree_ledger(repo, rel)
+    let read = |rel, required| {
+        load_worktree_ledger(repo, rel, required)
+            .map(|ledger| ledger.unwrap_or_else(|| ClockLedger::new(rel)))
+    };
+    Ok(Some((
+        read("docs/todo.md", present.0)?,
+        read("docs/done.md", present.1)?,
+    )))
 }
 
 /// Text of `path` and its modification day (`YYYY-MM-DD`); `(None, "")` when the
@@ -215,6 +234,8 @@ pub fn sync_tasks_incoming(
     prev: (&str, &str),
     head: (Option<&str>, Option<&str>),
     author_of: AuthorOf,
+    clocks: Option<TaskClocks<'_>>,
+    previous_clocks: Option<TaskClocks<'_>>,
 ) -> Result<SyncTasksReport, String> {
     let mut changed: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Some(text) = head.0 {
@@ -243,6 +264,21 @@ pub fn sync_tasks_incoming(
             }
         }
     }
+    let now = chrono::Utc::now().timestamp();
+    let before = task_clock_choices(prev.0, prev.1, previous_clocks, now);
+    let after = task_clock_choices(
+        head.0.unwrap_or_default(),
+        head.1.unwrap_or_default(),
+        clocks,
+        now,
+    );
+    changed.extend(
+        before
+            .reopened
+            .symmetric_difference(&after.reopened)
+            .cloned(),
+    );
+    changed.extend(before.held.symmetric_difference(&after.held).cloned());
     if changed.is_empty() {
         return Ok(SyncTasksReport {
             imported: 0,
@@ -261,12 +297,59 @@ pub fn sync_tasks_incoming(
             author: author_of,
             only_ids: Some(&changed),
             cleanup: false,
-            // Incoming deltas never consumed ledgers in v1.25.0; T-000285 is
-            // the separate task that will add HEAD-snapshot plumbing. When it
-            // lands it must use the same activation gate as the disk run.
-            clocks: None,
+            clocks,
         },
     )
+}
+
+#[derive(Default)]
+struct TaskClockChoices {
+    reopened: std::collections::HashSet<String>,
+    held: std::collections::BTreeSet<String>,
+}
+
+fn task_clock_choices(
+    todo: &str,
+    done: &str,
+    clocks: Option<TaskClocks<'_>>,
+    now: i64,
+) -> TaskClockChoices {
+    use super::edit_clocks::{field_key, row_key};
+    use super::merge_by_id::{parse, todo_status_index, SharedFileKind};
+    let Some((tl, dl)) = clocks else {
+        return Default::default();
+    };
+    let todo = parse(SharedFileKind::Todo, todo);
+    let done = parse(SharedFileKind::Done, done);
+    let mut choices = TaskClockChoices::default();
+    for (id, &ti) in &todo.by_key {
+        let Some(&di) = done.by_key.get(id) else {
+            continue;
+        };
+        let key = row_key(id);
+        let row = &todo.ents[ti];
+        let Some(open) = tl.live_stamp(&key, row.raw.as_bytes(), now).or_else(|| {
+            // An independent status decision survives field merge without
+            // claiming a source row's hash describes the composed row.
+            tl.get(&key).filter(|e| !e.del && !e.is_quarantined(now))?;
+            let i = todo_status_index(row.fields.len())?;
+            tl.live_stamp(&field_key(id, i), row.fields[i].as_bytes(), now)
+        }) else {
+            continue;
+        };
+        match dl.live_stamp(&key, done.ents[di].raw.as_bytes(), now) {
+            Some(close) if open.t > close.t => {
+                choices.reopened.insert(id.clone());
+            }
+            None if dl.get(&key).is_some_and(|e| !e.del) => {
+                // A done row has no separate status field. When its
+                // binding is lost, neither side proves the ordering.
+                choices.held.insert(id.clone());
+            }
+            _ => {}
+        }
+    }
+    choices
 }
 
 fn sync_tasks_core(
@@ -362,23 +445,27 @@ fn sync_tasks_core(
     // todo wins only strictly newer (ties stay with done, the legacy rule);
     // a missing entry on either side is degraded — the legacy rule stands,
     // because guessing here is how rows flap.
-    // T-000268 tail: a quarantined stamp (far-future, wrong-clock machine)
-    // decides nothing here either — the key is frozen out of the comparison
-    // exactly as in the merge resolution, and the legacy rule stands.
     let now_secs = chrono::Utc::now().timestamp();
-    let todo_wins = |id: &str| -> bool {
-        let Some((tl, dl)) = opts.clocks else {
-            return false;
-        };
-        let live =
-            |e: &&crate::sync::edit_clocks::ClockEntry| !e.del && !e.is_quarantined(now_secs);
-        let te = tl.get(&crate::sync::edit_clocks::row_key(id)).filter(live);
-        let de = dl.get(&crate::sync::edit_clocks::row_key(id)).filter(live);
-        match (te, de) {
-            (Some(t), Some(d)) => t.t > d.t,
-            _ => false,
-        }
-    };
+    if let Some((todo, done)) = opts.clocks {
+        todo.require_unfrozen(now_secs)?;
+        done.require_unfrozen(now_secs)?;
+    }
+    let choices = task_clock_choices(
+        todo.unwrap_or_default(),
+        done.unwrap_or_default(),
+        opts.clocks,
+        now_secs,
+    );
+    if let Some(id) = choices
+        .held
+        .iter()
+        .find(|id| opts.only_ids.is_none_or(|ids| ids.contains(*id)))
+    {
+        return Err(format!(
+            "{id}: cannot compare reopen with an unbound done row; task mirror held"
+        ));
+    }
+    let todo_wins = |id: &str| choices.reopened.contains(id);
     let todo_tasks: Vec<_> = todo_tasks
         .into_iter()
         .filter(|t| {
@@ -1440,7 +1527,16 @@ mod tests {
             "T-000001 | A | 1 | low | in-progress",
         );
         let by_helper = |_: &str| Some("helper".to_string());
-        sync_tasks_incoming(&db, rid, (prev, ""), (Some(&head), None), &by_helper).unwrap();
+        sync_tasks_incoming(
+            &db,
+            rid,
+            (prev, ""),
+            (Some(&head), None),
+            &by_helper,
+            None,
+            None,
+        )
+        .unwrap();
 
         let todos = db.list_tasks_by_repo(rid, "todo").unwrap();
         let status = |id: &str| {
@@ -1456,26 +1552,39 @@ mod tests {
         let evs = task_event_authors(&db, rid, "T-000001");
         assert_eq!(evs, vec![("taken".to_string(), Some("helper".to_string()))]);
         // nothing changed -> nothing done
-        let again =
-            sync_tasks_incoming(&db, rid, (&head, ""), (Some(&head), None), &by_helper).unwrap();
+        let again = sync_tasks_incoming(
+            &db,
+            rid,
+            (&head, ""),
+            (Some(&head), None),
+            &by_helper,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(again.events_emitted, 0);
     }
 
     // T-000268: the clocked todo/done split-state resolution.
     fn write_clocks(repo_path: &std::path::Path, file: &str, id: &str, t: i64) {
         use crate::sync::edit_clocks::{
-            ledger_file_name, row_key, ClockEntry, ClockLedger, CLOCKS_DIR,
+            ledger_file_name, row_key, value_hash, ClockEntry, ClockLedger, CLOCKS_DIR,
         };
+        use crate::sync::merge_by_id::{kind_for_path, parse};
+        let text = std::fs::read_to_string(repo_path.join(file)).unwrap();
+        let doc = parse(kind_for_path(file).unwrap(), &text);
         let mut l = ClockLedger::new(file);
-        l.entries.insert(
-            row_key(id),
-            ClockEntry {
-                h: String::new(),
-                t,
-                src: format!("src{}", t),
-                del: false,
-            },
-        );
+        if let Some(i) = doc.by_key.get(id) {
+            l.entries.insert(
+                row_key(id),
+                ClockEntry {
+                    h: value_hash(doc.ents[*i].raw.as_bytes()),
+                    t,
+                    src: format!("src{}", t),
+                    del: false,
+                },
+            );
+        }
         let dir = repo_path.join(CLOCKS_DIR);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(ledger_file_name(file)), l.serialize().unwrap()).unwrap();
@@ -1567,6 +1676,71 @@ mod tests {
     }
 
     #[test]
+    fn a_later_stamp_for_different_todo_bytes_does_not_reopen() {
+        let (db, tmp, repo_id) = setup_both_files("T-000086");
+        write_clocks(tmp.path(), "docs/todo.md", "T-000086", 500);
+        write_clocks(tmp.path(), "docs/done.md", "T-000086", 300);
+        let todo = tmp.path().join("docs/todo.md");
+        let text = std::fs::read_to_string(&todo).unwrap();
+        std::fs::write(&todo, text.replace("Ghost task", "Different text")).unwrap();
+        sync_both_files_fixture(&db, &tmp, repo_id, true);
+        assert!(db.list_tasks_by_repo(repo_id, "todo").unwrap().is_empty());
+        assert_eq!(db.list_tasks_by_repo(repo_id, "done").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_bound_status_survives_a_composed_task_row() {
+        use crate::sync::edit_clocks::{field_key, value_hash, ClockEntry, ClockLedger};
+        use crate::sync::merge_by_id::{parse, todo_status_index, SharedFileKind};
+        let id = "T-000086";
+        let (db, tmp, repo_id) = setup_both_files(id);
+        let root = tmp.path();
+        write_clocks(root, "docs/todo.md", id, 500);
+        write_clocks(root, "docs/done.md", id, 300);
+        let rel = crate::sync::edit_clocks::ledger_path("docs/todo.md");
+        let mut ledger =
+            ClockLedger::parse_at(&std::fs::read(root.join(&rel)).unwrap(), &rel).unwrap();
+        let source = std::fs::read_to_string(root.join("docs/todo.md")).unwrap();
+        let doc = parse(SharedFileKind::Todo, &source);
+        let i = todo_status_index(doc.ents[0].fields.len()).unwrap();
+        ledger.stamp(
+            &field_key(id, i),
+            ClockEntry {
+                h: value_hash(doc.ents[0].fields[i].as_bytes()),
+                t: 500,
+                src: "reopen".into(),
+                del: false,
+            },
+        );
+        std::fs::write(root.join(rel), ledger.serialize().unwrap()).unwrap();
+        std::fs::write(
+            root.join("docs/todo.md"),
+            source.replace("Ghost task", "Merged description"),
+        )
+        .unwrap();
+        sync_both_files_fixture(&db, &tmp, repo_id, true);
+        assert_eq!(db.list_tasks_by_repo(repo_id, "todo").unwrap().len(), 1);
+        assert!(db.list_tasks_by_repo(repo_id, "done").unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_unbound_done_row_does_not_close_a_task_with_a_bound_reopen() {
+        let (db, tmp, repo_id) = setup_both_files("T-000086");
+        let root = tmp.path();
+        write_clocks(root, "docs/todo.md", "T-000086", 500);
+        write_clocks(root, "docs/done.md", "T-000086", 300);
+        sync_both_files_fixture(&db, &tmp, repo_id, true);
+        let path = root.join("docs/done.md");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("Ghost task", "Composed closure")).unwrap();
+        let repo = db.get_repository(repo_id).unwrap();
+        let error = sync_tasks_for_snapshot(&db, &repo, true).unwrap_err();
+        assert!(error.contains("unbound done row"), "{error}");
+        assert_eq!(db.list_tasks_by_repo(repo_id, "todo").unwrap().len(), 1);
+        assert!(db.list_tasks_by_repo(repo_id, "done").unwrap().is_empty());
+    }
+
+    #[test]
     fn clocked_closure_after_reopen_keeps_done_and_legacy_tie_breaks_done() {
         // Newer done stamp: closure stands. And a tie (same second) stays with
         // done — the deterministic legacy-compatible tie-break.
@@ -1591,21 +1765,21 @@ mod tests {
 
     #[test]
     fn quarantined_todo_stamp_does_not_resurrect_the_todo_side() {
-        // A far-future todo stamp (wrong-clock machine) is numerically newer
-        // than any honest stamp — without the quarantine filter it would win
-        // every comparison forever. Frozen out, the comparison is degraded and
-        // the legacy done-wins rule stands.
+        // A future stamp must not emit either a deletion or a reopen event.
         let (db, tmp, repo_id) = setup_both_files("T-000086");
         let repo_path = tmp.path().to_path_buf();
         let far_future = chrono::Utc::now().timestamp() + 48 * 3600;
         write_clocks(&repo_path, "docs/todo.md", "T-000086", far_future);
         write_clocks(&repo_path, "docs/done.md", "T-000086", 300);
-        sync_both_files_fixture(&db, &tmp, repo_id, true);
+        let error =
+            sync_tasks_for_repo_in_checkout(&db, repo_id, repo_path.to_str().unwrap(), true)
+                .unwrap_err();
+        assert!(error.contains("r:T-000086"), "{error}");
         assert!(
             db.list_tasks_by_repo(repo_id, "todo").unwrap().is_empty(),
             "a quarantined todo stamp must decide nothing"
         );
-        assert_eq!(db.list_tasks_by_repo(repo_id, "done").unwrap().len(), 1);
+        assert!(db.list_tasks_by_repo(repo_id, "done").unwrap().is_empty());
         std::mem::forget(tmp);
     }
 

@@ -32,7 +32,7 @@
 // of the real driver code runs, only the executable differs. The product's
 // registration of the driver is left untouched (it still writes its own value).
 
-use super::project_sync::run_project_sync_in;
+use super::project_sync::{run_project_sync_in, run_project_sync_with_activation};
 use super::shared::test_support::*;
 use super::shared::*;
 use super::shared_structure as ss;
@@ -60,12 +60,14 @@ fn merge_driver_shim() {
     // T-000260: `sdh-shim-flat` marks an inner recursive merge — the flat
     // driver `merge.sdhflat` git invokes for it (arm_driver points it here
     // too). Anything else shaped like an ordinary `--merge-driver` call.
-    let (pos, flag) = match args.iter().position(|a| a == "sdh-shim-flat") {
-        Some(p) => (p, "--merge-driver-flat"),
-        None => match args.iter().position(|a| a == "sdh-shim") {
-            Some(p) => (p, "--merge-driver"),
-            None => return,
-        },
+    let Some((pos, flag)) = [
+        ("sdh-shim", "--merge-driver"),
+        ("sdh-shim-flat", "--merge-driver-flat"),
+        ("sdh-shim-clocks", "--merge-driver-clocks"),
+    ]
+    .into_iter()
+    .find_map(|(marker, flag)| args.iter().position(|s| s == marker).map(|i| (i, flag))) else {
+        return;
     };
     let mut call = vec!["app".to_string(), flag.to_string()];
     call.extend(args[pos + 1..].iter().cloned());
@@ -77,7 +79,7 @@ fn merge_driver_shim() {
 /// section the product registered to exist already (the include comes after it
 /// and so wins); does nothing before that. The flat `sdhflat` driver of inner
 /// recursive merges is redirected the same way (T-000260).
-fn arm_driver(dir: &Path) {
+pub(super) fn arm_driver(dir: &Path) {
     let cfg = dir.join(".git").join("config");
     let text = fs::read_to_string(&cfg).unwrap();
     if text.contains("sdh-test-driver.config") || !text.contains("[merge \"sdh\"]") {
@@ -88,8 +90,9 @@ fn arm_driver(dir: &Path) {
         .to_string_lossy()
         .replace('\\', "/");
     let driver = format!(
-        "[merge \"sdh\"]\n\tdriver = \"{e}\" --exact --nocapture sync::shared_e2e_tests::merge_driver_shim -- sdh-shim %O %A %B %P\n\
-         [merge \"sdhflat\"]\n\tdriver = \"{e}\" --exact --nocapture sync::shared_e2e_tests::merge_driver_shim -- sdh-shim-flat %O %A %B %P\n",
+        "[merge \"sdh\"]\n\tdriver = \"{e}\" --exact --nocapture sync::shared_e2e_tests::merge_driver_shim -- sdh-shim %O %A %B %P %S %X %Y\n\
+         [merge \"sdhflat\"]\n\tdriver = \"{e}\" --exact --nocapture sync::shared_e2e_tests::merge_driver_shim -- sdh-shim-flat %O %A %B %P\n\
+         [merge \"sdhclocks\"]\n\tdriver = \"{e}\" --exact --nocapture sync::shared_e2e_tests::merge_driver_shim -- sdh-shim-clocks %O %A %B %P\n",
         e = exe
     );
     fs::write(dir.join(".git").join("sdh-test-driver.config"), driver).unwrap();
@@ -101,12 +104,288 @@ fn arm_driver(dir: &Path) {
     fs::write(cfg, new).unwrap();
 }
 
+#[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
+#[test]
+fn transport_preview_runs_the_driver_on_the_recipient_and_leaves_conflicts_untouched() {
+    use crate::git_sync::transport::{merge_candidate, Candidate};
+    let tmp = TempDir::new().unwrap();
+    let d = tmp.path();
+    g(d, &["init", "-qb", "dev"]);
+    configure(d);
+    crate::merge_driver::register_merge_driver(&gb(), d).unwrap();
+    arm_driver(d);
+    write(d, ".gitattributes", "docs/todo.md merge=sdh\n");
+    write(d, "docs/todo.md", &todo(&["T-000001"]));
+    g(d, &["add", "."]);
+    g(d, &["commit", "-qm", "base"]);
+    let base = g(d, &["rev-parse", "HEAD"]);
+    g(d, &["switch", "-qc", "helper"]);
+    write(d, "docs/todo.md", &todo(&["T-000001", "T-500001"]));
+    write(d, "docs/api.md", "one\n");
+    g(d, &["add", "docs"]);
+    g(d, &["commit", "-qm", "local"]);
+    let local = g(d, &["rev-parse", "HEAD"]);
+    g(d, &["switch", "-qc", "incoming", &base]);
+    write(d, "docs/todo.md", &todo(&["T-000001", "T-000002"]));
+    g(d, &["commit", "-qam", "incoming"]);
+    let remote = g(d, &["rev-parse", "HEAD"]);
+    write(d, "docs/api.md", "two\n");
+    g(d, &["add", "docs/api.md"]);
+    g(d, &["commit", "-qm", "incompatible"]);
+    let conflicting = g(d, &["rev-parse", "HEAD"]);
+    g(d, &["switch", "-q", "dev"]);
+    let preview = |oid: &str| {
+        merge_candidate(
+            &gb(),
+            d,
+            "helper",
+            &local,
+            oid,
+            "transport",
+            "sdh",
+            "test@example.com",
+            &[],
+            &std::collections::BTreeSet::new(),
+        )
+        .unwrap()
+    };
+    let Candidate::Merged(join) = preview(&remote) else {
+        panic!("driver did not resolve todo")
+    };
+    let result = g(d, &["show", &format!("{join}:docs/todo.md")]);
+    assert!(
+        result.contains("T-500001") && result.contains("T-000002"),
+        "{result}"
+    );
+    let Candidate::Conflict { files, .. } = preview(&conflicting) else {
+        panic!("hidden conflict")
+    };
+    assert_eq!(files, ["docs/api.md"]);
+    assert_eq!(g(d, &["rev-parse", "HEAD"]), base);
+    assert_eq!(g(d, &["rev-parse", "helper"]), local);
+    assert_eq!(
+        g(d, &["worktree", "list", "--porcelain"])
+            .matches("worktree ")
+            .count(),
+        1
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The world
 // ---------------------------------------------------------------------------
 
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn owner_accepts_a_stamped_revert_but_repairs_the_same_unstamped_copy() {
+    use crate::git_sync::{commit_files_onto_rev, FileChange, FileContent};
+    use crate::sync::{
+        clock_stamp::stamp_file_delta, edit_clocks::ClockLedger, merge_by_id::SharedFileKind,
+    };
+    let w = World::new();
+    w.owner_shares();
+    let fx = &w.fx;
+    let d = &fx.main_dir;
+    let rel = "docs/todo.md";
+    let clock = ".sdh/edit-clocks/docs--todo.md.json";
+    let old = todo(&["T-000001"]);
+    let new = old.replace("| open |", "| review |");
+    assert_ne!(old, new);
+    let mut ledger = ClockLedger::new(rel);
+    let stamp = |l: &mut ClockLedger, a: &str, b: &str, t| {
+        stamp_file_delta(SharedFileKind::Todo, a, b, l, t, "reader");
+        l.serialize().unwrap()
+    };
+    write(d, rel, &old);
+    write(d, clock, &stamp(&mut ledger, "", &old, 100));
+    write(
+        d,
+        ".sdh/protocol.json",
+        &crate::sync::edit_clocks::render_protocol(
+            "2026-11-28T00:00:00Z",
+            &g(d, &["rev-parse", "HEAD"]),
+        ),
+    );
+    g(d, &["add", "-f", rel, clock, ".sdh/protocol.json"]);
+    g(d, &["commit", "-qm", "original state"]);
+    write(d, rel, &new);
+    write(d, clock, &stamp(&mut ledger, &old, &new, 200));
+    g(d, &["commit", "-qam", "mark ready for review"]);
+    g(d, &["push", "-q", "origin", "dev"]);
+    let publish = |text: &str, log: Option<String>| {
+        let parent = fx.remote_rev("dev").unwrap();
+        g(d, &["fetch", "-q", "origin"]);
+        let mut changes = vec![FileChange {
+            rel_path: rel.into(),
+            content: Some(FileContent::Bytes(text.as_bytes().into())),
+        }];
+        if let Some(l) = log {
+            changes.push(FileChange {
+                rel_path: clock.into(),
+                content: Some(FileContent::Bytes(l.into_bytes())),
+            });
+        }
+        let oid = commit_files_onto_rev(
+            &gb(),
+            d,
+            &parent,
+            &changes,
+            "participant update",
+            "helper",
+            "helper@example.com",
+        )
+        .unwrap()
+        .unwrap();
+        g(
+            d,
+            &["push", "-q", "origin", &format!("{oid}:refs/heads/dev")],
+        );
+        oid
+    };
+    let honest = publish(&old, Some(stamp(&mut ledger, &new, &old, 300)));
+    let pass = w.sync_owner();
+    g(d, &["merge-base", "--is-ancestor", &honest, "HEAD"]);
+    assert_eq!(w.owner_file(rel).trim(), old.trim(), "{:?}", pass.errors);
+    let stale = publish(&new, None);
+    let pass = w.sync_owner();
+    assert!(
+        pass.errors
+            .iter()
+            .any(|i| i.code == crate::models::SyncIssueCode::SharedRemoteFileStale),
+        "{:?}",
+        pass.errors
+    );
+    assert_eq!(w.owner_file(rel).trim(), old.trim());
+    assert_eq!(fx.remote_file("dev", rel).unwrap().trim(), old.trim());
+    g(&fx.origin, &["merge-base", "--is-ancestor", &stale, "dev"]);
+    w.sync_owner();
+    assert_eq!(fx.main_status(), None);
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn merge_installs_the_clocked_tree_when_the_remote_bytes_equal_base() {
+    use crate::sync::{
+        clock_stamp::{stamp_file_delta, stamp_whole_file_change},
+        edit_clocks::{ledger_file_name, render_protocol, ClockLedger, CLOCKS_DIR},
+        merge_by_id::SharedFileKind,
+    };
+    let w = World::new();
+    let fx = &w.fx;
+    let d = &fx.main_dir;
+    crate::merge_driver::register_merge_driver(&gb(), d).unwrap();
+    arm_driver(d);
+    let rel = "docs/todo.md";
+    let artifact = "docs/InOutBox/outbox/api/REQ-001.md";
+    let old = todo(&["T-000001"]);
+    let review = old.replace("| open |", "| review |");
+    let renamed = review.replace("task T-000001", "renamed");
+    let persist = |p: &str, l: &ClockLedger| {
+        write(
+            d,
+            &format!("{CLOCKS_DIR}/{}", ledger_file_name(p)),
+            &l.serialize().unwrap(),
+        )
+    };
+    let mut base = ClockLedger::new(rel);
+    let mut receipt = ClockLedger::new(artifact);
+    stamp_file_delta(SharedFileKind::Todo, "", &old, &mut base, 100, "baseline");
+    stamp_whole_file_change(None, Some(b"initial"), &mut receipt, 100, "baseline");
+    write(d, rel, &old);
+    write(d, artifact, "initial");
+    persist(rel, &base);
+    persist(artifact, &receipt);
+    write(
+        d,
+        ".sdh/protocol.json",
+        &render_protocol("2026-11-28T00:00:00Z", &g(d, &["rev-parse", "HEAD"])),
+    );
+    write(
+        d,
+        ".gitattributes",
+        "docs/todo.md merge=sdh\n.sdh/edit-clocks/*.json merge=sdhclocks\n",
+    );
+    g(d, &["add", "-f", rel, artifact, ".sdh", ".gitattributes"]);
+    g(d, &["commit", "-qm", "open"]);
+    let fork = g(d, &["rev-parse", "HEAD"]);
+    let mut local_log = base.clone();
+    stamp_file_delta(
+        SharedFileKind::Todo,
+        &old,
+        &renamed,
+        &mut local_log,
+        200,
+        "owner",
+    );
+    persist(rel, &local_log);
+    write(d, rel, &renamed);
+    let mut deleted = receipt.clone();
+    stamp_whole_file_change(Some(b"initial"), None, &mut deleted, 200, "owner");
+    persist(artifact, &deleted);
+    g(d, &["rm", "-q", artifact]);
+    g(d, &["commit", "-qam", "local edit and deletion"]);
+    let local = g(d, &["rev-parse", "HEAD"]);
+    g(d, &["switch", "-qc", "reader", &fork]);
+    write(d, rel, &review);
+    write(d, artifact, "edited");
+    stamp_file_delta(
+        SharedFileKind::Todo,
+        &old,
+        &review,
+        &mut base,
+        240,
+        "reader",
+    );
+    stamp_whole_file_change(
+        Some(b"initial"),
+        Some(b"edited"),
+        &mut receipt,
+        240,
+        "reader",
+    );
+    persist(rel, &base);
+    persist(artifact, &receipt);
+    g(d, &["commit", "-qam", "edit"]);
+    write(d, rel, &old);
+    write(d, artifact, "initial");
+    stamp_file_delta(
+        SharedFileKind::Todo,
+        &review,
+        &old,
+        &mut base,
+        300,
+        "reader",
+    );
+    stamp_whole_file_change(
+        Some(b"edited"),
+        Some(b"initial"),
+        &mut receipt,
+        300,
+        "reader",
+    );
+    persist(rel, &base);
+    persist(artifact, &receipt);
+    g(d, &["commit", "-qam", "deliberate return to base bytes"]);
+    let remote = g(d, &["rev-parse", "HEAD"]);
+    g(d, &["update-ref", "refs/remotes/origin/dev", &remote]);
+    g(d, &["switch", "-q", "dev"]);
+    let out = merge_shared_upstream(&fx.main_db, &gb(), fx.main_repo).unwrap();
+    assert_eq!(out.outcome, "merged");
+    assert_eq!(
+        g(d, &["show", "-s", "--format=%P", "HEAD"]),
+        format!("{local} {remote}")
+    );
+    assert_eq!(
+        g(d, &["show", &format!("HEAD:{rel}")]),
+        renamed.replace("| review |", "| open |").trim()
+    );
+    assert_eq!(g(d, &["show", &format!("HEAD:{artifact}")]), "initial");
+    assert!(g(d, &["status", "--porcelain"]).is_empty());
+}
+
 struct World {
     fx: TwoInstalls,
+    auto_activate: bool,
     owner_home: TempDir,
     helper_home: TempDir,
     /// A project of the helper that has nothing to do with the shared repo:
@@ -163,6 +442,7 @@ impl World {
         let master0 = fx.remote_rev("master").unwrap();
         let w = World {
             fx,
+            auto_activate: true,
             owner_home: TempDir::new().unwrap(),
             helper_home: TempDir::new().unwrap(),
             scratch,
@@ -178,10 +458,11 @@ impl World {
 
     /// The owner presses sync on the project.
     fn sync_owner(&self) -> SyncResult {
-        let r = run_project_sync_in(
+        let r = run_project_sync_with_activation(
             &self.fx.main_db,
             self.fx.project_id,
             Some(self.owner_home.path().to_path_buf()),
+            self.auto_activate,
         )
         .unwrap();
         arm_driver(&self.fx.main_dir);
@@ -200,10 +481,11 @@ impl World {
             .unwrap()
             .project_id
             .unwrap_or(self.scratch);
-        let r = run_project_sync_in(
+        let r = run_project_sync_with_activation(
             &self.fx.helper_db,
             project,
             Some(self.helper_home.path().to_path_buf()),
+            self.auto_activate,
         )
         .unwrap();
         arm_driver(&self.fx.helper_dir);
@@ -978,9 +1260,11 @@ fn v4_different_tasks_of_one_todo_are_both_kept_everywhere() {
 #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
 #[test]
 fn v5_the_same_task_changed_on_both_sides_ends_with_the_further_status() {
-    let w = World::new();
+    let mut w = World::new();
+    w.auto_activate = false; // The further-status rule is pre-chronology only.
     let fx = &w.fx;
     w.shared_tasks();
+    assert!(fx.remote_file("dev", ".sdh/protocol.json").is_none());
 
     edit_line(&fx.main_dir, "docs/todo.md", "T-000002", |l| {
         l.replace("| open |", "| in-progress |")

@@ -223,16 +223,7 @@ fn init_docs_for_repo_in(
 // across the run), keeping the UI responsive during sync.
 #[tauri::command(async)]
 pub fn sync_project(db: State<AppDb>, project_id: i64) -> Result<SyncResult, String> {
-    let result = sync::run_project_sync(&db, project_id)?;
-    // T-000264: the auto-decider is a POST-PASS step by spec — it runs only
-    // here, after the pass has ended and every specs_policy_guard in it has
-    // been dropped (the mutex is not recursive; deciding inside the pass
-    // would deadlock). A failed pass decides nothing: the state it leaves
-    // is not a verdict base. The outcome surfaces through the persisted
-    // state the decider writes (acceptance rows, history) — the SyncResult
-    // shape is not mine to widen for it.
-    crate::commands::rule_proposals::auto_decide_rule_proposals(&db);
-    Ok(result)
+    sync::run_project_sync(&db, project_id)
 }
 
 /// Contributor mode: probe the role-less repos for a shared structure and run
@@ -1288,11 +1279,13 @@ pub fn set_autocommit_branch(
 
 // ── v0.20.0: Task sync commands ───────────────────────────────────────────────
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn sync_tasks_for_repo_cmd(
     db: State<AppDb>,
     repo_id: i64,
 ) -> Result<crate::sync::SyncTasksReport, String> {
+    let guard = sync::shared::specs_policy_guard(repo_id);
+    let _lock = guard.lock().unwrap();
     let result = crate::sync::sync_tasks_for_repo(&db, repo_id)?;
     if result.events_emitted > 0 || result.imported > 0 {
         let _ = db.insert_sync_event(

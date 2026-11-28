@@ -2,6 +2,7 @@
 // driver, merges docs/todo.md by entity id in a real `git merge`.
 // Run with `cargo test --test merge_driver_git` (builds the bin).
 
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -46,7 +47,7 @@ fn git_merge_uses_the_registered_driver() {
         &[
             "config",
             "merge.sdh.driver",
-            &format!("\"{}\" --merge-driver %O %A %B %P", exe),
+            &format!("\"{}\" --merge-driver %O %A %B %P %S %X %Y", exe),
         ],
     );
     fs::write(repo.join(".gitattributes"), "docs/todo.md merge=sdh\n").unwrap();
@@ -83,4 +84,275 @@ fn git_merge_uses_the_registered_driver() {
         merged
     );
     assert!(!merged.contains("<<<<<<<"));
+}
+
+const PATH: &str = "docs/todo.md";
+const LEDGER: &str = ".sdh/edit-clocks/docs--todo.md.json";
+
+struct Fork {
+    dir: TempDir,
+    ours: String,
+    theirs: String,
+}
+
+fn doc(title: &str) -> String {
+    format!("## v1\n\n- [ ] T-000001 | {title} | 1 | low | open | 2026-10-01\n")
+}
+
+impl Fork {
+    fn new(active: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        git(d, &["init", "-qb", "dev"]);
+        for (key, value) in [
+            ("user.name", "Test"),
+            ("user.email", "test@example.com"),
+            ("core.autocrlf", "false"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(d, &["config", key, value]);
+        }
+        let exe = env!("CARGO_BIN_EXE_solo-dev-hub").replace('\\', "/");
+        // Observe the actual %A, not the later conflicted worktree/index.
+        for (name, flag, labels) in [
+            ("sdh", "--merge-driver", " %S %X %Y"),
+            ("sdhflat", "--merge-driver-flat", ""),
+        ] {
+            git(d,&["config",&format!("merge.{name}.driver"),&format!(
+                "cp %A .git/before && \"{exe}\" {flag} %O %A %B %P{labels}; rc=$?; if test \"$rc\" != 0 && cmp -s %A .git/before; then echo {name} > .git/refused-intact; fi; exit \"$rc\""
+            )]);
+        }
+        git(d, &["config", "merge.sdh.recursive", "sdhflat"]);
+        git(
+            d,
+            &[
+                "config",
+                "merge.sdhclocks.driver",
+                &format!("\"{exe}\" --merge-driver-clocks %O %A %B %P"),
+            ],
+        );
+        fs::create_dir(d.join("docs")).unwrap();
+        fs::create_dir_all(d.join(".sdh/edit-clocks")).unwrap();
+        fs::write(
+            d.join(".gitattributes"),
+            "docs/todo.md merge=sdh\n.sdh/edit-clocks/*.json merge=sdhclocks\n",
+        )
+        .unwrap();
+        if active {
+            fs::write(d.join(".sdh/protocol.json"),r#"{"chronology":1,"activated_at":"2026-11-28T00:00:00Z","baseline_commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#).unwrap();
+        }
+        let commit = |title: &str, t: i64| {
+            fs::write(d.join(PATH), doc(title)).unwrap();
+            if active {
+                let h = format!("{:x}", Sha256::digest(title.as_bytes()));
+                let value = serde_json::json!({"file":PATH,"format":1,"entries":{"r:T-000001.f1":{"t":t,"h":h,"src":"fixture","del":false}}});
+                fs::write(d.join(LEDGER), value.to_string()).unwrap();
+            }
+            git(d, &["add", "."]);
+            git(d, &["commit", "-qm", title]);
+            git(d, &["rev-parse", "HEAD"])
+        };
+        commit("base", 100);
+        git(d, &["switch", "-qc", "incoming"]);
+        let theirs = commit("alpha", 300); // both the positional and lexical choices would keep zulu
+        git(d, &["switch", "-q", "dev"]);
+        let ours = commit("zulu", 200);
+        Self { dir, ours, theirs }
+    }
+}
+
+#[test]
+fn merge_and_sequencer_bind_clocks_or_leave_the_driver_input_intact() {
+    let f = Fork::new(true);
+    let d = f.dir.path();
+    git(d, &["switch", "-q", "--detach", &f.theirs]);
+    // The content is identical at both tips; only the availability of its
+    // ledger changes. Pick the original edit as one commit in both cases.
+    fs::write(d.join(LEDGER), "broken").unwrap();
+    git(d, &["add", LEDGER]);
+    let tree = git(d, &["write-tree"]);
+    let bad = git(
+        d,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &format!("{}^", f.theirs),
+            "-m",
+            "edit with corrupt clocks",
+        ],
+    );
+    git(
+        d,
+        &["restore", "--source=HEAD", "--staged", "--worktree", LEDGER],
+    );
+    for (incoming, valid) in [(&f.theirs, true), (&bad, false)] {
+        for op in ["merge", "rebase", "cherry-pick"] {
+            let (start, target) = if op == "rebase" {
+                (incoming, &f.ours)
+            } else {
+                (&f.ours, incoming)
+            };
+            git(d, &["switch", "-q", "--detach", start]);
+            let marker = d.join(".git/refused-intact");
+            if marker.exists() {
+                fs::remove_file(&marker).unwrap();
+            }
+            let out = Command::new("git")
+                .args([op, target])
+                .current_dir(d)
+                .env("GIT_EDITOR", "true")
+                .output()
+                .unwrap();
+            let msg = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(out.status.success(), valid, "{op}: {msg}");
+            if valid {
+                assert_eq!(
+                    fs::read_to_string(d.join(PATH)).unwrap(),
+                    doc("alpha"),
+                    "{op}"
+                );
+            } else {
+                assert!(msg.contains(PATH) && msg.contains(LEDGER), "{op}: {msg}");
+                assert_eq!(fs::read_to_string(marker).unwrap().trim(), "sdh", "{op}");
+                git(d, &[op, "--abort"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn recursive_virtual_base_is_legacy_only() {
+    for (active, remove_from_tips) in [(false, false), (true, false), (true, true)] {
+        let f = Fork::new(active);
+        let d = f.dir.path();
+        let tip = |a: &str, b: &str| {
+            let tree = if remove_from_tips {
+                // Only the two virtual-base inputs carry the protocol.
+                git(d, &["switch", "-q", "--detach", a]);
+                git(d, &["rm", "-q", ".sdh/protocol.json"]);
+                let t = git(d, &["write-tree"]);
+                git(
+                    d,
+                    &[
+                        "restore",
+                        "--source=HEAD",
+                        "--worktree",
+                        "--staged",
+                        ".sdh/protocol.json",
+                    ],
+                );
+                t
+            } else {
+                format!("{a}^{{tree}}")
+            };
+            git(
+                d,
+                &[
+                    "commit-tree",
+                    &tree,
+                    "-p",
+                    a,
+                    "-p",
+                    b,
+                    "-m",
+                    "parallel merge",
+                ],
+            )
+        };
+        let left = tip(&f.ours, &f.theirs);
+        let right = tip(&f.theirs, &f.ours);
+        assert_eq!(
+            git(d, &["merge-base", "--all", &left, &right])
+                .lines()
+                .count(),
+            2
+        );
+        git(d, &["switch", "-q", "--detach", &left]);
+        let out = Command::new("git")
+            .args(["merge", "--no-edit", &right])
+            .current_dir(d)
+            .output()
+            .unwrap();
+        let msg = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), !active, "{msg}");
+        if active {
+            assert!(msg.contains("virtual base"), "{msg}");
+            assert_eq!(git(d, &["rev-parse", "HEAD"]), left);
+            assert_eq!(
+                fs::read_to_string(d.join(".git/refused-intact"))
+                    .unwrap()
+                    .trim(),
+                "sdhflat"
+            );
+        }
+    }
+}
+
+#[test]
+fn unbound_input_never_uses_a_clock_from_another_tree() {
+    let f = Fork::new(true);
+    let d = f.dir.path();
+    for (n, title) in [("O", "base"), ("A", "zulu"), ("B", "alpha")] {
+        fs::write(d.join(n), doc(title)).unwrap();
+    }
+    let run = |remote: Option<&str>, ambiguous: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_solo-dev-hub"));
+        cmd.args(["--merge-driver", "O", "A", "B", PATH])
+            .current_dir(d);
+        if let Some(r) = remote {
+            cmd.env(format!("GITHEAD_{r}"), "incoming");
+        }
+        if ambiguous {
+            cmd.env(
+                format!("GITHEAD_{}", git(d, &["rev-parse", "HEAD^"])),
+                "base",
+            );
+        }
+        cmd.output().unwrap()
+    };
+    assert!(run(Some(&f.theirs), false).status.success());
+    assert_eq!(fs::read_to_string(d.join("A")).unwrap(), doc("alpha"));
+    fs::write(d.join("A"), doc("zulu")).unwrap();
+    for (remote, multiple, want) in [
+        (None, false, "incoming commit"),
+        (Some(f.theirs.as_str()), true, "multiple incoming"),
+    ] {
+        let out = run(remote, multiple);
+        assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains(want));
+        assert_eq!(fs::read_to_string(d.join("A")).unwrap(), doc("zulu"));
+    }
+    fs::write(d.join("B"), doc("unrelated blob")).unwrap();
+    let out = run(Some(&f.theirs), false);
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("committed bytes")
+    );
+    assert_eq!(fs::read_to_string(d.join("A")).unwrap(), doc("zulu"));
+    fs::write(d.join("B"), doc("alpha")).unwrap();
+    git(d, &["switch", "-q", "--detach", &f.theirs]);
+    git(d, &["rm", "-q", LEDGER]);
+    git(d, &["commit", "-qm", "missing ledger"]);
+    let missing = git(d, &["rev-parse", "HEAD"]);
+    git(d, &["switch", "-q", "dev"]);
+    // The incoming tree alone activates chronology.
+    git(d, &["rm", "-q", ".sdh/protocol.json"]);
+    git(d, &["commit", "-qm", "local side without protocol"]);
+    let out = run(Some(&missing), false);
+    let reason = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && reason.contains(LEDGER) && reason.contains("missing"),
+        "{reason}"
+    );
+    assert_eq!(fs::read_to_string(d.join("A")).unwrap(), doc("zulu"));
+    let bad = b"- \xff\xfe\n";
+    fs::write(d.join(PATH), bad).unwrap();
+    git(d, &["commit", "-qam", "non-UTF8 input"]);
+    fs::write(d.join("A"), bad).unwrap();
+    let out = run(Some(&f.theirs), false);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("utf-8"));
+    assert_eq!(fs::read(d.join("A")).unwrap(), bad);
 }

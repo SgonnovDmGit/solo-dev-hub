@@ -39,6 +39,7 @@ pub enum MergeError {
     NonUtf8,
     /// The path is not one of the shared files.
     UnknownKind(String),
+    Frozen(String),
 }
 
 impl fmt::Display for MergeError {
@@ -46,6 +47,7 @@ impl fmt::Display for MergeError {
         match self {
             MergeError::NonUtf8 => write!(f, "input is not valid UTF-8"),
             MergeError::UnknownKind(p) => write!(f, "not a shared file: {}", p),
+            MergeError::Frozen(reason) => f.write_str(reason),
         }
     }
 }
@@ -297,7 +299,7 @@ pub(crate) fn parse(kind: SharedFileKind, input: &str) -> Doc {
 // UTC-chronology resolution (T-000267 / spec 2026-11-27-shared-sync-utc-chronology)
 // ---------------------------------------------------------------------------
 
-use crate::sync::edit_clocks::{field_key, row_key, value_hash, ClockEntry, ClockLedger};
+use crate::sync::edit_clocks::{field_key, row_key, ClockEntry, ClockLedger};
 use std::cell::RefCell;
 
 /// The clocked-resolution context: the union ledger of both sides plus the
@@ -340,15 +342,7 @@ fn valid_stamp<'a>(
     value: &str,
     now: i64,
 ) -> Option<&'a ClockEntry> {
-    let e = ledger.get(key)?;
-    if e.is_quarantined(now) {
-        return None;
-    }
-    if !e.del && e.h == value_hash(value.as_bytes()) {
-        Some(e)
-    } else {
-        None
-    }
+    ledger.live_stamp(key, value.as_bytes(), now)
 }
 
 /// The clocked both-changed arbiter: the side whose value carries the later
@@ -357,31 +351,24 @@ fn valid_stamp<'a>(
 /// order decides (deterministic on every machine, keeping commutativity) and
 /// the key is reported.
 fn pick_clocked(clocks: &Clocks, key: &str, o: &str, t: &str) -> String {
-    let so = valid_stamp(clocks.ledger, key, o, clocks.now);
-    let st = valid_stamp(clocks.ledger, key, t, clocks.now);
-    match (so, st) {
-        (Some(a), Some(b)) => {
-            if b.t > a.t || (b.t == a.t && b.src > a.src) {
-                t.to_string()
-            } else {
-                o.to_string()
-            }
-        }
-        (Some(_), None) => o.to_string(),
-        (None, Some(_)) => t.to_string(),
-        (None, None) => {
+    stamped_choice(clocks, key, o, t)
+        .unwrap_or_else(|| {
             clocks.diag(format!(
                 "no valid stamp on either side for {} — content order decided",
                 key
             ));
-            // Deterministic degraded tie-break: never positional. The larger
-            // value wins identically on both machines.
-            if t > o {
-                t.to_string()
-            } else {
-                o.to_string()
-            }
-        }
+            o.max(t)
+        })
+        .to_owned()
+}
+
+fn stamped_choice<'a>(c: &Clocks, key: &str, o: &'a str, t: &'a str) -> Option<&'a str> {
+    if valid_stamp(c.ledger, key, o, c.now).is_some() {
+        Some(o)
+    } else if valid_stamp(c.ledger, key, t, c.now).is_some() {
+        Some(t)
+    } else {
+        None
     }
 }
 
@@ -391,6 +378,10 @@ enum Role {
     TaskStatus,
     BugStatus,
     Attempts,
+}
+
+pub(super) fn todo_status_index(n: usize) -> Option<usize> {
+    (0..n).find(|&i| role_at(SharedFileKind::Todo, n, i) == Role::TaskStatus)
 }
 
 fn role_at(kind: SharedFileKind, n: usize, i: usize) -> Role {
@@ -433,8 +424,8 @@ fn status_rank(role: Role, v: &str) -> i32 {
 }
 
 /// Three-way pick of one field. `b` is `None` when the base has no such field.
-/// `clocks`/`ckey` carry the UTC-resolution context; the base-match rules above
-/// stay genuine three-way in both modes.
+/// Equal-to-base bytes may be an intentional later revert. Only an unbound
+/// choice goes through the three-way shortcut.
 fn pick(
     role: Role,
     b: Option<&str>,
@@ -447,11 +438,11 @@ fn pick(
         return o.to_string();
     }
     if let Some(b) = b {
-        if b == o {
-            return t.to_string();
-        }
-        if b == t {
-            return o.to_string();
+        if b == o || b == t {
+            let winner = clocks
+                .zip(ckey.as_deref())
+                .and_then(|(c, k)| stamped_choice(c, k, o, t));
+            return winner.unwrap_or(if b == o { t } else { o }).to_owned();
         }
     }
     match clocks {
@@ -520,6 +511,17 @@ fn merge_both(
     t: &Ent,
     clocks: Option<&Clocks>,
 ) -> Merged {
+    use crate::sync::edit_clocks::{row_marker_key, row_section_key};
+    let section = || {
+        pick(
+            Role::Other,
+            b.map(|b| b.section.as_str()),
+            &o.section,
+            &t.section,
+            clocks,
+            clocks.map(|_| row_section_key(&o.key)),
+        )
+    };
     // Fields of different arity (legacy lines): no positional merge possible.
     // Clocked mode: the whole row is one unit keyed by `r:<id>` (spec D2 —
     // legacy rows fall back to row-level stamps). Positional mode unchanged:
@@ -527,9 +529,8 @@ fn merge_both(
     if o.fields.len() != t.fields.len() {
         if let Some(c) = clocks {
             let w = pick_clocked(c, &row_key(&o.key), &o.raw, &t.raw);
-            let src_side = if w == t.raw { t } else { o };
             return Merged {
-                section: src_side.section.clone(),
+                section: section(),
                 line: w,
             };
         }
@@ -542,25 +543,13 @@ fn merge_both(
     }
     let n = o.fields.len();
     let bf = b.filter(|b| b.fields.len() == n);
-    // Marker and section carry no field index of their own — in clocked mode
-    // they resolve by the row-level stamp (granularity caveat: the row stamp
-    // is the row's latest edit of any kind, documented in the spec's D2).
-    let rowk = clocks.map(|_| row_key(&o.key));
     let marker = pick(
         Role::Other,
         b.map(|b| b.marker.as_str()),
         &o.marker,
         &t.marker,
         clocks,
-        rowk.clone(),
-    );
-    let section = pick(
-        Role::Other,
-        b.map(|b| b.section.as_str()),
-        &o.section,
-        &t.section,
-        clocks,
-        rowk,
+        clocks.map(|_| row_marker_key(&o.key)),
     );
     let fields: Vec<String> = (0..n)
         .map(|i| {
@@ -582,7 +571,10 @@ fn merge_both(
     } else {
         build_line(o, &marker, &fields)
     };
-    Merged { section, line }
+    Merged {
+        section: section(),
+        line,
+    }
 }
 
 fn decide(
@@ -602,10 +594,7 @@ fn decide(
                 // the deletion legitimately resurrects). The positional
                 // "status/section-only" exception is abolished.
                 let key = row_key(&x.key);
-                let tomb = c
-                    .ledger
-                    .get(&key)
-                    .filter(|e| e.del && !e.is_quarantined(c.now));
+                let tomb = c.ledger.tombstone(&key, c.now);
                 let edit = valid_stamp(c.ledger, &key, &x.raw, c.now);
                 let keep = match (tomb, edit) {
                     (Some(d), Some(e)) => e.t > d.t || (e.t == d.t && e.src > d.src),
@@ -861,9 +850,8 @@ pub fn merge_shared_file_with_ancestors(
 /// plus the diagnostics the caller surfaces as sync issues — a merge that had
 /// to decide without valid stamps is degraded, never silent.
 ///
-/// Slice 1 scope: entity fields, marker/section (row-level stamp) and
-/// existence. Structure keying (`__structure__`) and prose clocks land in the
-/// next slice — until then ordering and prose follow the positional assembly.
+/// Row existence, fields, section and marker use separate clock keys, each
+/// bound to the exact representation the decision compares.
 pub fn merge_shared_file_clocked(
     kind: SharedFileKind,
     base: &str,
@@ -876,6 +864,18 @@ pub fn merge_shared_file_clocked(
     theirs: &str,
     ledger: &ClockLedger,
 ) -> Result<(String, Vec<String>), MergeError> {
+    let clocks = Clocks::new(ledger);
+    let check = |a: &str, b: &str| {
+        crate::sync::clock_stamp::check_frozen(
+            Some(kind),
+            Some(a.as_bytes()),
+            Some(b.as_bytes()),
+            ledger,
+            clocks.now,
+        )
+        .map_err(MergeError::Frozen)
+    };
+    check(ours, theirs)?;
     let mut ent_overrides = entity_bases(
         kind, base, ancestry, versions, ours_seq, theirs_seq, ours, theirs,
     );
@@ -890,7 +890,6 @@ pub fn merge_shared_file_clocked(
         &mut ent_overrides,
         &mut hdr_overrides,
     );
-    let clocks = Clocks::new(ledger);
     let quarantined = ledger.quarantined_keys(clocks.now);
     if !quarantined.is_empty() {
         let shown: Vec<&str> = quarantined.iter().take(3).map(|s| s.as_str()).collect();
@@ -910,6 +909,7 @@ pub fn merge_shared_file_clocked(
         &hdr_overrides,
         Some(&clocks),
     )?;
+    check(ours, &text)?;
     let diags = clocks.diags.into_inner();
     Ok((text, diags))
 }
@@ -1242,7 +1242,7 @@ fn header_occurrences(input: &str) -> HashMap<String, Vec<String>> {
 /// section-header keys and entity keys — exactly what `__structure__` stamps
 /// bind to. Prose lines are deliberately outside the fingerprint: prose carries
 /// its own content-hash keys and never reorders entities.
-pub(crate) fn skeleton_fingerprint(doc: &Doc) -> String {
+fn skeleton_value(doc: &Doc) -> String {
     let mut s = String::new();
     for l in &doc.lines {
         match l {
@@ -1259,44 +1259,38 @@ pub(crate) fn skeleton_fingerprint(doc: &Doc) -> String {
             _ => {}
         }
     }
-    crate::sync::edit_clocks::value_hash(s.as_bytes())
+    s
 }
 
-/// Which side's skeleton the assembly follows in clocked mode: the side whose
-/// fingerprint the `__structure__` stamp validly binds to. The ledger holds at
-/// most one structure entry, so at most one side can match; a neither-match is
-/// degraded — ours keeps the skeleton (positional assembly is unchanged) and
-/// the key is reported.
-fn structure_prefers_theirs(clocks: &Clocks, o: &Doc, t: &Doc) -> bool {
+pub(crate) fn skeleton_fingerprint(doc: &Doc) -> String {
+    crate::sync::edit_clocks::value_hash(skeleton_value(doc).as_bytes())
+}
+
+/// Follow a hash-bound skeleton; on missing evidence use the changed side
+/// off the base, then a stable order that does not depend on caller position.
+fn structure_prefers_theirs(
+    clocks: &Clocks,
+    base: &Doc,
+    o: &Doc,
+    t: &Doc,
+    raw: (&str, &str),
+) -> bool {
     use crate::sync::edit_clocks::STRUCTURE_KEY;
-    let ho = skeleton_fingerprint(o);
-    let ht = skeleton_fingerprint(t);
-    if ho == ht {
-        return false;
+    let (lo, lt) = (skeleton_value(o), skeleton_value(t));
+    if lo == lt {
+        return raw.0 < raw.1;
     }
-    let e = match clocks.ledger.get(STRUCTURE_KEY) {
-        Some(e) if !e.del && !e.is_quarantined(clocks.now) => e,
-        _ => {
-            // Diverging skeletons with no structure stamp at all is degraded
-            // mode: the positional fallback below is ours-relative, so it
-            // must be loud — the caller turns this into a sync issue.
-            clocks.diag(format!(
-                "missing {} stamp for diverging skeletons — ordering is positional",
-                STRUCTURE_KEY
-            ));
-            return false;
-        }
-    };
-    match (e.h == ho, e.h == ht) {
-        (true, _) => false,
-        (false, true) => true,
-        (false, false) => {
-            clocks.diag(format!(
-                "no valid {} stamp for either skeleton — ours keeps the ordering",
-                STRUCTURE_KEY
-            ));
-            false
-        }
+    if let Some(value) = stamped_choice(clocks, STRUCTURE_KEY, &lo, &lt) {
+        return value == lt;
+    }
+    clocks.diag(format!(
+        "no valid {STRUCTURE_KEY} stamp for either skeleton"
+    ));
+    let lb = skeleton_value(base);
+    match (lo == lb, lt == lb) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => lo < lt,
     }
 }
 
@@ -1316,10 +1310,17 @@ fn merge_with_bases(
     // verbatim must honour the first-occurrence header policy (D5c): it is
     // allowed only when theirs' header occurrences per key match ours'
     // exactly, or the full path runs and keeps ours' later duplicates.
-    if ours == theirs {
+    if ours == theirs
+        && !clocks.is_some_and(|c| {
+            c.ledger.entries.iter().any(|(key, _)| {
+                (key.starts_with("h:") || key.starts_with("p:"))
+                    && c.ledger.tombstone(key, c.now).is_some()
+            })
+        })
+    {
         return Ok(ours.to_string());
     }
-    if overrides.is_empty() && header_overrides.is_empty() {
+    if clocks.is_none() && overrides.is_empty() && header_overrides.is_empty() {
         let ours_headers = header_occurrences(ours);
         if base == ours && (ours_headers.is_empty() || ours_headers == header_occurrences(theirs)) {
             return Ok(theirs.to_string());
@@ -1338,8 +1339,16 @@ fn merge_with_bases(
     // is direction-independent under clocks, so swapping the parses for the
     // whole pipeline below cannot skew content, only ordering and prose.
     let (o, t) = match clocks {
-        Some(c) if structure_prefers_theirs(c, &o, &t) => (t, o),
+        Some(c) if structure_prefers_theirs(c, &b, &o, &t, (ours, theirs)) => (t, o),
         _ => (o, t),
+    };
+    use crate::sync::edit_clocks::{header_key, prose_key, value_hash};
+    let header_deleted =
+        |key: &str| clocks.is_some_and(|c| c.ledger.tombstone(&header_key(key), c.now).is_some());
+    let prose_key_for = |line: &str| prose_key(&value_hash(line.trim().as_bytes()));
+    let prose_deleted = |line: &str| {
+        !line.trim().is_empty()
+            && clocks.is_some_and(|c| c.ledger.tombstone(&prose_key_for(line), c.now).is_some())
     };
 
     // Decide every entity.
@@ -1354,7 +1363,13 @@ fn merge_with_bases(
         };
         let eo = o.by_key.get(&e.key).map(|&i| &o.ents[i]);
         let et = t.by_key.get(&e.key).map(|&i| &t.ents[i]);
-        merged.insert(e.key.clone(), decide(kind, eb, eo, et, clocks));
+        let mut row = decide(kind, eb, eo, et, clocks);
+        if let Some(row) = &mut row {
+            if header_deleted(&row.section) {
+                row.section.clear();
+            }
+        }
+        merged.insert(e.key.clone(), row);
     }
 
     // Step A: ours skeleton.
@@ -1362,11 +1377,11 @@ fn merge_with_bases(
     let mut placed: HashSet<String> = HashSet::new();
     for l in &o.lines {
         match l {
-            Line::Header { key, text } => out.push(OLine {
+            Line::Header { key, text } if !header_deleted(key) => out.push(OLine {
                 text: text.clone(),
                 kind: OKind::Header(key.clone()),
             }),
-            Line::Other(s) | Line::Dup(s) => out.push(OLine::other(s)),
+            Line::Other(s) | Line::Dup(s) if !prose_deleted(s) => out.push(OLine::other(s)),
             Line::Ent(i) => {
                 let e = &o.ents[*i];
                 if let Some(Some(m)) = merged.get(&e.key) {
@@ -1379,6 +1394,7 @@ fn merge_with_bases(
                     }
                 }
             }
+            _ => {}
         }
     }
 
@@ -1414,7 +1430,7 @@ fn merge_with_bases(
     for (i, l) in t.lines.iter().enumerate() {
         match l {
             Line::Header { key, text } => {
-                if !seen_hdr.insert(key.clone()) {
+                if header_deleted(key) || !seen_hdr.insert(key.clone()) {
                     continue;
                 }
                 if let Some(otext) = o_hdr.get(key) {
@@ -1427,16 +1443,18 @@ fn merge_with_bases(
                         Some(h) => h.as_ref(),
                         None => b_hdr.get(key),
                     };
-                    let adopt = if hb == Some(otext) && text != otext {
-                        true
-                    } else if let (Some(c), true) = (clocks, text != otext) {
-                        // Clocked rename (T-000267): both sides hold the key
-                        // with different texts and the base rules did not
-                        // decide — the later valid stamp wins, either way.
+                    let adopt = if let (Some(c), true) = (clocks, text != otext) {
                         use crate::sync::edit_clocks::header_key;
-                        pick_clocked(c, &header_key(key), otext, text) == text.as_str()
+                        pick(
+                            Role::Other,
+                            hb.map(String::as_str),
+                            otext,
+                            text,
+                            Some(c),
+                            Some(header_key(key)),
+                        ) == text.as_str()
                     } else {
-                        false
+                        hb == Some(otext) && text != otext
                     };
                     if adopt {
                         if let Some(p) = find_header(&out, key) {
@@ -1448,15 +1466,26 @@ fn merge_with_bases(
                         Some(h) => h.is_some(),
                         None => b_hdr.contains_key(key),
                     };
-                    if !base_had && find_header(&out, key).is_none() {
+                    let live = clocks.is_some_and(|c| {
+                        valid_stamp(c.ledger, &header_key(key), text, c.now).is_some()
+                    });
+                    if (live || !base_had) && find_header(&out, key).is_none() {
                         let anchor = anchor_for(&t, i, &out);
                         insert_header(&mut out, anchor, key, text);
                     }
                 }
             }
-            Line::Other(s) => {
+            Line::Other(s) if !prose_deleted(s) => {
                 let tr = s.trim();
-                if !tr.is_empty() && !known.contains(tr) {
+                let live = clocks
+                    .is_some_and(|c| valid_stamp(c.ledger, &prose_key_for(s), tr, c.now).is_some());
+                if !tr.is_empty()
+                    && (!known.contains(tr)
+                        || (live
+                            && !out
+                                .iter()
+                                .any(|l| matches!(l.kind, OKind::Other) && l.text.trim() == tr)))
+                {
                     let anchor = anchor_for(&t, i, &out);
                     let at = anchor.map_or(out.len(), |a| a + 1);
                     out.insert(at, OLine::other(s));
@@ -1468,54 +1497,57 @@ fn merge_with_bases(
     }
 
     // Step C: entities that are not in place yet (theirs-only or moved).
-    for (ti, te) in t.ents.iter().enumerate() {
-        let m = match merged.get(&te.key) {
-            Some(Some(m)) => m,
-            _ => continue,
-        };
-        if placed.contains(&te.key) {
-            continue;
-        }
-        let line = OLine {
-            text: m.line.clone(),
-            kind: OKind::Ent(te.key.clone(), m.section.clone()),
-        };
-        // Right after its predecessor in theirs, when that sits in the same section.
-        if ti > 0 {
-            let pk = &t.ents[ti - 1].key;
-            if let Some(p) = out
-                .iter()
-                .position(|l| matches!(&l.kind, OKind::Ent(k, s) if k == pk && *s == m.section))
-            {
-                out.insert(p + 1, line);
+    let extra = clocks.is_some().then_some(&o);
+    for from in std::iter::once(&t).chain(extra) {
+        for (ti, te) in from.ents.iter().enumerate() {
+            let m = match merged.get(&te.key) {
+                Some(Some(m)) => m,
+                _ => continue,
+            };
+            if !placed.insert(te.key.clone()) {
                 continue;
             }
-        }
-        if m.section.is_empty() {
-            let mut pos = out.iter().position(|l| l.is_header()).unwrap_or(out.len());
-            while pos > 0 && out[pos - 1].blank() {
-                pos -= 1;
+            let line = OLine {
+                text: m.line.clone(),
+                kind: OKind::Ent(te.key.clone(), m.section.clone()),
+            };
+            // Right after its predecessor in theirs, when that sits in the same section.
+            if ti > 0 {
+                let pk = &from.ents[ti - 1].key;
+                if let Some(p) = out
+                    .iter()
+                    .position(|l| matches!(&l.kind, OKind::Ent(k, s) if k == pk && *s == m.section))
+                {
+                    out.insert(p + 1, line);
+                    continue;
+                }
             }
-            out.insert(pos, line);
-            continue;
+            if m.section.is_empty() {
+                let mut pos = out.iter().position(|l| l.is_header()).unwrap_or(out.len());
+                while pos > 0 && out[pos - 1].blank() {
+                    pos -= 1;
+                }
+                out.insert(pos, line);
+                continue;
+            }
+            if find_header(&out, &m.section).is_none() {
+                let text = t
+                    .hdrs
+                    .get(&m.section)
+                    .or_else(|| o.hdrs.get(&m.section))
+                    .or_else(|| b.hdrs.get(&m.section))
+                    .cloned()
+                    .unwrap_or_else(|| format!("## {}", m.section));
+                let anchor = t
+                    .lines
+                    .iter()
+                    .position(|l| matches!(l, Line::Header { key, .. } if *key == m.section))
+                    .and_then(|hi| anchor_for(&t, hi, &out));
+                insert_header(&mut out, anchor, &m.section, &text);
+            }
+            let h = find_header(&out, &m.section).expect("header just ensured");
+            insert_under_header(&mut out, h, line);
         }
-        if find_header(&out, &m.section).is_none() {
-            let text = t
-                .hdrs
-                .get(&m.section)
-                .or_else(|| o.hdrs.get(&m.section))
-                .or_else(|| b.hdrs.get(&m.section))
-                .cloned()
-                .unwrap_or_else(|| format!("## {}", m.section));
-            let anchor = t
-                .lines
-                .iter()
-                .position(|l| matches!(l, Line::Header { key, .. } if *key == m.section))
-                .and_then(|hi| anchor_for(&t, hi, &out));
-            insert_header(&mut out, anchor, &m.section, &text);
-        }
-        let h = find_header(&out, &m.section).expect("header just ensured");
-        insert_under_header(&mut out, h, line);
     }
 
     // Render with ours' conventions.
@@ -2526,6 +2558,19 @@ mod clocked_tests {
 ";
 
     #[test]
+    fn stamped_return_to_base_wins_in_both_directions() {
+        let review = BASE.replace("| open |", "| review |");
+        let changed_title = review.replace("| task |", "| renamed |");
+        let clocks = ledger_of(&[(&field_key("T-000001", 4), ent("open", 300, "reopen", false))]);
+        for other in [&review, &changed_title] {
+            let expected = other.replace("| review |", "| open |");
+            for (o, t) in [(BASE, other.as_str()), (other.as_str(), BASE)] {
+                assert_eq!(merge6(BASE, o, t, &clocks).0, expected);
+            }
+        }
+    }
+
+    #[test]
     fn clocked_field_resolution_later_utc_wins_both_orders() {
         // Both sides moved the status off base "open": ours to in-progress,
         // theirs to review. The stamp on "review" is later — review must win
@@ -2726,13 +2771,89 @@ mod clocked_tests {
     }
 
     #[test]
+    fn section_and_marker_stamps_bind_to_their_own_values() {
+        use crate::sync::edit_clocks::{row_marker_key, row_section_key};
+        let kind = SharedFileKind::Todo;
+        let o = parse(
+            kind,
+            "## v9\n- [ ] T-000001 | a | 1 | low | open | 2026-10-01\n",
+        );
+        let t = parse(
+            kind,
+            "## v2\n- T-000001 | a | 1 | low | open | 2026-10-01\n",
+        );
+        let (o, t) = (&o.ents[0], &t.ents[0]);
+        let valid = ledger_of(&[
+            (
+                &row_section_key(&o.key),
+                ent(&t.section, 100, "section", false),
+            ),
+            (
+                &row_marker_key(&o.key),
+                ent(&t.marker, 100, "marker", false),
+            ),
+        ]);
+        let result = merge_both(kind, None, o, t, Some(&Clocks::new(&valid)));
+        assert_eq!(result.section, "v2");
+        assert_eq!(result.line, t.raw);
+        let legacy = ledger_of(&[(&row_key(&o.key), ent(&t.raw, 900, "legacy", false))]);
+        let clocks = Clocks::new(&legacy);
+        let result = merge_both(kind, None, o, t, Some(&clocks));
+        assert_eq!(result.section, "v9");
+        let diags = clocks.diags.into_inner();
+        assert!(
+            diags.iter().any(|d| d.contains(&row_section_key(&o.key))),
+            "{diags:?}"
+        );
+        assert!(
+            diags.iter().any(|d| d.contains(&row_marker_key(&o.key))),
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn clocked_header_and_prose_deletions_keep_neighbor_order() {
+        use crate::sync::clock_stamp::stamp_file_delta;
+        let base = "## v1 Old\n\nold note\n\n## v2 Keep\n\nfirst note\nsecond note\n";
+        let deleted = "## v2 Keep\n\nfirst note\nsecond note\n";
+        let with_edit = base.replace("## v2 Keep", "## v2 Renamed");
+        let mut l = ClockLedger::new("docs/todo.md");
+        stamp_file_delta(SharedFileKind::Todo, base, deleted, &mut l, 200, "delete");
+        stamp_file_delta(
+            SharedFileKind::Todo,
+            base,
+            &with_edit,
+            &mut l,
+            300,
+            "rename",
+        );
+        let (text, _) = merge6(base, deleted, &with_edit, &l);
+        let (reverse, _) = merge6(base, &with_edit, deleted, &l);
+        assert_eq!(text, reverse);
+        assert!(
+            !text.contains("## v1") && !text.contains("old note"),
+            "{text}"
+        );
+        assert!(
+            text.contains("## v2 Renamed\n\nfirst note\nsecond note"),
+            "{text}"
+        );
+        assert_eq!(merge6(base, &text, &text, &l).0, text);
+    }
+
+    #[test]
+    fn missing_structure_binding_still_assembles_commutatively() {
+        let o = "## v2 Ours\n\nanother note\n";
+        let t = "## v3 Theirs\n\nnew note\n";
+        let l = ledger_of(&[(STRUCTURE_KEY, ent("not either skeleton", 500, "bad", false))]);
+        let (text, diags) = merge6("## v1\n", o, t, &l);
+        assert_eq!(text, merge6("## v1\n", t, o, &l).0);
+        assert!(diags.iter().any(|d| d.contains(STRUCTURE_KEY)));
+    }
+    #[test]
     fn quarantined_field_stamp_decides_nothing_and_reports() {
-        // Ours moved the status to zulu, theirs to alpha; the ledger stamps
-        // "alpha" in the FAR FUTURE — a wrong-clock machine. Without
-        // quarantine consumption that poisoned stamp wins every merge
-        // forever. Frozen, it decides nothing: the degraded deterministic
-        // fallback keeps ours ("zulu" > "alpha" in content order would pick
-        // zulu whichever machine merges), and the freeze is reported.
+        // Neither input is safe to install on the other when a frozen field
+        // differs. When the field agrees, unrelated edits can still merge.
         let ours = "## v1
 
 - [ ] T-000001 | task | 1 | low | zulu | 2026-10-01
@@ -2745,22 +2866,36 @@ mod clocked_tests {
             &field_key("T-000001", 4),
             ent("alpha", far_future(), "bad", false),
         )]);
-        let (text, diags) = merge6(BASE, ours, theirs, &l);
-        assert!(text.contains("| zulu |"), "{}", text);
-        assert!(!text.contains("| alpha |"), "{}", text);
+        for (a, b) in [(ours, theirs), (theirs, ours)] {
+            let error = merge_shared_file_clocked(
+                SharedFileKind::Todo,
+                BASE,
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
+                a,
+                b,
+                &l,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("r:T-000001.f4"), "{error}");
+        }
+        let independent = theirs.replace("| task |", "| renamed |");
+        let (text, diags) = merge6(theirs, theirs, &independent, &l);
         assert!(
-            diags.iter().any(|d| d.contains("far-future")),
-            "the freeze must be reported: {:?}",
-            diags
+            text.contains("| renamed |") && text.contains("| alpha |"),
+            "{text}"
         );
+        assert!(diags.iter().any(|d| d.contains("far-future")), "{diags:?}");
     }
 
     #[test]
     fn quarantined_tombstone_cannot_delete_a_honestly_edited_row() {
         // Ours edited the row (honest stamp t=100), theirs deleted it and a
         // wrong-clock machine stamped the tombstone in the far future.
-        // Unconsumed, the poisoned tombstone deletes the row on every merge.
-        // Frozen, the honest edit stamp stands alone and the row survives.
+        // Freeze protects both the live edit and the deletion from a write.
         let live = "- [ ] T-000001 | task | 1 | low | in-progress | 2026-10-01";
         let ours_with_row = format!(
             "## v1
@@ -2781,10 +2916,25 @@ mod clocked_tests {
         // the tombstone is the key's entry (later stamp won the CRDT merge),
         // so the freeze must come from quarantine, not from losing the union.
         let l = ledger_of(&[(&row_key("T-000001"), tomb)]);
-        let (text, _) = merge6(BASE, &ours_with_row, deleted_side, &l);
-        // With the tombstone frozen there is no deletion evidence at all;
-        // the row changed vs base, so the conservative survivor rule keeps it.
-        assert!(text.contains("T-000001"), "{}", text);
+        for (a, b) in [
+            (ours_with_row.as_str(), deleted_side),
+            (deleted_side, ours_with_row.as_str()),
+        ] {
+            let error = merge_shared_file_clocked(
+                SharedFileKind::Todo,
+                BASE,
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
+                a,
+                b,
+                &l,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("r:T-000001"), "{error}");
+        }
         // And sanity: a NON-quarantined tombstone still deletes it.
         let honest_tomb = {
             let mut e = ent("", 400, "sdel", true);

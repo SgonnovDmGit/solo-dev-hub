@@ -36,7 +36,7 @@ pub fn get_project_graph(db: State<AppDb>, project_id: i64) -> Result<ProjectGra
 
 /// v0.17.0 Dashboard — single aggregator command.
 /// Returns full DashboardData snapshot for given filter (period + projects).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn read_dashboard(db: State<AppDb>, filter: DashboardFilter) -> Result<DashboardData, String> {
     let project_ids_opt: Option<Vec<i64>> = match &filter.project_ids {
         Some(ids) if !ids.is_empty() => Some(ids.clone()),

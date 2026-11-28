@@ -4,7 +4,7 @@
 // makes the "auto-decided: N" surface a persisted notification without a
 // notification store.
 import { writable } from 'svelte/store';
-import { ruleProposalsSummary } from '$lib/api/tauri-commands';
+import { ruleProposalsSummary } from '$lib/api/tauri-commands/templates';
 import type { RuleProposalsSummary } from '$lib/types';
 
 export const proposalsSummary = writable<RuleProposalsSummary>({
@@ -15,17 +15,20 @@ export const proposalsSummary = writable<RuleProposalsSummary>({
 
 let timer: ReturnType<typeof setInterval> | null = null;
 let inflight = false;
+let generation = 0;
 
-export async function refreshProposalsSummary(): Promise<void> {
-  if (inflight) return;
+export async function refreshProposalsSummary(force = true): Promise<void> {
+  if (inflight && !force) return;
+  const request = ++generation;
   inflight = true;
   try {
-    proposalsSummary.set(await ruleProposalsSummary());
+    const summary = await ruleProposalsSummary();
+    if (request === generation) proposalsSummary.set(summary);
   } catch {
     // A failed read keeps the last numbers — a chip that flickers to empty
     // on every transient error would cry wolf.
   } finally {
-    inflight = false;
+    if (request === generation) inflight = false;
   }
 }
 
@@ -33,5 +36,5 @@ export async function refreshProposalsSummary(): Promise<void> {
 export function startProposalsPolling(): void {
   if (timer) return;
   void refreshProposalsSummary();
-  timer = setInterval(() => void refreshProposalsSummary(), 60_000);
+  timer = setInterval(() => void refreshProposalsSummary(false), 60_000);
 }

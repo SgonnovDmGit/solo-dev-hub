@@ -2,7 +2,7 @@ use crate::db::AppDb;
 use crate::models::*;
 use crate::{db, export, sync};
 use chrono;
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 
 // ── File-based bug read/write ─────────────────────────────────────────────────
 
@@ -93,16 +93,20 @@ pub fn write_bugs_to_file(
 /// Idempotent lazy MD→DB migration for a repo. Call BEFORE reconcile.
 /// Returns report with imported/archived counts; `already=true` means it
 /// was already migrated on a prior call (no-op).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn ensure_bugs_migrated(db: State<AppDb>, repo_id: i64) -> Result<MigrationReport, String> {
+    let guard = sync::shared::specs_policy_guard(repo_id);
+    let _lock = guard.lock().unwrap();
     sync::migrate_bugs_for_repo(&db, repo_id)
 }
 
 /// 2-way sync MD ↔ DB: ingest LLM-edited status/comment from MD, silently
 /// correct protected-field mismatches and restore deleted rows via regen.
 /// Caller must have migrated the repo first — returns Err otherwise.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn reconcile_bugs_for_repo(db: State<AppDb>, repo_id: i64) -> Result<(), String> {
+    let guard = sync::shared::specs_policy_guard(repo_id);
+    let _lock = guard.lock().unwrap();
     sync::reconcile_bugs_for_repo(&db, repo_id)
 }
 
@@ -119,14 +123,54 @@ pub struct ReconcileAllReport {
 /// first ensure_*_migrated call. All other errors are collected so the UI can
 /// surface them via toast without aborting the rest of the walk.
 #[tauri::command]
-pub fn reconcile_all_projects(db: State<AppDb>) -> Result<ReconcileAllReport, String> {
+pub async fn reconcile_all_projects(
+    app: AppHandle,
+    progress: tauri::ipc::Channel<(usize, usize)>,
+) -> Result<ReconcileAllReport, String> {
+    // Git waits and mutex contention must not consume the async executor's
+    // last worker on a small VM. Only the IPC result is awaited on it.
+    tauri::async_runtime::spawn_blocking(move || {
+        reconcile_portfolio(&app.state::<AppDb>(), progress)
+    })
+    .await
+    .map_err(|e| format!("portfolio refresh failed: {e}"))?
+}
+
+fn reconcile_portfolio(
+    db: &AppDb,
+    progress: tauri::ipc::Channel<(usize, usize)>,
+) -> Result<ReconcileAllReport, String> {
     let repos = db.list_all_repos().map_err(|e| e.to_string())?;
     let repos_scanned = repos.len();
     let mut errors: Vec<SyncIssue> = Vec::new();
 
-    for r in repos {
+    let _ = progress.send((0, repos_scanned));
+    for (i, listed) in repos.into_iter().enumerate() {
+        let guard = sync::shared::specs_policy_guard(listed.id);
+        let _lock = guard.lock().unwrap();
+        // The binding can change while the worker is on the previous repo.
+        let r = match db.get_repository(listed.id) {
+            Ok(r) => r,
+            Err(e) => {
+                errors.push(SyncIssue::lookup(lookup::REPOS, listed.display_name()).detail(e));
+                let _ = progress.send((i + 1, repos_scanned));
+                continue;
+            }
+        };
+        let active = match sync::shared::chronology_for_mirror(db, &r) {
+            Ok(active) => active,
+            Err(e) => {
+                errors.push(
+                    SyncIssue::new(SyncIssueCode::ManagedFileFailed, r.display_name())
+                        .target(sync::edit_clocks::PROTOCOL_PATH)
+                        .detail(e),
+                );
+                let _ = progress.send((i + 1, repos_scanned));
+                continue;
+            }
+        };
         // Bugs reconcile — silent-skip pre-migration state.
-        if let Err(e) = sync::reconcile_bugs_for_repo(&db, r.id) {
+        if let Err(e) = sync::reconcile_bugs_for_snapshot(db, &r, active) {
             if !e.contains("not migrated") {
                 errors.push(
                     SyncIssue::new(SyncIssueCode::ManagedFileFailed, r.display_name())
@@ -138,7 +182,7 @@ pub fn reconcile_all_projects(db: State<AppDb>) -> Result<ReconcileAllReport, St
         // Tasks reconcile — same silent-skip rule. SyncTasksReport.events_emitted
         // is informational; we don't surface it (the user sees the effect in the
         // refreshed Dashboard numbers).
-        if let Err(e) = sync::sync_tasks_for_repo(&db, r.id) {
+        if let Err(e) = sync::sync_tasks_for_snapshot(db, &r, active) {
             if !e.contains("not migrated") {
                 errors.push(
                     SyncIssue::new(SyncIssueCode::ManagedFileFailed, r.display_name())
@@ -147,8 +191,8 @@ pub fn reconcile_all_projects(db: State<AppDb>) -> Result<ReconcileAllReport, St
                 );
             }
         }
+        let _ = progress.send((i + 1, repos_scanned));
     }
-
     Ok(ReconcileAllReport {
         repos_scanned,
         errors,
@@ -180,7 +224,7 @@ pub fn count_confirmed_bugs(db: State<AppDb>, repo_id: i64) -> Result<i64, Strin
 /// with `fix_attempts=0`. `numeric_id` auto-allocated as max+1 per-repo, or
 /// max+1 inside this install's number band when the repo is shared.
 /// Regenerates `docs/bug-reports.md` from DB so the new row is visible to LLM.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn create_bug(
     db: State<AppDb>,
     repo_id: i64,
@@ -191,6 +235,8 @@ pub fn create_bug(
     // T-000128: ingest any pending LLM MD edits (status/comment) BEFORE the
     // DB mutation so the final regen doesn't overwrite them with stale DB
     // state. "not migrated" errors are expected on first call and ignored.
+    let guard = sync::shared::specs_policy_guard(repo_id);
+    let _lock = guard.lock().unwrap();
     let _ = sync::reconcile_bugs_for_repo(&db, repo_id);
     // F-000044: in a shared repo the number comes from this install's band.
     let nid = sync::shared_structure::allocate_bug_numeric_id(&db, repo_id)?;
@@ -218,8 +264,10 @@ pub fn create_bug(
 /// Mark a bug as confirmed (✓ button). Valid from `testing` status only.
 /// Sets `confirmed_at` to current UTC. Row stays in DB with status='confirmed';
 /// it drops out of MD on regen.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn resolve_bug(db: State<AppDb>, repo_id: i64, display_id: String) -> Result<BugView, String> {
+    let guard = sync::shared::specs_policy_guard(repo_id);
+    let _lock = guard.lock().unwrap();
     // T-000128: reconcile LLM MD edits before reading + mutating.
     let _ = sync::reconcile_bugs_for_repo(&db, repo_id);
     let bug = db
@@ -258,7 +306,7 @@ pub fn resolve_bug(db: State<AppDb>, repo_id: i64, display_id: String) -> Result
 /// Always regenerates MD so the new values propagate to the LLM-facing view.
 /// Update user-owned fields. Any of the optional args = `None` leaves the DB value
 /// unchanged. For `comment`, `Some("")` clears the field (DB NULL); `Some("text")` sets it.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_bug_fields(
     db: State<AppDb>,
     repo_id: i64,
@@ -270,6 +318,8 @@ pub fn update_bug_fields(
 ) -> Result<BugView, String> {
     // T-000128: reconcile LLM MD edits before user-field update so LLM
     // status/comment edits aren't clobbered by the final regen.
+    let guard = sync::shared::specs_policy_guard(repo_id);
+    let _lock = guard.lock().unwrap();
     let _ = sync::reconcile_bugs_for_repo(&db, repo_id);
     let bug = db
         .get_bug_by_display_id(repo_id, &display_id)
@@ -298,8 +348,10 @@ pub fn update_bug_fields(
 /// Hard-delete a bug. UI gates visibility to `status='created'` (accidental
 /// creation escape hatch). For real closed bugs, use `resolve_bug` — the row
 /// stays in DB for history.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_bug(db: State<AppDb>, repo_id: i64, display_id: String) -> Result<(), String> {
+    let guard = sync::shared::specs_policy_guard(repo_id);
+    let _lock = guard.lock().unwrap();
     // T-000128: reconcile LLM MD edits for OTHER bugs before deleting this one.
     let _ = sync::reconcile_bugs_for_repo(&db, repo_id);
     let bug = db
@@ -314,8 +366,10 @@ pub fn delete_bug(db: State<AppDb>, repo_id: i64, display_id: String) -> Result<
 /// Mark a bug as rejected (✗ button). Valid from `testing` status only.
 /// Row stays in MD — `rejected` is not terminal, next fix attempt loops
 /// back to `in-progress → testing`.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn reject_bug(db: State<AppDb>, repo_id: i64, display_id: String) -> Result<BugView, String> {
+    let guard = sync::shared::specs_policy_guard(repo_id);
+    let _lock = guard.lock().unwrap();
     // T-000128: reconcile LLM MD edits before rejecting (LLM may have edited
     // comment with rejection rationale that should reach DB first).
     let _ = sync::reconcile_bugs_for_repo(&db, repo_id);
@@ -351,8 +405,10 @@ pub fn reject_bug(db: State<AppDb>, repo_id: i64, display_id: String) -> Result<
 /// (avg attempts per closed in period) which filters by `entered_testing`.
 /// `confirmed_at` and `archived_from_md_at` are cleared so the bug rejoins the
 /// "active" set and reappears in MD on next regen.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn reopen_bug(db: State<AppDb>, repo_id: i64, display_id: String) -> Result<BugView, String> {
+    let guard = sync::shared::specs_policy_guard(repo_id);
+    let _lock = guard.lock().unwrap();
     // T-000128: reconcile LLM MD edits before mutating.
     let _ = sync::reconcile_bugs_for_repo(&db, repo_id);
     let bug = db

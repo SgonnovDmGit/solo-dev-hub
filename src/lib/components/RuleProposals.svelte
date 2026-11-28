@@ -3,6 +3,7 @@
   // the contributor's sent/withdraw surface, per shared repo.
   import { tStore, tf } from '$lib/i18n';
   import type { RuleInfo, RuleProposalView, RuleAcceptance, RepoSharedState } from '$lib/types';
+  import { refreshProposalsSummary } from '$lib/stores/proposals';
   import {
     listRuleProposals,
     listRuleAcceptances,
@@ -102,6 +103,7 @@
     confirmDecision = null;
     try {
       await decideRuleProposal(d.repoId, d.rule, d.login, d.rev, d.action);
+      void refreshProposalsSummary();
       await load();
       onChanged();
     } catch (err) {
@@ -117,6 +119,7 @@
     busy = true;
     try {
       await withdrawRuleProposal(repoId, p.file_name);
+      void refreshProposalsSummary();
       await load();
     } catch (err) {
       addToast(String(err), 'error');
@@ -130,6 +133,7 @@
     busy = true;
     try {
       await resolveRuleAcceptanceConflict(repoId, a.rule, a.proposer_login, a.decided_rev, resolution);
+      void refreshProposalsSummary();
       await load();
       onChanged();
     } catch (err) {

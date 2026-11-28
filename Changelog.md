@@ -2,6 +2,33 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Changelog.ru.md](Changelog.ru.md).
 
+## [1.25.1] — 2026-11-29
+
+### Changed
+- Shared repositories enable UTC chronology automatically after a successful fresh owner sync once all published versions meet the existing gate (T-000288).
+
+### Fixed
+- Successive local edits to the same value within one second keep the newest edit or deletion. When the working tree defers a merge, shared edits can still publish on the fetched tip without overwriting either history (T-000276, T-000290).
+- Once the clock-path gate opens, contributors use the same journal layout as the owner. Disabling shared mode removes the protocol and tracked edit clocks along with the other shared metadata (T-000283).
+- The Dashboard remains usable during the first portfolio sync. Rule delivery and repository reconciliation run in order in the background (T-000289).
+- Shared sync fast-forwards clean linked worktrees and merges verified transport-only histories without publishing personal commits. It asks for a manual merge only when it confirms a conflict (T-000290).
+- Announcement acknowledgments still travel through Git, but their validity depends on the reader and the announcement revision, not the file's edit clock (T-000278).
+- Chronology activation waits for converged owner and participant branches; publishing is tied to verified branch tips and cannot recreate a deleted owner branch (T-000288, T-000290).
+- Clocked REQ merges retain the winning whole document, and task imports retain composed reopen decisions and the author of clock-only changes (T-000276, T-000281, T-000285).
+- Rule auto-approval rechecks manual competitor bindings without blocking UI database reads, and failed receipts are visible while they await retry (T-000287, T-000289).
+- Clock files with ambiguous legacy names move to separate validated paths once all writers support the new names. Mixed-version sync holds collisions without sharing or discarding either artifact's clocks (T-000283).
+- Automatic rule approval prepares identical proposals together and preserves pending receipts across retries. Proposal counts refresh after sync and decisions (T-000287).
+- Incoming task imports use the text, edit clocks, and author history from the same Git commit. A dirty working copy no longer causes a false close or reopen (T-000285).
+- A valid deletion clock takes precedence over local confirmation when a bug row is absent. The deletion also reaches participants who never saw the confirmation (T-000284).
+- Shared document merges honor deleted headings and notes without disturbing surviving notes. Both input orders use the same skeleton when no valid structure stamp exists (T-000282).
+- Task reconciliation compares stamps only when they match the actual row text. Row moves and checkbox changes use their own clock keys (T-000281).
+- Removing an unknown approval marker rejects paths and filesystem aliases of a live rule's marker. The neighboring rule text is left untouched (T-000286).
+- Far-future stamps now freeze the affected value, including deletions. Sync holds conflicting copies instead of picking one or reviving a row from the database (T-000280).
+- A damaged or missing required edit-clock ledger holds its shared file back too. Sync reports the affected path instead of importing or publishing the content without its clocks (T-000279).
+- When Git calls the shared-file driver during merge, rebase or cherry-pick, the driver reads edit clocks from the commits that supplied the file. If it cannot identify the inputs or read the required clocks, it reports the reason and leaves its output file unchanged instead of silently using legacy rules (T-000277).
+- After chronology activation, reopening a task or deliberately restoring earlier file content is no longer mistaken for a stale copy just because its bytes match Git's merge base. A truly stale incoming snapshot is still held back before fast-forward (T-000276).
+- Shared repositories receive the owner's chronology protocol together with the edit clocks. Activation preserves matching stamps found only on a participant branch. A corrupt or unsupported protocol now blocks the sync instead of silently switching merge rules (T-000275).
+
 ## [1.25.0] — 2026-11-28
 
 ### Added

@@ -12,9 +12,48 @@
 // rule internally: a stale pass can never overwrite a newer decision.
 
 use crate::sync::edit_clocks::{
-    field_key, header_key, prose_key, row_key, value_hash, ClockEntry, ClockLedger, STRUCTURE_KEY,
+    field_key, header_key, prose_key, row_key, row_marker_key, row_section_key, value_hash,
+    ClockEntry, ClockLedger, STRUCTURE_KEY,
 };
 use crate::sync::merge_by_id::{parse, skeleton_fingerprint, Doc, Line, SharedFileKind};
+
+/// A quarantined key is safe to carry only when its value does not change.
+/// Extract both snapshots with the same representation the writer stamps.
+pub(super) fn check_frozen(
+    kind: Option<SharedFileKind>,
+    before: Option<&[u8]>,
+    after: Option<&[u8]>,
+    ledger: &ClockLedger,
+    now: i64,
+) -> Result<(), String> {
+    if before == after {
+        return Ok(());
+    }
+    let keys = ledger.quarantined_keys(now);
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let Some(kind) = kind else {
+        return Err(format!("far-future stamp freezes {}", keys[0]));
+    };
+    let snapshot = |value: Option<&[u8]>| -> Result<ClockLedger, String> {
+        let mut snapshot = ClockLedger::new(&ledger.file);
+        if let Some(bytes) = value {
+            let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+            let lf = text.replace("\r\n", "\n");
+            stamp_file_delta(kind, "", &lf, &mut snapshot, now, "");
+        }
+        Ok(snapshot)
+    };
+    let left = snapshot(before)?;
+    let right = snapshot(after)?;
+    for key in keys {
+        if left.get(&key) != right.get(&key) {
+            return Err(format!("far-future stamp freezes {key}"));
+        }
+    }
+    Ok(())
+}
 
 fn entry(h: String, t: i64, src: &str, del: bool) -> ClockEntry {
     ClockEntry {
@@ -23,6 +62,38 @@ fn entry(h: String, t: i64, src: &str, del: bool) -> ClockEntry {
         src: src.to_string(),
         del,
     }
+}
+
+/// A local edit is causally later than the register it was made against.
+/// The wire clock still uses seconds, so order sequential edits to a key
+/// even when the wall clock has not ticked. Remote unions keep their LWW rule.
+pub(super) fn apply_worktree_edits(
+    ledger: &mut ClockLedger,
+    parent: Option<&ClockLedger>,
+    edits: ClockLedger,
+    now: i64,
+) -> Result<bool, String> {
+    let mut changed = false;
+    for (key, mut edit) in edits.entries {
+        let prior = parent.and_then(|l| l.get(&key));
+        let pending = ledger.get(&key);
+        if pending.is_some_and(|s| {
+            Some(s) != prior && s.h == edit.h && s.del == edit.del && !s.is_quarantined(now)
+        }) {
+            continue;
+        }
+        for stamp in prior.into_iter().chain(pending) {
+            if stamp.is_quarantined(now) {
+                return Err(format!("far-future stamp freezes {key}"));
+            }
+            edit.t = edit.t.max(stamp.t.saturating_add(1));
+        }
+        if edit.is_quarantined(now) {
+            return Err(format!("local clock cannot advance {key} safely"));
+        }
+        changed |= ledger.stamp(&key, edit);
+    }
+    Ok(changed)
 }
 
 /// Stamp everything that differs between `old` and `new` of one shared file.
@@ -49,6 +120,20 @@ pub fn stamp_file_delta(
         let oe = o.by_key.get(key).map(|&i| &o.ents[i]);
         let ne = n.by_key.get(key).map(|&i| &n.ents[i]);
         let rk = row_key(key);
+        if let Some(next) = ne {
+            if oe.is_none_or(|e| e.section != next.section) {
+                changed |= ledger.stamp(
+                    &row_section_key(key),
+                    entry(value_hash(next.section.as_bytes()), now, src, false),
+                );
+            }
+            if oe.is_none_or(|e| e.marker != next.marker) {
+                changed |= ledger.stamp(
+                    &row_marker_key(key),
+                    entry(value_hash(next.marker.as_bytes()), now, src, false),
+                );
+            }
+        }
         match (oe, ne) {
             (Some(_), None) => {
                 // Deleted on this branch — the tombstone IS the decision.
@@ -80,14 +165,6 @@ pub fn stamp_file_delta(
                     }
                     // Different arity: row-level stamp alone carries the
                     // decision (spec D2 legacy fallback), no field keys.
-                } else if a.section != x.section {
-                    // A pure section move leaves the raw line untouched, so
-                    // the content diff above cannot see it — but the move IS
-                    // a decision about the row. Re-stamp the row key with the
-                    // same hash and the newer time: the stamp stays valid for
-                    // the value and the section resolution gets its time axis.
-                    changed |=
-                        ledger.stamp(&rk, entry(value_hash(x.raw.as_bytes()), now, src, false));
                 }
             }
             (None, None) => {}
@@ -220,6 +297,24 @@ fn header_text<'a>(d: &'a Doc, key: &str) -> Option<&'a str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn consecutive_local_edits_in_the_same_second_supersede_the_committed_stamp() {
+        use crate::sync::edit_clocks::FILE_KEY;
+        let mut parent = ledger();
+        stamp_whole_file_change(None, Some(b"old"), &mut parent, 100, "z");
+        let mut edits = ledger();
+        stamp_whole_file_change(Some(b"old"), Some(b"new"), &mut edits, 100, "a");
+        let mut worktree = parent.clone();
+        assert!(apply_worktree_edits(&mut worktree, Some(&parent), edits.clone(), 100).unwrap());
+        assert_eq!(worktree.live_stamp(FILE_KEY, b"new", 100).unwrap().t, 101);
+        assert!(!apply_worktree_edits(&mut worktree, Some(&parent), edits, 100).unwrap());
+        let parent = worktree.clone();
+        let mut edits = ledger();
+        stamp_whole_file_change(Some(b"new"), None, &mut edits, 100, "a");
+        assert!(apply_worktree_edits(&mut worktree, Some(&parent), edits, 100).unwrap());
+        assert_eq!(worktree.tombstone(FILE_KEY, 100).unwrap().t, 102);
+    }
+
     use super::*;
 
     fn ledger() -> ClockLedger {
@@ -416,19 +511,17 @@ mod tests {
     }
 
     #[test]
-    fn section_move_restamps_row_with_same_hash() {
+    fn section_move_stamps_only_position_not_row_bytes() {
         let base = "## v1\n\n- [ ] T-000001 | a | 1 | low | open | 2026-10-01\n\n## v2\n\n";
         let moved = "## v1\n\n\n## v2\n\n- [ ] T-000001 | a | 1 | low | open | 2026-10-01\n";
         let mut l = ledger();
         stamp_file_delta(SharedFileKind::Todo, base, moved, &mut l, 100, "c1");
         let e = l
-            .get(&row_key("T-000001"))
-            .expect("move must restamp the row");
-        assert_eq!(
-            e.h,
-            value_hash("- [ ] T-000001 | a | 1 | low | open | 2026-10-01".as_bytes())
-        );
+            .get(&row_section_key("T-000001"))
+            .expect("move must stamp the new section");
+        assert_eq!(e.h, value_hash(b"v2"));
         assert!(!e.del);
+        assert!(l.get(&row_key("T-000001")).is_none());
     }
 
     #[test]
