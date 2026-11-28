@@ -38,6 +38,7 @@ use crate::models::{
 use crate::sync::autocommit::{
     CROSS_REPO_DIRS, MANAGED_ROOT_FILES, SDH_COMMIT_EMAIL, SDH_COMMIT_NAME,
 };
+use crate::sync::edit_clocks::PROTOCOL_PATH;
 use crate::sync::merge_by_id::{
     has_stale_remote_state, kind_for_path, merge_shared_bytes, merge_shared_file_clocked,
     merge_shared_file_with_ancestors,
@@ -58,6 +59,7 @@ const REMOVAL_SUBJECT: &str = "chore(sdh-sync): remove shared project structure"
 /// commits wherever the sync judges a branch, like the two above.
 const PROPOSAL_SUBJECT: &str = "chore(sdh-sync): rule proposals";
 const DECISION_SUBJECT: &str = "chore(sdh-sync): rule decisions";
+const ACTIVATION_SUBJECT: &str = "chore(sdh-sync): activate UTC chronology";
 
 /// How often a repo that is not (yet) known to be shared is probed with a
 /// `git fetch` to see whether its owner switched sharing on.
@@ -716,6 +718,7 @@ pub fn shared_pathspec(role: Role, login: &str, share_specs: bool) -> Vec<String
     v.push(crate::sync::edit_clocks::CLOCKS_DIR.to_string());
     if role == Role::Main {
         v.push(STRUCTURE_REL_PATH.to_string());
+        v.push(PROTOCOL_PATH.to_string());
         v.push(REQUESTS_REL_DIR.to_string());
         v.push(SKILLS_DIR.to_string());
     }
@@ -1400,7 +1403,7 @@ fn is_subsequence(sub: &[String], full: &[String]) -> bool {
 
 /// Files only the owner writes: the owner's copy always wins.
 fn sole_writer(path: &str) -> bool {
-    path == STRUCTURE_REL_PATH || path.starts_with("docs/sdh_skills/")
+    path == STRUCTURE_REL_PATH || path == PROTOCOL_PATH || path.starts_with("docs/sdh_skills/")
 }
 
 /// `.sdh/requests/<login>.json` of a login that is a participant by now.
@@ -1894,39 +1897,86 @@ impl SharedPlan<'_> {
     }
 }
 
-/// Is the UTC-chronology protocol active for a merge (spec D1a)? The flag
-/// rides the refs, not any local observation: present in EITHER input tree
-/// means activation has propagated and the positional fallback is abolished
-/// for the resolution. A corrupt protocol file is not activation — the
-/// caller's diagnostics slice surfaces corruption separately.
-pub(crate) fn protocol_active_in(git: &GitBinary, root: &Path, revs: &[&str]) -> bool {
-    use crate::sync::edit_clocks::{parse_protocol, PROTOCOL_PATH};
-    revs.iter().any(|rev| {
-        git_sync::blob_sha_at(git, root, rev, PROTOCOL_PATH)
+/// Probe a real tree, not `rev:path` (where a bad rev also looks absent).
+/// The return value is a verified, immutable blob suitable for transport.
+fn protocol_blob(git: &GitBinary, root: &Path, rev: &str) -> Result<Option<String>, String> {
+    let read = || {
+        let entry = git_bytes(
+            git,
+            root,
+            &["ls-tree", "-z", "-l", rev],
+            &[PROTOCOL_PATH.into()],
+        )?;
+        if entry.is_empty() {
+            return Ok(None);
+        }
+        let (meta, _) = std::str::from_utf8(&entry)
             .ok()
-            .flatten()
-            .and_then(|sha| cat_blob(git, root, &sha).ok())
-            .and_then(|bytes| parse_protocol(&bytes).ok().flatten())
-            .is_some()
-    })
+            .and_then(|e| e.split_once('\t'))
+            .ok_or("invalid protocol tree entry")?;
+        let fields: Vec<_> = meta.split_ascii_whitespace().collect();
+        let ["100644" | "100755", "blob", sha, size] = fields.as_slice() else {
+            return Err("not a regular protocol file".to_string());
+        };
+        if !size.parse::<usize>().is_ok_and(|n| n <= 16 * 1024) {
+            return Err("protocol file exceeds 16 KiB".to_string());
+        }
+        crate::sync::edit_clocks::parse_protocol(&cat_blob(git, root, sha)?)?;
+        Ok(Some(sha.to_string()))
+    };
+    read().map_err(|e| format!("{rev}:{PROTOCOL_PATH}: {e}"))
 }
 
-/// Is UTC chronology active for one repository checkout? Activation is read
-/// from the canonical dev refs only — local or fetched remote, either one is
-/// enough because the flag propagates through the ordinary shared transport.
-/// Absent, unreadable, or corrupt protocol data is inactive here; corruption
-/// diagnostics belong to the sync-resolution slice, not to these consumers.
-pub(crate) fn chronology_for_mirror(db: &AppDb, repo: &Repository) -> bool {
+pub(crate) fn protocol_active_in(
+    git: &GitBinary,
+    root: &Path,
+    revs: &[&str],
+) -> Result<bool, String> {
+    let mut active = false;
+    for rev in revs.iter().copied().collect::<BTreeSet<_>>() {
+        active |= protocol_blob(git, root, rev)?.is_some();
+    }
+    Ok(active)
+}
+
+/// Branches may not have been created locally yet. Only optional refs get
+/// this treatment; a bad concrete merge input must never select legacy mode.
+fn existing_tips(git: &GitBinary, root: &Path, refs: &[String]) -> Result<Vec<String>, String> {
+    let wanted = refs.iter().map(String::as_str).collect::<HashSet<_>>();
+    let out = git_bytes(
+        git,
+        root,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/heads",
+            "refs/remotes/origin",
+        ],
+        &[],
+    )?;
+    let mut tips: BTreeSet<String> = std::str::from_utf8(&out)
+        .map_err(|e| e.to_string())?
+        .lines()
+        .filter_map(|s| s.split_once(' '))
+        .filter(|(r, _)| wanted.contains(r))
+        .map(|(_, oid)| oid.to_owned())
+        .collect();
+    if wanted.contains("HEAD") {
+        tips.extend(git_sync::rev_parse(git, root, "HEAD")?);
+    }
+    Ok(tips.into_iter().collect())
+}
+
+/// Read both canonical dev refs and the checkout whose content is mirrored.
+/// A missing branch is normal during delivery; a bad marker is not.
+pub(crate) fn chronology_for_mirror(db: &AppDb, repo: &Repository) -> Result<bool, String> {
     let Some(root) = repo.local_path.as_deref().map(Path::new) else {
-        return false;
+        return Ok(false);
     };
-    // With no worktree ledger the MD mirrors have no stamps to consume.
-    // Do not use this shortcut for discovery, activation or ref-based merges.
-    if matches!(
-        root.join(crate::sync::edit_clocks::CLOCKS_DIR).try_exists(),
-        Ok(false)
-    ) {
-        return false;
+    if !root.join(".sdh").try_exists().map_err(|e| e.to_string())?
+        && !is_shared_state(&db.get_shared_state(repo.id).map_err(|e| e.to_string())?)
+    {
+        return Ok(false);
     }
     let dev = ss::read_shared_import(db, repo.id)
         .pinned_dev_branch
@@ -1937,8 +1987,17 @@ pub(crate) fn chronology_for_mirror(db: &AppDb, repo: &Repository) -> bool {
                 .and_then(|_| own_branch_of(db, repo.id))
         })
         .unwrap_or_else(|| "dev".to_string());
-    crate::git_ops::cached_git()
-        .is_some_and(|git| protocol_active_in(&git, root, &[&local_ref(&dev), &remote_ref(&dev)]))
+    let git = crate::git_ops::cached_git().ok_or("cannot check chronology: git unavailable")?;
+    let tips = existing_tips(
+        &git,
+        root,
+        &[local_ref(&dev), remote_ref(&dev), "HEAD".into()],
+    )?;
+    protocol_active_in(
+        &git,
+        root,
+        &tips.iter().map(String::as_str).collect::<Vec<_>>(),
+    )
 }
 
 /// The union ledger one shared file resolves against: both sides' copies
@@ -2061,7 +2120,7 @@ fn shared_plan_changes(
     // Spec D1a: the chronology flag rides the refs — once `.sdh/protocol.json`
     // is in either input tree, resolution is clocked and the positional
     // fallback is abolished. Pre-activation nothing changes below.
-    let chronology = protocol_active_in(git, root, &[ctx.ours_rev, ctx.theirs_rev]);
+    let chronology = protocol_active_in(git, root, &[ctx.ours_rev, ctx.theirs_rev])?;
 
     let mut changes: Vec<FileChange> = Vec::new();
     for path in &all {
@@ -2942,6 +3001,8 @@ struct RepoPass {
     /// Do not plumb into a private branch; publish shared paths on origin's tip.
     detached_only: HashSet<String>,
     checked_merges: HashSet<String>,
+    protocol_by_tip: HashMap<String, Option<String>>,
+    owner_protocol: Option<(String, String)>, // canonical dev tip and its verified marker blob
     committed: bool,
     /// Rules whose canon this pass took from the owner (T-000224).
     canon_changed: Vec<String>,
@@ -3364,7 +3425,7 @@ fn local_tip_if_ours(git: &GitBinary, root: &Path, branch: &str) -> Result<Optio
     let tip = git_sync::rev_parse(git, root, &local_ref(branch))?
         .ok_or_else(|| format!("branch '{}' does not exist", branch))?;
     let remote = git_sync::rev_parse(git, root, &remote_ref(branch))?;
-    Ok(commits_are_ours(git, root, &tip, remote.as_deref(), false)?.then_some(tip))
+    Ok(commits_are_ours(git, root, &tip, remote.as_deref(), false, false)?.then_some(tip))
 }
 
 const TRANSPORT_MERGE_SUBJECT: &str = "chore(sdh-sync): merge transport histories";
@@ -3375,6 +3436,7 @@ fn commits_are_ours(
     tip: &str,
     remote: Option<&str>,
     allow_transport_merge: bool,
+    allow_owner_protocol: bool,
 ) -> Result<bool, String> {
     let mut args: Vec<String> = vec!["rev-list".into(), "--reverse".into()];
     if let Some(remote) = remote {
@@ -3436,6 +3498,7 @@ fn commits_are_ours(
                     | REMOVAL_SUBJECT
                     | PROPOSAL_SUBJECT
                     | DECISION_SUBJECT
+                    | ACTIVATION_SUBJECT
             ) =>
             {
                 *p
@@ -3469,7 +3532,10 @@ fn commits_are_ours(
             ],
             &[],
         )?;
-        if split_nul(&files).iter().any(|f| !path_in_specs(f, &specs)) {
+        if split_nul(&files)
+            .iter()
+            .any(|f| !path_in_specs(f, &specs) || (f == PROTOCOL_PATH && !allow_owner_protocol))
+        {
             return Ok(false);
         }
     }
@@ -3682,6 +3748,8 @@ fn new_pass(repo: &Repository, root: &Path, login: &str) -> RepoPass {
         blocked: HashSet::new(),
         detached_only: HashSet::new(),
         checked_merges: HashSet::new(),
+        protocol_by_tip: HashMap::new(),
+        owner_protocol: None,
         committed: false,
         canon_changed: Vec::new(),
         admin_checks: Vec::new(),
@@ -4434,16 +4502,50 @@ fn reset_to_origin(
     git_sync::update_ref_cas(git, root, &local_ref(branch), &target, Some(observed))
 }
 
-/// Fast-forward the recipients, guard the non-current ones, then the import hook.
-/// Nothing is touched unless the repo is `repo_ready`. `gen0` is the
-/// generation the pass captured: everything below mutates — the branch
-/// section (`reset_to_origin` can roll a branch back over a disable's
-/// unpushed deletion commit), the incoming import and the canon adoption —
-/// so it ALL runs under the policy guard, gated on the pass's freshness
-/// BEFORE the first mutation (T-000243 review, twelfth and fourteenth
-/// passes). The import resolves the repo's CURRENT binding during
-/// reconcile: a repath that landed during the fetch must not let this
-/// pass write the old checkout's rows into the new checkout's files.
+/// Recheck the bindings each phase; only immutable tip reads may be reused.
+fn check_pass_protocol(git: &GitBinary, pass: &mut RepoPass) -> bool {
+    let result = (|| {
+        let dev = pass
+            .structure
+            .as_ref()
+            .map(|s| &s.main.dev_branch)
+            .or(pass.own_branch.as_ref());
+        let mut refs = vec!["HEAD".to_owned()];
+        for b in pass.recipients.iter().chain(dev.into_iter()) {
+            refs.extend([local_ref(b), remote_ref(b)]);
+        }
+        for tip in existing_tips(git, &pass.root, &refs)? {
+            if !pass.protocol_by_tip.contains_key(&tip) {
+                let marker = protocol_blob(git, &pass.root, &tip)?;
+                pass.protocol_by_tip.insert(tip, marker);
+            }
+        }
+        pass.owner_protocol = None;
+        if let Some(dev) = dev.filter(|_| pass.role == Some(Role::Main)) {
+            if let Some(tip) = git_sync::rev_parse(git, &pass.root, &local_ref(dev))? {
+                pass.owner_protocol = pass
+                    .protocol_by_tip
+                    .get(&tip)
+                    .ok_or_else(|| format!("{dev} moved during protocol check"))?
+                    .clone()
+                    .map(|sha| (tip, sha));
+            }
+        }
+        Ok::<_, String>(())
+    })();
+    if let Err(e) = result {
+        pass.issue(
+            repo_issue(Code::ManagedFileFailed, &pass.repo)
+                .target(PROTOCOL_PATH)
+                .detail(e),
+        );
+        pass.halt = true;
+    }
+    !pass.halt
+}
+
+/// Recheck the pass generation under the policy guard before advancing refs
+/// or importing into the database: the checkout may have been rebound during fetch.
 fn after_fetch(db: &AppDb, git: &GitBinary, pass: &mut RepoPass, gen0: u64) {
     let Some(role) = pass.role else { return };
     let recipients = pass.recipients.clone();
@@ -4461,7 +4563,7 @@ fn after_fetch(db: &AppDb, git: &GitBinary, pass: &mut RepoPass, gen0: u64) {
             // pathspec are read under the same hold that mutates — a repath
             // or a foreign checkout between the fetch and the merge must not
             // drive an action on a stale observation.
-            if !repo_ready(git, &pass.root) {
+            if !repo_ready(git, &pass.root) || !check_pass_protocol(git, pass) {
                 return;
             }
             let cur = current_branch(git, &pass.root).ok().flatten();
@@ -4692,7 +4794,14 @@ fn settle_recipient(
                     return Ok(());
                 }
                 if base.as_deref() != Some(local) {
-                    if !commits_are_ours(git, root, local, Some(remote), true)? {
+                    if !commits_are_ours(
+                        git,
+                        root,
+                        local,
+                        Some(remote),
+                        true,
+                        pass.role == Some(Role::Main),
+                    )? {
                         pass.detached_only.insert(branch.to_ascii_lowercase());
                         return Ok(());
                     }
@@ -4737,7 +4846,14 @@ fn settle_recipient(
                         )?
                         .unwrap_or(merged)
                     };
-                    if !commits_are_ours(git, root, &result, Some(remote), true)? {
+                    if !commits_are_ours(
+                        git,
+                        root,
+                        &result,
+                        Some(remote),
+                        true,
+                        pass.role == Some(Role::Main),
+                    )? {
                         return Err(format!(
                             "{branch}: merge would publish non-transport changes"
                         ));
@@ -4782,7 +4898,14 @@ fn settle_recipient(
         }
     }
     if let Some(local) = local {
-        if !commits_are_ours(git, root, &local, remote, true)? {
+        if !commits_are_ours(
+            git,
+            root,
+            &local,
+            remote,
+            true,
+            pass.role == Some(Role::Main),
+        )? {
             pass.detached_only.insert(branch.to_ascii_lowercase());
         }
     }
@@ -5767,8 +5890,14 @@ fn remote_re_adds(
         if git_sync::blob_sha_at(git, root, merged, &path)?.is_some() {
             continue;
         }
-        let clocked = uses_whole_file_clock(&path)
-            && *active.get_or_insert_with(|| protocol_active_in(git, root, &[merged, remote]));
+        let clocked = if uses_whole_file_clock(&path) {
+            match active {
+                Some(value) => value,
+                None => *active.insert(protocol_active_in(git, root, &[merged, remote])?),
+            }
+        } else {
+            false
+        };
         let touched = match clocked
             .then(|| clock_verdict_for_adopt(git, root, merged, remote, &path))
             .flatten()
@@ -6411,7 +6540,7 @@ fn phase_b_repo(db: &AppDb, git: &GitBinary, pass: &mut RepoPass) {
     // `disable_shared_mode`, `enable_shared_mode`) may have completed BETWEEN
     // the phases; each of them takes this same guard, but only for its own
     // run, so the phase-A snapshot may not be trusted by the deferred half.
-    if !revalidate_pass_under_guard(db, git, pass) {
+    if !revalidate_pass_under_guard(db, git, pass) || !check_pass_protocol(git, pass) {
         return;
     }
     let root = pass.root.clone();
@@ -6493,6 +6622,10 @@ fn phase_b_repo(db: &AppDb, git: &GitBinary, pass: &mut RepoPass) {
     diagnose_specs_blocking(git, pass, role, share_specs);
     let mut pathspec = shared_pathspec(role, &login, share_specs);
     let mut plumb_spec = plumb_pathspec(role, &login, share_specs);
+    // Only activation creates the marker. Deliver its committed owner copy,
+    // not a deletion or edit from whichever branch happens to be checked out.
+    pathspec.retain(|p| p != PROTOCOL_PATH);
+    plumb_spec.retain(|p| p != PROTOCOL_PATH);
     // T-000247 D4b: the codex folder publishes only from a prepared root —
     // stray entries are swept now, and a root whose safety cannot be proven
     // (unresolvable connection set, unsafe path, failed sweep) keeps codex
@@ -6720,6 +6853,71 @@ fn prune_approved_requests(root: &Path, s: &ProjectStructure) {
     }
 }
 
+/// Overlay the activation bundle on an already publication-safe candidate.
+/// Never attach dev's history or read the worktree. The marker and the union
+/// of its ledgers become visible in the same commit, or neither does.
+fn activation_delivery(
+    git: &GitBinary,
+    root: &Path,
+    dev: &str,
+    marker: &str,
+    tip: &str,
+    login: &str,
+) -> Result<String, String> {
+    use crate::sync::edit_clocks::{ClockLedger, CLOCKS_DIR, MAX_BYTES};
+    if protocol_blob(git, root, tip)?.as_deref() == Some(marker) {
+        return Ok(tip.to_string());
+    }
+    let paths = &[CLOCKS_DIR.to_owned()];
+    let source = ls_tree(git, root, dev, paths)?;
+    let target = ls_tree(git, root, tip, paths)?;
+    let mut changes = vec![FileChange {
+        rel_path: PROTOCOL_PATH.into(),
+        content: Some(FileContent::Blob {
+            sha: marker.into(),
+            mode: "100644".into(),
+        }),
+    }];
+    for (path, sha) in source {
+        if target.get(&path) == Some(&sha) {
+            continue;
+        }
+        let read = |rev| {
+            let bytes = git_sync::show_file_capped(git, root, rev, &path, MAX_BYTES as u64)?
+                .ok_or_else(|| format!("{rev}:{path}: missing activation ledger"))?;
+            ClockLedger::parse(&bytes, &path)
+        };
+        let owner = read(dev)?;
+        let content = if target.contains_key(&path) {
+            let receiver = read(tip)?;
+            if owner.file != receiver.file {
+                return Err(format!("{path}: ledger file mismatch"));
+            }
+            FileContent::Bytes(owner.merge(&receiver).serialize()?.into_bytes())
+        } else {
+            FileContent::Blob {
+                sha,
+                mode: "100644".into(),
+            }
+        };
+        changes.push(FileChange {
+            rel_path: path.into(),
+            content: Some(content),
+        });
+    }
+    let (subject, body) = commit_message(login);
+    Ok(git_sync::commit_files_onto_rev(
+        git,
+        root,
+        tip,
+        &changes,
+        &format!("{subject}\n\n{body}"),
+        SDH_COMMIT_NAME,
+        SDH_COMMIT_EMAIL,
+    )?
+    .unwrap_or_else(|| tip.to_string()))
+}
+
 /// Push the recipient branches whose tip origin does not have. A non-current
 /// branch that holds anything but our own sync commits is never pushed. The
 /// same guard now binds the CURRENT branch too (T-000256): with unpushed user
@@ -6757,6 +6955,9 @@ fn push_recipients(
             }
         };
         if remote.as_deref() == Some(local.as_str()) {
+            if pass.owner_protocol.is_some() {
+                onto_remote.push((b, local));
+            }
             continue;
         }
         // T-000260/D5b-repair: a recipient whose remote tip the stale gate
@@ -6780,6 +6981,9 @@ fn push_recipients(
                     &mut clock_diags,
                 ) {
                     Ok(Some(sha)) => onto_remote.push((b.clone(), sha)),
+                    Ok(None) if pass.owner_protocol.is_some() => {
+                        onto_remote.push((b.clone(), remote.to_owned()))
+                    }
                     Ok(None) => {}
                     Err(e) => {
                         let issue = repo_issue(Code::AutocommitFailed, &pass.repo).detail(e);
@@ -6790,7 +6994,14 @@ fn push_recipients(
             }
             continue;
         }
-        let ours = match commits_are_ours(git, &root, &local, remote.as_deref(), true) {
+        let ours = match commits_are_ours(
+            git,
+            &root,
+            &local,
+            remote.as_deref(),
+            true,
+            pass.role == Some(Role::Main),
+        ) {
             Ok(ours) => ours,
             Err(e) => {
                 pass.issue(
@@ -6846,6 +7057,9 @@ fn push_recipients(
                     &mut clock_diags,
                 ) {
                     Ok(Some(sha)) => onto_remote.push((b.clone(), sha)),
+                    Ok(None) if pass.owner_protocol.is_some() => {
+                        onto_remote.push((b.clone(), remote.to_owned()))
+                    }
                     Ok(None) => {}
                     Err(e) => {
                         let issue = repo_issue(Code::AutocommitFailed, &pass.repo).detail(e);
@@ -6857,6 +7071,30 @@ fn push_recipients(
             continue;
         }
         onto_remote.push((b, local));
+    }
+    if let Some((dev_tip, marker)) = pass.owner_protocol.clone() {
+        onto_remote = onto_remote
+            .into_iter()
+            .filter_map(|(branch, tip)| {
+                let planned = (|| {
+                    let candidate =
+                        activation_delivery(git, &root, &dev_tip, &marker, &tip, &pass.login)?;
+                    let remote = git_sync::rev_parse(git, &root, &remote_ref(&branch))?;
+                    Ok::<_, String>((remote.as_deref() != Some(&candidate)).then_some(candidate))
+                })();
+                match planned {
+                    Ok(candidate) => candidate.map(|c| (branch, c)),
+                    Err(e) => {
+                        pass.issue(
+                            repo_issue(Code::ManagedFileFailed, &pass.repo)
+                                .target(PROTOCOL_PATH)
+                                .detail(e),
+                        );
+                        None
+                    }
+                }
+            })
+            .collect();
     }
     if onto_remote.is_empty() {
         return;
@@ -8388,15 +8626,21 @@ pub fn chronology_gate(
     let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
     let root = repo_root(&repo)?;
     let dev = &structure.main.dev_branch;
-    let versions_rev = if matches!(
-        git_sync::rev_parse(git, &root, &remote_ref(dev)),
-        Ok(Some(_))
-    ) {
-        remote_ref(dev)
-    } else {
-        local_ref(dev)
-    };
-    let active = protocol_active_in(git, &root, &[&local_ref(dev), &versions_rev]);
+    let remote = git_sync::rev_parse(git, &root, &remote_ref(dev))?;
+    let local = git_sync::rev_parse(git, &root, &local_ref(dev))?;
+    let versions_rev = remote
+        .as_ref()
+        .or(local.as_ref())
+        .ok_or_else(|| format!("no dev tip for {dev}"))?;
+    let active = protocol_active_in(
+        git,
+        &root,
+        &local
+            .iter()
+            .chain(remote.iter())
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    )?;
     let versions = app_versions_at(git, &root, &versions_rev);
     let mut blockers = Vec::new();
     let mut logins: Vec<&str> = vec![structure.main.login.as_str()];
@@ -8424,6 +8668,43 @@ pub struct ActivationOutcome {
     pub note: Option<String>,
 }
 
+/// Keep the destination bytes separate from the union: an honest stamp on a
+/// helper alone still requires a write to dev, even if stamping does nothing.
+fn baseline_union(
+    git: &GitBinary,
+    root: &Path,
+    dev_tip: &str,
+    tips: &[String],
+    rel: &str,
+) -> Result<
+    (
+        String,
+        Option<Vec<u8>>,
+        crate::sync::edit_clocks::ClockLedger,
+    ),
+    String,
+> {
+    use crate::sync::edit_clocks::{ledger_file_name, ClockLedger, CLOCKS_DIR, MAX_BYTES};
+    let path = format!("{CLOCKS_DIR}/{}", ledger_file_name(rel));
+    let mut union = ClockLedger::new(rel);
+    let mut before = None;
+    for tip in tips {
+        let bytes = git_sync::show_file_capped(git, root, tip, &path, MAX_BYTES as u64)
+            .map_err(|e| format!("{tip}:{path}: {e}"))?;
+        if let Some(b) = &bytes {
+            let ledger = ClockLedger::parse(b, &path)?;
+            if ledger.file != rel {
+                return Err(format!("{tip}:{path}: wrong ledger file"));
+            }
+            union = union.merge(&ledger);
+        }
+        if tip == dev_tip {
+            before = bytes;
+        }
+    }
+    Ok((path, before, union))
+}
+
 /// The activation commit (spec D1a steps 3-4): `.sdh/protocol.json` plus the
 /// baseline-stamped ledgers of every task file, one commit on the dev branch.
 /// The baseline unions the ledgers of every participant branch first, so
@@ -8435,10 +8716,9 @@ pub fn activate_chronology(
     git: &GitBinary,
     repo_id: i64,
 ) -> Result<ActivationOutcome, String> {
-    use crate::sync::edit_clocks::{
-        ledger_file_name, render_protocol, value_hash, ClockEntry, ClockLedger, CLOCKS_DIR,
-        FILE_KEY, PROTOCOL_PATH,
-    };
+    use crate::sync::edit_clocks::{render_protocol, value_hash, ClockEntry, FILE_KEY};
+    let guard = specs_policy_guard(repo_id);
+    let _guard = guard.lock().unwrap();
     let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
     let root = repo_root(&repo)?;
     let state = db.get_shared_state(repo_id).map_err(|e| e.to_string())?;
@@ -8465,16 +8745,19 @@ pub fn activate_chronology(
 
     // Union the ledgers of every participant branch known locally — honest
     // pre-activation stamps survive the baseline wherever they were written.
-    let mut ledger_revs: Vec<String> = vec![dev_ref.clone()];
+    let mut refs = Vec::new();
     for p in &structure.participants {
-        ledger_revs.push(local_ref(&p.branch));
+        refs.extend([local_ref(&p.branch), remote_ref(&p.branch)]);
     }
-    let file_content = |rev: &str, rel: &str| -> Option<Vec<u8>> {
-        git_sync::blob_sha_at(git, &root, rev, rel)
-            .ok()
-            .flatten()
-            .and_then(|sha| cat_blob(git, &root, &sha).ok())
-    };
+    let mut tips = existing_tips(git, &root, &refs)?;
+    if !tips.contains(&dev_tip) {
+        tips.push(dev_tip.clone());
+    }
+    protocol_active_in(
+        git,
+        &root,
+        &tips.iter().map(String::as_str).collect::<Vec<_>>(),
+    )?;
     let now = unix_now();
     let src = stamp_src_marker(&dev_tip, "activation");
     let mut changes: Vec<FileChange> = Vec::new();
@@ -8482,25 +8765,15 @@ pub fn activate_chronology(
         let Some(kind) = kind_for_path(rel) else {
             continue;
         };
-        let clock_rel = format!("{}/{}", CLOCKS_DIR, ledger_file_name(rel));
-        let mut union = ClockLedger::new(rel);
-        for rev in &ledger_revs {
-            if let Some(bytes) = file_content(rev, &clock_rel) {
-                if let Ok(l) = ClockLedger::parse(&bytes, &clock_rel) {
-                    union = union.merge(&l);
-                }
-            }
-        }
-        let Some(content_bytes) = file_content(&dev_ref, rel) else {
+        let Some(content_bytes) = git_sync::show_file(git, &root, &dev_tip, rel)? else {
             continue;
         };
-        let Ok(content) = String::from_utf8(normalize(content_bytes)) else {
-            continue;
-        };
-        let before = union.serialize().unwrap_or_default();
+        let content =
+            String::from_utf8(normalize(content_bytes)).map_err(|e| format!("{rel}: {e}"))?;
+        let (clock_rel, before, mut union) = baseline_union(git, &root, &dev_tip, &tips, rel)?;
         crate::sync::clock_stamp::stamp_file_baseline(kind, &content, &mut union, now, &src);
-        let after = union.serialize().unwrap_or_default();
-        if after != before {
+        let after = union.serialize()?;
+        if Some(after.as_bytes()) != before.as_deref() {
             changes.push(FileChange {
                 rel_path: PathBuf::from(&clock_rel),
                 content: Some(FileContent::Bytes(after.into_bytes())),
@@ -8514,42 +8787,31 @@ pub fn activate_chronology(
     // superseded or foreign-winner entry does not protect the key.
     let activation_login = db.github_login().unwrap_or_default();
     let file_spec = shared_pathspec(Role::Main, &activation_login, own_share_specs(db, repo_id));
-    if let Ok(dev_files) = ls_tree(git, &root, &dev_ref, &file_spec) {
+    let dev_files = ls_tree(git, &root, &dev_tip, &file_spec)?;
+    {
         for rel in dev_files.keys() {
             if !uses_whole_file_clock(rel) {
                 continue;
             }
-            let clock_rel = format!("{}/{}", CLOCKS_DIR, ledger_file_name(rel));
-            let mut union = ClockLedger::new(rel);
-            for rev in &ledger_revs {
-                if let Some(bytes) = file_content(rev, &clock_rel) {
-                    if let Ok(l) = ClockLedger::parse(&bytes, &clock_rel) {
-                        union = union.merge(&l);
-                    }
-                }
-            }
-            let Some(content_bytes) = file_content(&dev_ref, rel) else {
-                continue;
-            };
+            let (clock_rel, before, mut union) = baseline_union(git, &root, &dev_tip, &tips, rel)?;
+            let content_bytes = cat_blob(git, &root, &dev_files[rel])?;
             let h = value_hash(&content_bytes);
             let honest = union
                 .get(FILE_KEY)
                 .is_some_and(|e| !e.del && e.h == h && !e.is_quarantined(now));
-            if honest {
-                continue;
+            if !honest {
+                union.stamp(
+                    FILE_KEY,
+                    ClockEntry {
+                        h,
+                        t: now,
+                        src: src.clone(),
+                        del: false,
+                    },
+                );
             }
-            let before = union.serialize().unwrap_or_default();
-            union.stamp(
-                FILE_KEY,
-                ClockEntry {
-                    h,
-                    t: now,
-                    src: src.clone(),
-                    del: false,
-                },
-            );
-            let after = union.serialize().unwrap_or_default();
-            if after != before {
+            let after = union.serialize()?;
+            if Some(after.as_bytes()) != before.as_deref() {
                 changes.push(FileChange {
                     rel_path: PathBuf::from(&clock_rel),
                     content: Some(FileContent::Bytes(after.into_bytes())),
@@ -8565,62 +8827,26 @@ pub fn activate_chronology(
     });
 
     let (_, body) = commit_message(db.github_login().as_deref().unwrap_or(""));
-    let msg = format!("chore(sdh-sync): activate UTC chronology\n\n{}", body);
-    let cur = current_branch(git, &root).ok().flatten();
-    let committed: Option<String> = if cur.as_deref().is_some_and(|c| same_branch(c, &dev)) {
-        // dev is checked out: write the activation files and commit exactly
-        // them — the user's other work never rides along.
-        for c in &changes {
-            let target = root.join(&c.rel_path);
-            if let Some(parent) = target.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Some(FileContent::Bytes(b)) = &c.content {
-                std::fs::write(&target, b).map_err(|e| format!("write {:?}: {}", target, e))?;
-            }
-        }
-        let paths: Vec<PathBuf> = changes.iter().map(|c| c.rel_path.clone()).collect();
-        match commit_paths(
-            git,
-            &root,
-            &dev,
-            &paths,
-            &msg,
-            Some(&body),
-            SDH_COMMIT_NAME,
-            SDH_COMMIT_EMAIL,
-        ) {
-            Ok(CommitOutcome::Committed { .. }) => git_sync::rev_parse(git, &root, "HEAD")?,
-            Ok(_) => None,
-            Err(e) => return Err(format!("activation commit failed: {}", e)),
-        }
-    } else {
-        match git_sync::commit_files_to_branch(
-            git,
-            &root,
-            &dev,
-            &changes,
-            &msg,
-            SDH_COMMIT_NAME,
-            SDH_COMMIT_EMAIL,
-        ) {
-            Ok(BranchCommit::Committed { sha }) => Some(sha),
-            Ok(BranchCommit::NothingToCommit) => None,
-            Ok(BranchCommit::RefMoved) => {
-                return Err("the dev branch moved meanwhile — try again".to_string())
-            }
-            Err(e) => return Err(format!("activation commit failed: {}", e)),
-        }
-    };
-    let Some(sha) = committed else {
-        return Err("nothing committed — the activation produced no change".to_string());
-    };
-    let pushed = match git_sync::push_branches(git, &root, REMOTE, &[dev.as_str()]) {
-        Ok(results) => results
-            .iter()
-            .all(|(_, o)| matches!(o, PushOutcome::Pushed | PushOutcome::UpToDate)),
-        Err(_) => false,
-    };
+    let msg = format!("{ACTIVATION_SUBJECT}\n\n{body}");
+    let sha = git_sync::commit_files_onto_rev(
+        git,
+        &root,
+        &dev_tip,
+        &changes,
+        &msg,
+        SDH_COMMIT_NAME,
+        SDH_COMMIT_EMAIL,
+    )?
+    .ok_or("activation produced no change")?;
+    if !git_sync::transport::install_activation(git, &root, &dev, &dev_tip, &sha)? {
+        return Err("dev changed while preparing the baseline; retry after sync".into());
+    }
+    let remote = git_sync::rev_parse(git, &root, &remote_ref(&dev))?;
+    let pushed = commits_are_ours(git, &root, &sha, remote.as_deref(), true, true)?
+        && git_sync::push_refs(git, &root, REMOTE, &[(&sha, &dev)]).is_ok_and(|r| {
+            r.iter()
+                .any(|(b, o)| b == &dev && matches!(o, PushOutcome::Pushed | PushOutcome::UpToDate))
+        });
     Ok(ActivationOutcome {
         commit: Some(sha),
         pushed,
@@ -8645,6 +8871,7 @@ pub fn merge_shared_upstream(
         .ok_or_else(|| "HEAD is detached: check out a branch first".to_string())?;
     register_merge_driver(git, &root)?;
     let upstream = remote_ref(&cur);
+    protocol_active_in(git, &root, &["HEAD", &upstream])?;
     // T-000248: the button's merge carries the same participant trailer as
     // the sync's auto-merge — role/login read under this hold, never guessed.
     let role = db
@@ -11250,6 +11477,8 @@ mod tests {
     #[test]
     fn pathspec_per_role() {
         let main = shared_pathspec(Role::Main, "Owner", true);
+        assert!(main.iter().any(|p| p == PROTOCOL_PATH));
+        assert!(sole_writer(PROTOCOL_PATH));
         for p in [
             "docs/todo.md",
             "docs/done.md",
@@ -15295,7 +15524,48 @@ mod tests {
                 },
             );
             let clock_rel = format!("{}/{}", CLOCKS_DIR, ledger_file_name(rel));
-            write(&fx.main_dir, &clock_rel, &l.serialize().unwrap());
+            // Only the fetched helper tip holds these two honest ledgers.
+            // The union needs no new stamps but dev still needs their bytes.
+            let mut rows = ClockLedger::new("docs/todo.md");
+            crate::sync::clock_stamp::stamp_file_baseline(
+                kind_for_path("docs/todo.md").unwrap(),
+                &todo(&["T-000001", "T-000002"]),
+                &mut rows,
+                50,
+                "honestpast",
+            );
+            let changes = vec![
+                FileChange {
+                    rel_path: clock_rel.into(),
+                    content: Some(FileContent::Bytes(l.serialize().unwrap().into_bytes())),
+                },
+                FileChange {
+                    rel_path: CLOCK_REL.into(),
+                    content: Some(FileContent::Bytes(rows.serialize().unwrap().into_bytes())),
+                },
+            ];
+            let parent = fx.remote_rev("helper-dev").unwrap();
+            g(&fx.main_dir, &["fetch", "-q", "origin"]);
+            let packed = git_sync::commit_files_onto_rev(
+                &gb(),
+                &fx.main_dir,
+                &parent,
+                &changes,
+                "helper evidence",
+                "helper",
+                "h@example.com",
+            )
+            .unwrap()
+            .unwrap();
+            g(
+                &fx.main_dir,
+                &[
+                    "push",
+                    "-q",
+                    "origin",
+                    &format!("{packed}:refs/heads/helper-dev"),
+                ],
+            );
         }
         g(
             &fx.main_dir,
@@ -15304,7 +15574,6 @@ mod tests {
                 ".sdh/app-versions",
                 "docs/todo.md",
                 "docs/backend-requirements",
-                ".sdh/edit-clocks",
             ],
         );
         g(&fx.main_dir, &["commit", "-q", "-m", "versions"]);
@@ -15338,6 +15607,10 @@ mod tests {
         );
         assert!(ledger.contains("T-"), "ledger has row stamps: {}", ledger);
         assert!(ledger.contains("__structure__"), "{}", ledger);
+        assert!(
+            ledger.contains("honestpast"),
+            "helper-only row stamp was replaced"
+        );
         // Whole-file artifacts: the ledger-less one got a baseline file-key
         // stamp of its content hash...
         let fresh_clock = g(
@@ -15382,6 +15655,90 @@ mod tests {
         assert!(!gate.ready);
         // A second activation refuses.
         assert!(activate_chronology(&fx.main_db, &gb(), fx.main_repo).is_err());
+
+        let out = fx.sync_main();
+        let owner_marker = fx.remote_file("dev", PROTOCOL_PATH).unwrap();
+        assert_eq!(
+            fx.remote_file("helper-dev", PROTOCOL_PATH).as_deref(),
+            Some(owner_marker.as_str()),
+            "{:?}",
+            out.issues
+        );
+        let clock = ".sdh/edit-clocks/docs--backend-requirements--REQ-001_fresh.md.json";
+        assert_eq!(
+            fx.remote_file("helper-dev", clock),
+            fx.remote_file("dev", clock)
+        );
+        fx.sync_helper();
+        assert_eq!(
+            fs::read_to_string(fx.helper_dir.join(PROTOCOL_PATH))
+                .unwrap()
+                .trim(),
+            owner_marker.trim()
+        );
+        // A contributor's worktree edit must neither replace the owner's
+        // marker on dev nor feed back into their own published branch.
+        write(&fx.helper_dir, PROTOCOL_PATH, "not an activation");
+        fx.sync_helper();
+        for b in ["helper-dev", "dev"] {
+            assert_eq!(
+                fx.remote_file(b, PROTOCOL_PATH).as_deref(),
+                Some(owner_marker.as_str())
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+    fn corrupt_protocol_on_either_input_halts_before_fast_forward() {
+        use crate::sync::edit_clocks::render_protocol;
+        let fx = two_installs();
+        let d = &fx.main_dir;
+        fx.enable_main();
+        write(
+            d,
+            PROTOCOL_PATH,
+            &render_protocol("2026-11-27T10:00:00Z", "abc"),
+        );
+        g(d, &["add", "-f", PROTOCOL_PATH]);
+        g(d, &["commit", "-qm", "active"]);
+        let valid = g(d, &["rev-parse", "HEAD"]);
+        assert!(protocol_active_in(&gb(), d, &["HEAD^", &valid]).unwrap());
+        let invalid = git_sync::commit_files_onto_rev(
+            &gb(),
+            d,
+            &valid,
+            &[FileChange {
+                rel_path: PROTOCOL_PATH.into(),
+                content: Some(FileContent::Bytes(b"{broken".to_vec())),
+            }],
+            "corrupt protocol",
+            "test",
+            "test@example.com",
+        )
+        .unwrap()
+        .unwrap();
+        g(
+            d,
+            &["push", "-q", "origin", &format!("{invalid}:refs/heads/dev")],
+        );
+        for pair in [[&valid, &invalid], [&invalid, &valid], [&invalid, &invalid]] {
+            assert!(protocol_active_in(&gb(), d, &[pair[0], pair[1]])
+                .unwrap_err()
+                .contains(PROTOCOL_PATH));
+        }
+        assert!(protocol_active_in(&gb(), d, &["no-such-commit"]).is_err());
+        let out = fx.sync_main();
+        assert!(
+            out.issues
+                .iter()
+                .any(|i| i.target.as_deref() == Some(PROTOCOL_PATH)),
+            "{:?}",
+            out.issues
+        );
+        assert_eq!(g(d, &["rev-parse", "HEAD"]), valid);
+        assert_eq!(fx.remote_rev("dev").as_deref(), Some(invalid.as_str()));
+        assert!(chronology_gate(&fx.main_db, &gb(), fx.main_repo).is_err());
     }
 
     /// T-000272/273: the REQ-018 fixture — the existence ping-pong the

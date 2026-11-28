@@ -157,7 +157,18 @@ fn reconcile_portfolio(
                 continue;
             }
         };
-        let active = sync::shared::chronology_for_mirror(db, &r);
+        let active = match sync::shared::chronology_for_mirror(db, &r) {
+            Ok(active) => active,
+            Err(e) => {
+                errors.push(
+                    SyncIssue::new(SyncIssueCode::ManagedFileFailed, r.display_name())
+                        .target(sync::edit_clocks::PROTOCOL_PATH)
+                        .detail(e),
+                );
+                let _ = progress.send((i + 1, repos_scanned));
+                continue;
+            }
+        };
         // Bugs reconcile — silent-skip pre-migration state.
         if let Err(e) = sync::reconcile_bugs_for_snapshot(db, &r, active) {
             if !e.contains("not migrated") {

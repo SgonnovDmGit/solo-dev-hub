@@ -229,7 +229,7 @@ pub fn migrate_bugs_for_repo(db: &AppDb, repo_id: i64) -> Result<MigrationReport
 ///     have been "deleted"; regen recreates the MD from DB state (self-heals).
 pub fn reconcile_bugs_for_repo(db: &AppDb, repo_id: i64) -> Result<(), String> {
     let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
-    let active = super::shared::chronology_for_mirror(db, &repo);
+    let active = super::shared::chronology_for_mirror(db, &repo)?;
     reconcile_bugs_for_snapshot(db, &repo, active)
 }
 

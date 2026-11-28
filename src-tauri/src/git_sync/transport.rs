@@ -164,6 +164,40 @@ pub(crate) enum Candidate {
     },
 }
 
+/// Activation is built on an exact dev tip. Git installs that commit in
+/// the selected checkout without staging, stashing, or copying user files.
+pub(crate) fn install_activation(
+    git: &GitBinary,
+    root: &Path,
+    dev: &str,
+    old: &str,
+    new: &str,
+) -> Result<bool, String> {
+    refuse_protected(dev)?;
+    validate_branch(dev)?;
+    if current_branch(git, root)?.as_deref() != Some(dev) {
+        return advance(git, root, dev, Some(old), new);
+    }
+    if super::repo_state(git, root)? != super::RepoState::Clean
+        || rev_parse(git, root, "HEAD")?.as_deref() != Some(old)
+    {
+        return Ok(false);
+    }
+    run_ok(
+        git,
+        root,
+        &[
+            "merge",
+            "--ff-only",
+            "--no-autostash",
+            "--no-squash",
+            "--no-overwrite-ignore",
+            new,
+        ],
+    )?;
+    Ok(rev_parse(git, root, &format!("refs/heads/{dev}"))?.as_deref() == Some(new))
+}
+
 /// Run ort without writing a user's index or files. The SDH driver consults
 /// HEAD for history, so even an unoccupied ref needs its own checkout context.
 pub(crate) fn merge_candidate(

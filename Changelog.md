@@ -2,6 +2,11 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Changelog.ru.md](Changelog.ru.md).
 
+## [Unreleased]
+
+### Fixed
+- Shared repositories receive the owner's chronology protocol together with the edit clocks. Activation preserves matching stamps found only on a participant branch. A corrupt or unsupported protocol now blocks the sync instead of silently switching merge rules (T-000275).
+
 ## [1.25.0] — 2026-11-28
 
 ### Added
