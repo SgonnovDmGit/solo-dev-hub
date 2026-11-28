@@ -962,6 +962,7 @@ pub(crate) struct AutoCandidate {
     pub text: String,
     pub base_canon_hash: Option<String>,
     pub rev: String,
+    seq: i64,
     /// The repo's mode — the machine decides only auto ones, but a manual
     /// repo's open proposals still COMPETE: they target the same canon on
     /// this install, and silently picking one side of a disagreement is the
@@ -996,15 +997,23 @@ pub(crate) struct AutoCandidate {
 /// is a lie in either direction.
 pub(crate) struct OpenScan {
     pub candidates: Vec<AutoCandidate>,
+    catalogs: std::collections::BTreeMap<i64, CatalogRevision>,
     /// Every reason the portfolio scan could not see the whole truth. The
     /// auto-decider treats any entry here as a hard stop: an unreadable repo
     /// can hide the competing proposal that makes an accept unsafe.
     pub scan_errors: Vec<String>,
 }
 
+struct CatalogRevision {
+    root: PathBuf,
+    dev: String,
+    tips: (Option<String>, Option<String>),
+}
+
 pub(crate) fn scan_open_candidates(db: &AppDb) -> OpenScan {
     let mut out = OpenScan {
         candidates: Vec::new(),
+        catalogs: Default::default(),
         scan_errors: Vec::new(),
     };
     let Some(git) = crate::git_ops::cached_git() else {
@@ -1049,6 +1058,14 @@ pub(crate) fn scan_open_candidates(db: &AppDb) -> OpenScan {
             continue;
         };
         let (cats, catalog_issues) = catalogs_with_issues(Some(&git), &root, &dev_branch, db);
+        out.catalogs.insert(
+            repo.id,
+            CatalogRevision {
+                root,
+                dev: dev_branch,
+                tips: cats.tips.clone(),
+            },
+        );
         if !cats.any {
             out.scan_errors.push(format!("{}: no dev catalog", label));
         }
@@ -1097,6 +1114,7 @@ pub(crate) fn scan_open_candidates(db: &AppDb) -> OpenScan {
                 text: p.text.clone(),
                 base_canon_hash: p.base_canon_hash.clone(),
                 rev,
+                seq: p.seq,
                 auto,
             });
         }
@@ -1121,22 +1139,21 @@ pub(crate) fn auto_decide_rule_proposals(
     // the texts of ALL its unresolved candidates portfolio-wide: same
     // text from two repos is one intent, distinct texts are the conflict.
     let scan = scan_open_candidates(db);
-    resume_auto_intents(db, claude_dir, &mut out);
     if !scan.scan_errors.is_empty() {
         // Fail closed: one unreadable repo can hide a competitor for any
         // rule, because all repos target the same global canon on this
         // install. With the scan incomplete there is no safe subset to
         // decide — not even proposals in perfectly readable repos.
         out.errors.extend(scan.scan_errors);
+        resume_auto_intents(db, claude_dir, &mut out);
         return out;
     }
     let mut groups = std::collections::BTreeMap::<&str, Vec<&AutoCandidate>>::new();
     for c in &scan.candidates {
         groups.entry(&c.rule).or_default().push(c);
     }
-    let prepared_before = out.accepted;
     for (rule, group) in groups {
-        match prepare_auto_group(db, rule, &group) {
+        match prepare_auto_group(db, rule, &group, &scan.catalogs) {
             Ok((prepared, held)) => {
                 out.accepted += prepared;
                 out.held += held;
@@ -1144,9 +1161,7 @@ pub(crate) fn auto_decide_rule_proposals(
             Err(e) => out.errors.push(format!("{rule}: {e}")),
         }
     }
-    if out.accepted > prepared_before {
-        resume_auto_intents(db, claude_dir, &mut out);
-    }
+    resume_auto_intents(db, claude_dir, &mut out);
     if out.accepted > 0 || out.held > 0 {
         eprintln!(
             "[rule-proposals] auto-decide: {} accepted, {} held, {} errors",
@@ -1195,6 +1210,7 @@ fn prepare_auto_group(
     db: &AppDb,
     rule: &str,
     group: &[&AutoCandidate],
+    catalogs: &std::collections::BTreeMap<i64, CatalogRevision>,
 ) -> Result<(u32, u32), String> {
     let texts: Vec<_> = group.iter().map(|c| c.text.as_str()).collect();
     let Some(canon) = db
@@ -1222,7 +1238,7 @@ fn prepare_auto_group(
     let git = git()?;
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
     let decided_by = db.github_login().unwrap_or_default().to_ascii_lowercase();
-    let mut snapshots = std::collections::BTreeMap::new();
+    let mut checked = std::collections::BTreeSet::new();
     let mut intents = Vec::new();
     let tips = |root: &Path, dev: &str| -> Result<_, String> {
         Ok((
@@ -1231,7 +1247,7 @@ fn prepare_auto_group(
         ))
     };
     for c in eligible {
-        if let std::collections::btree_map::Entry::Vacant(slot) = snapshots.entry(c.repo_id) {
+        if checked.insert(c.repo_id) {
             let repo = db.get_repository(c.repo_id).map_err(|e| e.to_string())?;
             let state = db.get_shared_state(c.repo_id).map_err(|e| e.to_string())?;
             if state.shared_role.as_deref() != Some("main") || state.rule_proposals_mode != "auto" {
@@ -1239,27 +1255,11 @@ fn prepare_auto_group(
             }
             let root = repo_root(&repo)?;
             let dev = dev_branch_for(db, c.repo_id, &root).ok_or("dev branch changed")?;
-            let refs = tips(&root, &dev)?;
-            let (cats, issues) = catalogs_with_issues(Some(&git), &root, &dev, db);
-            if !issues.is_empty() {
-                return Err(issues.join("; "));
+            let snapshot = &catalogs[&c.repo_id];
+            if root != snapshot.root || dev != snapshot.dev {
+                return Err("owner checkout or branch changed after scan".into());
             }
-            slot.insert((root, dev, refs, cats));
         }
-        let cats = &snapshots[&c.repo_id].3;
-        let u = cats
-            .proposals
-            .get(&rp::proposal_file_name(rule, &c.login))
-            .filter(|u| u.effective_shas.contains(&c.rev))
-            .filter(|u| u.proposal.status == proposal_status::OPEN)
-            .filter(|u| {
-                !cats.decisions.entries.values().any(|(_, d)| {
-                    d.rule == rule
-                        && ss::logins_equal(&d.login, &c.login)
-                        && u.effective_shas.contains(&d.decided_rev)
-                })
-            })
-            .ok_or(ERR_PROPOSAL_CHANGED)?;
         let receipt = RuleDecisionFile {
             format: 1,
             action: decision_action::ACCEPT.to_string(),
@@ -1268,7 +1268,7 @@ fn prepare_auto_group(
             decided_by: decided_by.clone(),
             decided_at: now.clone(),
             decided_rev: c.rev.clone(),
-            seq: u.proposal.seq,
+            seq: c.seq,
         };
         intents.push(RuleAcceptance {
             repo_id: c.repo_id,
@@ -1288,8 +1288,10 @@ fn prepare_auto_group(
         });
     }
     let prepared = db.prepare_auto_acceptances(&intents, || {
-        for (root, dev, refs, _) in snapshots.values() {
-            if tips(root, dev)? != *refs {
+        // A new proposal in a manual repo invalidates the competition
+        // verdict just as a changed revision in the auto repo does.
+        for catalog in catalogs.values() {
+            if tips(&catalog.root, &catalog.dev)? != catalog.tips {
                 return Ok(false);
             }
         }

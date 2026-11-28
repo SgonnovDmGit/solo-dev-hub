@@ -7948,6 +7948,7 @@ pub(crate) fn union_decisions<'a>(
 /// input every reader and writer of the channel shares (D9).
 #[derive(Debug, Default)]
 pub(crate) struct ProposalCatalogs {
+    pub tips: (Option<String>, Option<String>),
     /// `(proposals, decisions)` at `refs/heads/<dev>` — empty when absent.
     pub local: (ProposalMap, DecisionMap),
     /// Same at `refs/remotes/origin/<dev>` — read only when asked (a sync
@@ -7981,11 +7982,13 @@ pub(crate) fn proposal_catalogs(
         out.local = read_proposal_catalogs(git, root, tip, known, issues);
         out.any = true;
     }
+    out.tips.0 = local_tip.clone();
     if read_origin {
         let origin_rev = remote_ref(dev_branch);
         match git_sync::rev_parse(git, root, &origin_rev) {
             Ok(Some(tip)) if Some(&tip) == local_tip.as_ref() => {
                 out.origin = out.local.clone();
+                out.tips.1 = Some(tip);
             }
             Ok(Some(tip)) => {
                 // Origin issues are decision-relevant too: the union reads origin
@@ -7994,6 +7997,7 @@ pub(crate) fn proposal_catalogs(
                 // carry the same malformed bytes.
                 let mut origin_issues = Vec::new();
                 out.origin = read_proposal_catalogs(git, root, &tip, known, &mut origin_issues);
+                out.tips.1 = Some(tip);
                 for issue in origin_issues {
                     if !issues.contains(&issue) {
                         issues.push(issue);
@@ -18036,6 +18040,7 @@ mod tests {
         fx.make_participant();
         seed_rule(&fx.main_db);
         seed_rule(&fx.helper_db);
+        propose(&fx, "FIRST DRAFT");
         propose(&fx, "PROPOSED");
         fx.sync_helper();
         fx.sync_main();
