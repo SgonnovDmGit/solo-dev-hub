@@ -234,15 +234,31 @@ pub fn sweep_repo_rule_channel(
 
 /// The startup sweep: every repo that takes part in shared mode in any
 /// way — its unfinished work resumes, its owed receipts retry.
-pub fn sweep_rule_channels_at_startup(db: &AppDb) {
+pub fn sweep_rule_channels_at_startup(db: &AppDb, report: &mut crate::models::RulesRefresh) {
     let Some(git) = crate::git_ops::cached_git() else {
         return;
     };
     let claude = dirs::home_dir().map(|h| h.join(".claude"));
-    for st in db.list_shared_states().unwrap_or_default() {
+    let states = match db.list_shared_states() {
+        Ok(states) => states,
+        Err(e) => {
+            report
+                .errors
+                .push(crate::models::SyncIssue::lookup(crate::models::lookup::REPOS, "").detail(e));
+            return;
+        }
+    };
+    for st in states {
         let r = sweep_repo_rule_channel(db, Some(&git), st.repo_id, claude.as_deref());
         for i in r.issues {
-            eprintln!("[startup] rule-proposal sweep, repo {}: {}", st.repo_id, i);
+            report.errors.push(
+                crate::models::SyncIssue::new(
+                    crate::models::SyncIssueCode::RuleFailed,
+                    format!("repo {}", st.repo_id),
+                )
+                .target(".sdh/rule-decisions/")
+                .detail(i),
+            );
         }
     }
 }
@@ -433,7 +449,7 @@ pub(crate) fn list_owner_proposals(
 /// The proposals of one shared repo — the owner's read comes off the local
 /// dev tip, the contributor's off its own rows; either way the sweeps ran
 /// first so the answer is the freshest the machine could reach.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_rule_proposals(
     db: State<AppDb>,
     repo_id: i64,
@@ -451,7 +467,7 @@ pub fn list_rule_proposals(
 
 /// Owner: the decision pipeline rows for the repo — the sweeps run first
 /// so unfinished rows resume before they are shown.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_rule_acceptances(
     db: State<AppDb>,
     repo_id: i64,

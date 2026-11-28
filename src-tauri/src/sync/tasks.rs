@@ -72,7 +72,16 @@ struct CoreOpts<'a> {
 /// with counts of imported rows and emitted events.
 pub fn sync_tasks_for_repo(db: &AppDb, repo_id: i64) -> Result<SyncTasksReport, String> {
     let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
+    let active = super::shared::chronology_for_mirror(db, &repo);
+    sync_tasks_for_snapshot(db, &repo, active)
+}
 
+pub(crate) fn sync_tasks_for_snapshot(
+    db: &AppDb,
+    repo: &crate::models::Repository,
+    active: bool,
+) -> Result<SyncTasksReport, String> {
+    let repo_id = repo.id;
     let local_path = match repo.local_path.clone() {
         Some(p) => p,
         None => {
@@ -88,9 +97,6 @@ pub fn sync_tasks_for_repo(db: &AppDb, repo_id: i64) -> Result<SyncTasksReport, 
     // Pre-activation ledgers are written so their honest timestamps accumulate,
     // but they are inert for MD↔DB resolution until the protocol reaches dev.
     // No git binary or no readable protocol means inactive here.
-    let active = crate::git_ops::cached_git()
-        .map(|git| crate::sync::shared::chronology_active_for_repo(&git, Path::new(&local_path)))
-        .unwrap_or(false);
     sync_tasks_for_repo_in_checkout(db, repo_id, &local_path, active)
 }
 

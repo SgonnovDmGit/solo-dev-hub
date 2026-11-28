@@ -1303,16 +1303,6 @@ pub(crate) fn untrack_rule_markers(db: &AppDb, report: &mut RulesRefresh) {
         if !crate::git_ops::is_git_repo(base) {
             continue;
         }
-        match marker_sweep_safe(&git, base) {
-            // A recognized unsafe state waits for a safer pass, silently by
-            // design; a state that cannot be read is reported, never skipped.
-            Ok(true) => {}
-            Ok(false) => continue,
-            Err(e) => {
-                sweep_failed(report, repo, e);
-                continue;
-            }
-        }
         let tracked = match crate::git_ops::list_tracked_files(
             &git,
             base,
@@ -1326,6 +1316,16 @@ pub(crate) fn untrack_rule_markers(db: &AppDb, report: &mut RulesRefresh) {
         };
         if tracked.is_empty() {
             continue;
+        }
+        // Listing is read-only. Inspect worktree/index safety only when
+        // there is actually something to stage, immediately before the write.
+        match marker_sweep_safe(&git, base) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => {
+                sweep_failed(report, repo, e);
+                continue;
+            }
         }
         match crate::git_ops::untrack_files(&git, base, &tracked) {
             Ok(r) if r.errors.is_empty() => {}

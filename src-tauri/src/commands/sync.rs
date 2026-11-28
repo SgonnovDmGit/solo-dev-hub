@@ -1288,11 +1288,13 @@ pub fn set_autocommit_branch(
 
 // ── v0.20.0: Task sync commands ───────────────────────────────────────────────
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn sync_tasks_for_repo_cmd(
     db: State<AppDb>,
     repo_id: i64,
 ) -> Result<crate::sync::SyncTasksReport, String> {
+    let guard = sync::shared::specs_policy_guard(repo_id);
+    let _lock = guard.lock().unwrap();
     let result = crate::sync::sync_tasks_for_repo(&db, repo_id)?;
     if result.events_emitted > 0 || result.imported > 0 {
         let _ = db.insert_sync_event(

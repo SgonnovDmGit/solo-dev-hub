@@ -228,6 +228,17 @@ pub fn migrate_bugs_for_repo(db: &AppDb, repo_id: i64) -> Result<MigrationReport
 ///   - MD file absent → all DB rows with `status != 'confirmed'` appear to
 ///     have been "deleted"; regen recreates the MD from DB state (self-heals).
 pub fn reconcile_bugs_for_repo(db: &AppDb, repo_id: i64) -> Result<(), String> {
+    let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
+    let active = super::shared::chronology_for_mirror(db, &repo);
+    reconcile_bugs_for_snapshot(db, &repo, active)
+}
+
+pub(crate) fn reconcile_bugs_for_snapshot(
+    db: &AppDb,
+    repo: &crate::models::Repository,
+    active: bool,
+) -> Result<(), String> {
+    let repo_id = repo.id;
     if db
         .get_bugs_migrated_at(repo_id)
         .map_err(|e| e.to_string())?
@@ -239,7 +250,6 @@ pub fn reconcile_bugs_for_repo(db: &AppDb, repo_id: i64) -> Result<(), String> {
         ));
     }
 
-    let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
     let Some(ref local_path) = repo.local_path else {
         return Ok(());
     };
@@ -247,9 +257,6 @@ pub fn reconcile_bugs_for_repo(db: &AppDb, repo_id: i64) -> Result<(), String> {
     // Ledger tombstones are written before activation but stay inert for the
     // database until the protocol reaches dev. No git binary or no readable
     // protocol means inactive here.
-    let active = crate::git_ops::cached_git()
-        .map(|git| crate::sync::shared::chronology_active_for_repo(&git, Path::new(local_path)))
-        .unwrap_or(false);
     reconcile_bugs_in_checkout(db, repo_id, local_path, active)
 }
 

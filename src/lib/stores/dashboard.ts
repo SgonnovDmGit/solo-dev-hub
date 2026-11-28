@@ -5,7 +5,9 @@ import type {
   DashboardFilter,
   DashboardData,
 } from '$lib/types';
-import { readDashboard } from '$lib/api/tauri-commands';
+import { readDashboard, reconcileAllProjects } from '$lib/api/tauri-commands';
+import { t } from '$lib/i18n';
+import { toastSyncIssues } from '$lib/utils/sync-issues';
 import { addToast } from './ui';
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
@@ -129,10 +131,14 @@ export const currentPeriod = writable<Period>(resolvePeriod('week'));
 export const selectedProjectIds = writable<number[] | null>(null);  // null = all
 export const dashboardData = writable<DashboardData | null>(null);
 export const dashboardLoading = writable<boolean>(false);
+export const reconcileProgress = writable<[number, number] | 'waiting' | null>(null);
+let inFlight: Promise<void> | null = null;
+let readGeneration = 0;
 
 // ── Actions ─────────────────────────────────────────────────────────────────
 
 export async function loadDashboard(): Promise<void> {
+  const generation = ++readGeneration;
   const preset = get(currentPreset);
   const period = get(currentPeriod);
   const compare = resolveComparePeriod(preset, period);
@@ -147,13 +153,42 @@ export async function loadDashboard(): Promise<void> {
   dashboardLoading.set(true);
   try {
     const data = await readDashboard(filter);
-    dashboardData.set(data);
+    if (generation === readGeneration) dashboardData.set(data);
   } catch (err) {
-    addToast(`Dashboard error: ${String(err)}`, 'error');
-    dashboardData.set(null);
+    if (generation === readGeneration) addToast(`Dashboard error: ${String(err)}`, 'error');
   } finally {
-    dashboardLoading.set(false);
+    if (generation === readGeneration) dashboardLoading.set(false);
   }
+}
+
+/** The job outlives the mounted screen: navigation joins it rather than
+ * launching another portfolio walk or reporting the same errors twice. */
+export function refreshDashboard(): Promise<void> {
+  if (inFlight) return inFlight;
+  reconcileProgress.set('waiting');
+  const snapshot = get(dashboardData) ? Promise.resolve() : loadDashboard();
+  let acceptingProgress = true;
+  inFlight = (async () => {
+    try {
+      const report = await reconcileAllProjects(counts => {
+        if (acceptingProgress) reconcileProgress.set(counts);
+      });
+      if (report.errors.length) {
+        const header = t('sync.errors').replace('{0}', String(report.errors.length));
+        toastSyncIssues(`${header}\n{0}`, report.errors, 'warning');
+      }
+    } catch (e) {
+      addToast(String(e), 'error');
+    } finally {
+      acceptingProgress = false;
+    }
+    await snapshot;
+    await loadDashboard();
+  })().finally(() => {
+    inFlight = null;
+    reconcileProgress.set(null);
+  });
+  return inFlight;
 }
 
 export async function setPreset(preset: PeriodPreset): Promise<void> {

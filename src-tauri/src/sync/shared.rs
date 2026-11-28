@@ -1316,9 +1316,6 @@ fn clock_verdict_for_adopt(git: &GitBinary, root: &Path, remote: &str, path: &st
     use crate::sync::edit_clocks::{
         ledger_file_name, value_hash, ClockLedger, CLOCKS_DIR, FILE_KEY,
     };
-    if !protocol_active_in(git, root, &["HEAD", remote]) {
-        return None;
-    }
     let clock_rel = format!("{}/{}", CLOCKS_DIR, ledger_file_name(path));
     let entry = read_worktree(root, &clock_rel)
         .and_then(|bytes| ClockLedger::parse(&bytes, &clock_rel).ok())
@@ -1892,10 +1889,29 @@ pub(crate) fn protocol_active_in(git: &GitBinary, root: &Path, revs: &[&str]) ->
 /// enough because the flag propagates through the ordinary shared transport.
 /// Absent, unreadable, or corrupt protocol data is inactive here; corruption
 /// diagnostics belong to the sync-resolution slice, not to these consumers.
-pub(crate) fn chronology_active_for_repo(git: &GitBinary, root: &Path) -> bool {
-    let local_dev = local_ref("dev");
-    let remote_dev = remote_ref("dev");
-    protocol_active_in(git, root, &[&local_dev, &remote_dev])
+pub(crate) fn chronology_for_mirror(db: &AppDb, repo: &Repository) -> bool {
+    let Some(root) = repo.local_path.as_deref().map(Path::new) else {
+        return false;
+    };
+    // With no worktree ledger the MD mirrors have no stamps to consume.
+    // Do not use this shortcut for discovery, activation or ref-based merges.
+    if matches!(
+        root.join(crate::sync::edit_clocks::CLOCKS_DIR).try_exists(),
+        Ok(false)
+    ) {
+        return false;
+    }
+    let dev = ss::read_shared_import(db, repo.id)
+        .pinned_dev_branch
+        .or_else(|| {
+            db.get_shared_state(repo.id)
+                .ok()
+                .filter(|s| s.shared_mode && s.shared_role.as_deref() == Some("main"))
+                .and_then(|_| own_branch_of(db, repo.id))
+        })
+        .unwrap_or_else(|| "dev".to_string());
+    crate::git_ops::cached_git()
+        .is_some_and(|git| protocol_active_in(&git, root, &[&local_ref(&dev), &remote_ref(&dev)]))
 }
 
 /// The union ledger one shared file resolves against: both sides' copies
@@ -4646,76 +4662,88 @@ pub(crate) fn read_proposal_catalogs(
         rp::RULE_PROPOSALS_REL_DIR.to_string(),
         rp::RULE_DECISIONS_REL_DIR.to_string(),
     ];
-    let tree = match ls_tree_with_modes(git, root, rev, &dirs) {
+    // List immutable object ids AND sizes. Checking the bound before passing
+    // an id to cat-file keeps a large artifact out of the batch's stdout.
+    let tree = match git_bytes(git, root, &["ls-tree", "-r", "-l", "-z", rev], &dirs) {
         Ok(t) => t,
         Err(e) => {
             issues.push(format!("{}: {}", dirs[0], e));
             return (proposals, decisions);
         }
     };
-    let mut proposal_count = 0usize;
-    let mut decision_count = 0usize;
-    for (path, (mode, sha)) in &tree {
-        if mode == "120000" {
-            issues.push(format!("{}: symlink, skipped", path));
-            continue;
-        }
-        let Some(file_name) = path.rsplit('/').next() else {
+    let mut counts = [0usize; 2];
+    let mut files = Vec::new();
+    for record in split_nul(&tree) {
+        let Some((meta, path)) = record.split_once('\t') else {
+            issues.push(format!("{rev}: invalid catalog tree record"));
             continue;
         };
-        let is_proposal = path.starts_with(&format!("{}/", rp::RULE_PROPOSALS_REL_DIR));
-        let is_decision = path.starts_with(&format!("{}/", rp::RULE_DECISIONS_REL_DIR));
-        if !is_proposal && !is_decision {
+        let Some(index) = dirs.iter().position(|dir| Path::new(path).starts_with(dir)) else {
+            continue;
+        };
+        let cap = [rp::MAX_PROPOSAL_FILES, rp::MAX_DECISION_FILES][index];
+        counts[index] += 1;
+        if counts[index] > cap {
+            if counts[index] == cap + 1 {
+                issues.push(format!("{}: over the {}-file cap", dirs[index], cap));
+            }
             continue;
         }
-        if is_proposal && proposal_count >= rp::MAX_PROPOSAL_FILES {
-            issues.push(format!(
-                "{}: over the {}-file cap",
-                rp::RULE_PROPOSALS_REL_DIR,
-                rp::MAX_PROPOSAL_FILES
-            ));
-            break;
-        }
-        if is_decision && decision_count >= rp::MAX_DECISION_FILES {
-            issues.push(format!(
-                "{}: over the {}-file cap",
-                rp::RULE_DECISIONS_REL_DIR,
-                rp::MAX_DECISION_FILES
-            ));
-            break;
-        }
-        let bytes = match git_sync::show_file_capped(git, root, rev, path, rp::MAX_ARTIFACT_BYTES) {
-            Ok(Some(b)) => b,
-            Ok(None) => {
-                issues.push(format!("{}: unreadable or oversized", path));
-                continue;
-            }
-            Err(e) => {
-                issues.push(format!("{}: {}", path, e));
-                continue;
-            }
-        };
-        if is_proposal {
-            proposal_count += 1;
-            match serde_json::from_slice::<RuleProposalFile>(&bytes)
-                .map_err(|e| format!("{}: invalid JSON: {}", path, e))
-                .and_then(|p| rp::validate_proposal_file(file_name, &p, known).map(|()| p))
-            {
-                Ok(p) => {
-                    proposals.insert(file_name.to_string(), (sha.clone(), p));
-                }
-                Err(e) => issues.push(e),
+        let mut fields = meta.split_ascii_whitespace();
+        let (mode, kind, sha, size) = (fields.next(), fields.next(), fields.next(), fields.next());
+        if mode == Some("120000") {
+            issues.push(format!("{path}: symlink, skipped"));
+        } else if let (Some("blob"), Some(sha), Some(size)) =
+            (kind, sha, size.and_then(|s| s.parse::<u64>().ok()))
+        {
+            if size <= rp::MAX_ARTIFACT_BYTES {
+                files.push((path.to_owned(), sha.to_owned(), index == 0));
+            } else {
+                issues.push(format!(
+                    "{path}: blob is too large ({size} bytes, limit {})",
+                    rp::MAX_ARTIFACT_BYTES
+                ));
             }
         } else {
-            decision_count += 1;
-            match serde_json::from_slice::<crate::models::RuleDecisionFile>(&bytes)
-                .map_err(|e| format!("{}: invalid JSON: {}", path, e))
-                .and_then(|d| rp::validate_decision_file(file_name, &d, known).map(|()| d))
-            {
-                Ok(d) => {
-                    decisions.insert(file_name.to_string(), (sha.clone(), d));
+            issues.push(format!("{path}: unreadable catalog entry"));
+        }
+    }
+    // At most 2 MiB of blob payload per subprocess, independent of catalog size.
+    for batch in files.chunks(32) {
+        let ids: Vec<_> = batch.iter().map(|(_, sha, _)| sha.as_str()).collect();
+        let blobs = match cat_blobs(git, root, &ids) {
+            Ok(blobs) => blobs,
+            Err(e) => {
+                issues.push(format!("{rev}: catalog batch read: {e}"));
+                continue;
+            }
+        };
+        for (path, sha, is_proposal) in batch {
+            let Some(bytes) = blobs.get(sha) else {
+                issues.push(format!("{path}: unreadable catalog blob"));
+                continue;
+            };
+            let file_name = path.rsplit('/').next().unwrap_or(path);
+            if *is_proposal {
+                match serde_json::from_slice::<RuleProposalFile>(bytes)
+                    .map_err(|e| format!("{}: invalid JSON: {}", path, e))
+                    .and_then(|p| rp::validate_proposal_file(file_name, &p, known).map(|()| p))
+                {
+                    Ok(p) => {
+                        proposals.insert(file_name.to_string(), (sha.clone(), p));
+                    }
+                    Err(e) => issues.push(e),
                 }
-                Err(e) => issues.push(e),
+            } else {
+                match serde_json::from_slice::<crate::models::RuleDecisionFile>(bytes)
+                    .map_err(|e| format!("{}: invalid JSON: {}", path, e))
+                    .and_then(|d| rp::validate_decision_file(file_name, &d, known).map(|()| d))
+                {
+                    Ok(d) => {
+                        decisions.insert(file_name.to_string(), (sha.clone(), d));
+                    }
+                    Err(e) => issues.push(e),
+                }
             }
         }
     }
@@ -5541,14 +5569,21 @@ fn adopt_remote_re_adds(
     merge_base: Option<&str>,
     pathspec: &[String],
 ) -> Result<(), String> {
+    let mut active = None;
     for path in ls_tree(git, root, remote, pathspec)?
         .into_keys()
         .filter(|p| !is_excluded_file(p))
     {
+        // An existing tree or gitlink also owns this path, not only a blob.
         if git_sync::blob_sha_at(git, root, "HEAD", &path)?.is_some() {
             continue;
         }
-        let touched = match clock_verdict_for_adopt(git, root, remote, &path) {
+        let clocked =
+            *active.get_or_insert_with(|| protocol_active_in(git, root, &["HEAD", remote]));
+        let touched = match clocked
+            .then(|| clock_verdict_for_adopt(git, root, remote, &path))
+            .flatten()
+        {
             // The clock verdict is unconditional post-activation (T-000274).
             Some(adopt) => adopt,
             None => match merge_base {
@@ -6846,17 +6881,20 @@ pub(crate) fn proposal_catalogs(
 ) -> ProposalCatalogs {
     let mut out = ProposalCatalogs::default();
     let local_rev = local_ref(dev_branch);
-    match git_sync::rev_parse(git, root, &local_rev) {
-        Ok(Some(tip)) => {
-            out.local = read_proposal_catalogs(git, root, &tip, known, issues);
-            out.any = true;
-        }
-        Ok(None) => {}
-        Err(e) => issues.push(format!("{}: {}", local_rev, e)),
+    let local_tip = git_sync::rev_parse(git, root, &local_rev).unwrap_or_else(|e| {
+        issues.push(format!("{}: {}", local_rev, e));
+        None
+    });
+    if let Some(tip) = local_tip.as_deref() {
+        out.local = read_proposal_catalogs(git, root, tip, known, issues);
+        out.any = true;
     }
     if read_origin {
         let origin_rev = remote_ref(dev_branch);
         match git_sync::rev_parse(git, root, &origin_rev) {
+            Ok(Some(tip)) if Some(&tip) == local_tip.as_ref() => {
+                out.origin = out.local.clone();
+            }
             Ok(Some(tip)) => {
                 // Origin issues are decision-relevant too: the union reads origin
                 // proposals, so a skipped artifact there can hide a competitor.
@@ -16977,6 +17015,48 @@ mod tests {
     }
 
     const HELD: &str = "docs/sdh_skills/sdh-alpha.md";
+
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
+    #[test]
+    fn catalog_batch_keeps_the_next_chunk_and_reports_bad_neighbors() {
+        let (dir, _db) = proposal_repo();
+        let d = dir.path();
+        for i in 0..40 {
+            let login = format!("helper{i}");
+            write(
+                d,
+                &format!(".sdh/rule-proposals/sdh-alpha.{login}.json"),
+                &proposal_json(&login, "sdh-alpha", "open"),
+            );
+        }
+        write(d, ".sdh/rule-proposals/sdh-alpha.bad.json", "invalid");
+        write(
+            d,
+            ".sdh/rule-proposals/sdh-alpha.big.json",
+            &"x".repeat(rp::MAX_ARTIFACT_BYTES as usize + 1),
+        );
+        g(d, &["add", ".sdh"]);
+        g(d, &["commit", "-qm", "catalog"]);
+        g(d, &["update-ref", "refs/remotes/origin/dev", "HEAD"]);
+        let mut issues = Vec::new();
+        let cats = proposal_catalogs(
+            &gb(),
+            d,
+            "dev",
+            &|rule| rule == "sdh-alpha",
+            &mut issues,
+            true,
+        );
+        assert_eq!(cats.local.0.len(), 40);
+        assert_eq!(cats.origin.0, cats.local.0);
+        assert_eq!(issues.len(), 2, "{issues:?}");
+        assert!(issues
+            .iter()
+            .any(|e| e.contains("bad.json") && e.contains("invalid JSON")));
+        assert!(issues
+            .iter()
+            .any(|e| e.contains("big.json") && e.contains("too large")));
+    }
 
     #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
     #[test]

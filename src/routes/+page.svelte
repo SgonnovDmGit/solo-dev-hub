@@ -67,7 +67,7 @@
         toastSyncIssues(t('toast.rulesStartupErrors'), report.errors, 'warning');
       }
     } catch (e) {
-      console.warn('startup rules report unavailable', e);
+      addToast(tf('toast.rulesStartupErrors', String(e)), 'warning');
     }
   }
 
