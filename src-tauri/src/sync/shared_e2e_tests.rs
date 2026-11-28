@@ -32,7 +32,7 @@
 // of the real driver code runs, only the executable differs. The product's
 // registration of the driver is left untouched (it still writes its own value).
 
-use super::project_sync::run_project_sync_in;
+use super::project_sync::{run_project_sync_in, run_project_sync_with_activation};
 use super::shared::test_support::*;
 use super::shared::*;
 use super::shared_structure as ss;
@@ -385,6 +385,7 @@ fn merge_installs_the_clocked_tree_when_the_remote_bytes_equal_base() {
 
 struct World {
     fx: TwoInstalls,
+    auto_activate: bool,
     owner_home: TempDir,
     helper_home: TempDir,
     /// A project of the helper that has nothing to do with the shared repo:
@@ -441,6 +442,7 @@ impl World {
         let master0 = fx.remote_rev("master").unwrap();
         let w = World {
             fx,
+            auto_activate: true,
             owner_home: TempDir::new().unwrap(),
             helper_home: TempDir::new().unwrap(),
             scratch,
@@ -456,10 +458,11 @@ impl World {
 
     /// The owner presses sync on the project.
     fn sync_owner(&self) -> SyncResult {
-        let r = run_project_sync_in(
+        let r = run_project_sync_with_activation(
             &self.fx.main_db,
             self.fx.project_id,
             Some(self.owner_home.path().to_path_buf()),
+            self.auto_activate,
         )
         .unwrap();
         arm_driver(&self.fx.main_dir);
@@ -478,10 +481,11 @@ impl World {
             .unwrap()
             .project_id
             .unwrap_or(self.scratch);
-        let r = run_project_sync_in(
+        let r = run_project_sync_with_activation(
             &self.fx.helper_db,
             project,
             Some(self.helper_home.path().to_path_buf()),
+            self.auto_activate,
         )
         .unwrap();
         arm_driver(&self.fx.helper_dir);
@@ -1256,9 +1260,11 @@ fn v4_different_tasks_of_one_todo_are_both_kept_everywhere() {
 #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
 #[test]
 fn v5_the_same_task_changed_on_both_sides_ends_with_the_further_status() {
-    let w = World::new();
+    let mut w = World::new();
+    w.auto_activate = false; // The further-status rule is pre-chronology only.
     let fx = &w.fx;
     w.shared_tasks();
+    assert!(fx.remote_file("dev", ".sdh/protocol.json").is_none());
 
     edit_line(&fx.main_dir, "docs/todo.md", "T-000002", |l| {
         l.replace("| open |", "| in-progress |")

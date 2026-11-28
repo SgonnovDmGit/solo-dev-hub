@@ -8,6 +8,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 - Shared repositories enable UTC chronology automatically after a successful fresh owner sync once all published versions meet the existing gate (T-000288).
 
 ### Fixed
+- Successive local edits to the same value within one second keep the newest edit or deletion. When the working tree defers a merge, shared edits can still publish on the fetched tip without overwriting either history (T-000276, T-000290).
+- Once the clock-path gate opens, contributors use the same journal layout as the owner. Disabling shared mode removes the protocol and tracked edit clocks along with the other shared metadata (T-000283).
 - The Dashboard remains usable during the first portfolio sync. Rule delivery and repository reconciliation run in order in the background (T-000289).
 - Shared sync fast-forwards clean linked worktrees and merges verified transport-only histories without publishing personal commits. It asks for a manual merge only when it confirms a conflict (T-000290).
 - Announcement acknowledgments still travel through Git, but their validity depends on the reader and the announcement revision, not the file's edit clock (T-000278).

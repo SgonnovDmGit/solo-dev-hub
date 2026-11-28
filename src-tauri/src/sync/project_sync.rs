@@ -1630,13 +1630,14 @@ fn finish_shared(
     git: Option<&crate::git_ops::GitBinary>,
     shared: sync::shared::SharedSync,
     c: &mut SyncCounters,
+    auto_activate: bool,
 ) {
     for check in &shared.admin_checks {
         if !c.admin_checks.contains(check) {
             c.admin_checks.push(check.clone());
         }
     }
-    let out = shared.finish_with_activation(db, git);
+    let out = shared.finish_with_activation(db, git, auto_activate);
     c.extend(out.issues);
     for name in out.committed {
         if !c.committed.contains(&name) {
@@ -1677,7 +1678,7 @@ pub(crate) fn probe_shared_repos_in(
     }
     projects.sort_unstable();
     let mut c = SyncCounters::new();
-    finish_shared(db, git.as_ref(), shared, &mut c);
+    finish_shared(db, git.as_ref(), shared, &mut c, true);
     let mut merged = c.into_result();
     for pid in projects {
         // One project failing must not drop the probe's outcome or the others.
@@ -1737,6 +1738,15 @@ pub(crate) fn run_project_sync_in(
     db: &AppDb,
     project_id: i64,
     home: Option<PathBuf>,
+) -> Result<SyncResult, String> {
+    run_project_sync_with_activation(db, project_id, home, true)
+}
+
+pub(super) fn run_project_sync_with_activation(
+    db: &AppDb,
+    project_id: i64,
+    home: Option<PathBuf>,
+    auto_activate: bool,
 ) -> Result<SyncResult, String> {
     // F-000044 / T-000220: phase A of the shared repos (portfolio-wide) runs
     // first: it settles each shared repo's role -- and so which project it
@@ -1867,7 +1877,7 @@ pub(crate) fn run_project_sync_in(
             // B-001: guard — do not silently recreate a moved/deleted server folder.
             if sync::ensure_root_exists(srv_base).is_err() {
                 c.push(root_missing(srv));
-                finish_shared(db, git.as_ref(), shared, &mut c);
+                finish_shared(db, git.as_ref(), shared, &mut c, auto_activate);
                 return Ok(c.into_result());
             }
 
@@ -1911,7 +1921,7 @@ pub(crate) fn run_project_sync_in(
     // F-000044: shared repos (phase A took them over) are committed and pushed
     // by `shared`, not by this block.
     let handled = shared.handled.clone();
-    finish_shared(db, git.as_ref(), shared, &mut c);
+    finish_shared(db, git.as_ref(), shared, &mut c, auto_activate);
     if let Some(git) = git {
         autocommit_portfolio_repos(db, &git, &handled, &mut c);
     }

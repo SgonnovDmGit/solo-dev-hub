@@ -1340,21 +1340,28 @@ fn stamp_worktree_with_layout(
                 &ledger,
                 now,
             )?;
-            let changed = if let Some(kind) = kind {
+            let mut edits = ClockLedger::new(&rel);
+            if let Some(kind) = kind {
                 let old = normalize(old.unwrap_or_default());
                 let new = normalize(new.unwrap_or_default());
                 let old = std::str::from_utf8(&old).map_err(|e| format!("{rel}: {e}"))?;
                 let new = std::str::from_utf8(&new).map_err(|e| format!("{rel}: {e}"))?;
-                crate::sync::clock_stamp::stamp_file_delta(kind, old, new, &mut ledger, now, &src)
+                crate::sync::clock_stamp::stamp_file_delta(kind, old, new, &mut edits, now, &src);
             } else {
                 crate::sync::clock_stamp::stamp_whole_file_change(
                     old.as_deref(),
                     new.as_deref(),
-                    &mut ledger,
+                    &mut edits,
                     now,
                     &src,
-                )
-            };
+                );
+            }
+            let changed = crate::sync::clock_stamp::apply_worktree_edits(
+                &mut ledger,
+                parent.as_ref(),
+                edits,
+                now,
+            )?;
             if changed
                 || (active && parent.is_none() && new_present)
                 || (use_encoded.is_some() && wt_clock.is_none() && parent.is_some())
@@ -4547,7 +4554,7 @@ fn remove_sdh_from_checked_out(
         return Ok(false);
     }
     let (_, body) = commit_message(login);
-    remove_sdh_files(root);
+    remove_sdh_files(root, &tracked);
     let paths: Vec<PathBuf> = tracked.iter().map(PathBuf::from).collect();
     match commit_paths(
         git,
@@ -6663,8 +6670,9 @@ impl SharedSync {
         self,
         db: &AppDb,
         git: Option<&GitBinary>,
+        auto_activate: bool,
     ) -> SharedOutcome {
-        self.finish_inner(db, git, true, None)
+        self.finish_inner(db, git, auto_activate, None)
     }
 
     fn finish_inner(
@@ -7392,12 +7400,14 @@ fn phase_b_repo(db: &AppDb, git: &GitBinary, pass: &mut RepoPass) {
     // derive each branch's held set from the snapshot instead.
     let dev_branch = pass.structure.as_ref().map(|s| s.main.dev_branch.clone());
     let migrate_clocks = pass.net_ok
-        && pass.owner_protocol.is_some()
         && pass.structure.as_ref().is_some_and(|s| {
             git_sync::rev_parse(git, &root, &remote_ref(&s.main.dev_branch))
                 .ok()
                 .flatten()
-                .is_some_and(|tip| clock_migration_allowed(git, &root, &tip, s))
+                .is_some_and(|tip| {
+                    pass.protocol_by_tip.get(&tip).is_some_and(Option::is_some)
+                        && clock_migration_allowed(git, &root, &tip, s)
+                })
         });
     let catalogs = dev_branch
         .as_deref()
@@ -7801,7 +7811,23 @@ fn push_recipients(
                 continue;
             }
         };
-        if !ours || pass.detached_only.contains(&b.to_ascii_lowercase()) {
+        // Phase A can defer a safe merge while the checkout is dirty.
+        // Phase B may publish its edits, but not the still-divergent ref.
+        let fast_forward = match remote.as_deref() {
+            None => true,
+            Some(tip) => match git_sync::is_ancestor(git, &root, tip, &local) {
+                Ok(ff) => ff,
+                Err(e) => {
+                    pass.issue(
+                        repo_issue(Code::AutocommitFailed, &pass.repo)
+                            .target(&b)
+                            .detail(e),
+                    );
+                    continue;
+                }
+            },
+        };
+        if !ours || !fast_forward || pass.detached_only.contains(&b.to_ascii_lowercase()) {
             if let Some(remote) = remote.as_deref() {
                 // T-000256: republish the shared paths on the remote tip.
                 // `remote` absent (a never-pushed branch) defers silently —
@@ -8777,8 +8803,7 @@ pub(super) fn ls_files_tracked(
     )?))
 }
 
-/// Every `.sdh/` path a disable removes: the structure, the join-request
-/// queue and the T-000241 proposal channel's two catalogs.
+/// Managed `.sdh/` paths removed by disable, including the chronology pair.
 fn sdh_tracked_paths() -> Vec<String> {
     vec![
         STRUCTURE_REL_PATH.to_string(),
@@ -8786,11 +8811,41 @@ fn sdh_tracked_paths() -> Vec<String> {
         rp::RULE_PROPOSALS_REL_DIR.to_string(),
         rp::RULE_DECISIONS_REL_DIR.to_string(),
         APP_VERSIONS_REL_DIR.to_string(),
+        PROTOCOL_PATH.to_string(),
+        crate::sync::edit_clocks::CLOCKS_DIR.to_string(),
     ]
 }
 
-fn remove_sdh_files(root: &Path) {
+fn remove_sdh_files(root: &Path, tracked: &[String]) {
+    use crate::sync::edit_clocks::CLOCKS_DIR;
     let _ = std::fs::remove_file(root.join(STRUCTURE_REL_PATH));
+    let _ = std::fs::remove_file(root.join(PROTOCOL_PATH));
+    let clocks = root.join(CLOCKS_DIR);
+    let mut dirs = BTreeSet::new();
+    let prefix = format!("{CLOCKS_DIR}/");
+    for rel in tracked.iter().filter(|p| p.starts_with(&prefix)) {
+        let file = root.join(rel);
+        let parents = file
+            .ancestors()
+            .skip(1)
+            .take_while(|p| *p != root)
+            .collect::<Vec<_>>();
+        if parents
+            .iter()
+            .all(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()))
+        {
+            let _ = std::fs::remove_file(&file);
+            dirs.extend(
+                parents
+                    .into_iter()
+                    .filter(|p| p.starts_with(&clocks))
+                    .map(Path::to_owned),
+            );
+        }
+    }
+    for dir in dirs.iter().rev() {
+        let _ = std::fs::remove_dir(dir);
+    }
     for dir in [
         REQUESTS_REL_DIR,
         rp::RULE_PROPOSALS_REL_DIR,
@@ -8869,14 +8924,14 @@ pub fn disable_shared_mode(
     let mut committed = false;
 
     if tracked.is_empty() {
-        remove_sdh_files(&root);
+        remove_sdh_files(&root, &tracked);
     } else {
         let dev = dev.clone().ok_or_else(|| {
             "no dev branch is set: cannot commit the removal of .sdh/".to_string()
         })?;
         let cur = current_branch(git, &root).ok().flatten();
         if cur.as_deref().is_some_and(|c| same_branch(c, &dev)) {
-            remove_sdh_files(&root);
+            remove_sdh_files(&root, &tracked);
             let paths: Vec<PathBuf> = tracked.iter().map(PathBuf::from).collect();
             match commit_paths(
                 git,
@@ -8934,7 +8989,7 @@ pub fn disable_shared_mode(
                 return Err("the dev branch moved meanwhile: try again".into());
             }
             committed = matches!(res, BranchCommit::Committed { .. });
-            remove_sdh_files(&root);
+            remove_sdh_files(&root, &tracked);
         }
     }
 
@@ -15993,7 +16048,7 @@ mod tests {
         assert!(
             diags
                 .iter()
-                .any(|d| d.contains("corrupt") && d.contains(CLOCK_REL)),
+                .any(|d| d.contains("parse clocks") && d.contains(CLOCK_REL) && d.contains("held")),
             "the freeze explains itself through the diagnostics: {:?}",
             diags
         );
@@ -16710,8 +16765,17 @@ mod tests {
         let dir_setup = |d: &Path| {
             write(d, REQ_REL, "the request body");
         };
-        let (present, _diags) = clocked_file_plumb(true, dir_setup);
+        let (present, _diags) = clocked_file_plumb(false, dir_setup);
         assert!(present, "a simple add publishes as before");
+    }
+
+    #[test]
+    fn an_unstamped_add_after_activation_is_held() {
+        let (present, diags) = clocked_file_plumb(true, |d| {
+            write(d, REQ_REL, "the request body");
+        });
+        assert!(!present);
+        assert!(diags.iter().any(|d| d.contains("missing edit clocks")));
     }
 
     #[test]
@@ -17090,9 +17154,9 @@ mod tests {
         for p in &mut stale.passes {
             p.fetched = false;
         }
-        stale.finish_with_activation(&fx.main_db, Some(&git));
+        stale.finish_with_activation(&fx.main_db, Some(&git), true);
         assert!(fx.remote_file("dev", PROTOCOL_PATH).is_none());
-        let out = pass().finish_with_activation(&fx.main_db, Some(&git));
+        let out = pass().finish_with_activation(&fx.main_db, Some(&git), true);
         assert!(fx.remote_file("dev", PROTOCOL_PATH).is_some(), "{out:?}");
         let activation = fx.remote_rev("dev").unwrap();
         let out = activate_chronology(&fx.main_db, &git, fx.main_repo).unwrap();
@@ -17636,7 +17700,22 @@ mod tests {
         g(d, &["add", "-A"]);
         g(d, &["commit", "-q", "-m", "base"]);
         g(d, &["checkout", "-q", "-b", "rtmp"]);
-        write(d, "docs/InOutBox/inbox/ms/B.md", "unrelated\n");
+        let rel = "docs/InOutBox/inbox/ms/B.md";
+        let bytes = "unrelated\n";
+        write(d, rel, bytes);
+        let mut ledger = crate::sync::edit_clocks::ClockLedger::new(rel);
+        crate::sync::clock_stamp::stamp_whole_file_change(
+            None,
+            Some(bytes.as_bytes()),
+            &mut ledger,
+            200,
+            "remote",
+        );
+        write(
+            d,
+            &crate::sync::edit_clocks::ledger_path(rel),
+            &ledger.serialize().unwrap(),
+        );
         g(d, &["add", "-A"]);
         g(d, &["commit", "-q", "-m", "remote work elsewhere"]);
         let remote = g(d, &["rev-parse", "HEAD"]);

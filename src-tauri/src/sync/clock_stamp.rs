@@ -64,6 +64,38 @@ fn entry(h: String, t: i64, src: &str, del: bool) -> ClockEntry {
     }
 }
 
+/// A local edit is causally later than the register it was made against.
+/// The wire clock still uses seconds, so order sequential edits to a key
+/// even when the wall clock has not ticked. Remote unions keep their LWW rule.
+pub(super) fn apply_worktree_edits(
+    ledger: &mut ClockLedger,
+    parent: Option<&ClockLedger>,
+    edits: ClockLedger,
+    now: i64,
+) -> Result<bool, String> {
+    let mut changed = false;
+    for (key, mut edit) in edits.entries {
+        let prior = parent.and_then(|l| l.get(&key));
+        let pending = ledger.get(&key);
+        if pending.is_some_and(|s| {
+            Some(s) != prior && s.h == edit.h && s.del == edit.del && !s.is_quarantined(now)
+        }) {
+            continue;
+        }
+        for stamp in prior.into_iter().chain(pending) {
+            if stamp.is_quarantined(now) {
+                return Err(format!("far-future stamp freezes {key}"));
+            }
+            edit.t = edit.t.max(stamp.t.saturating_add(1));
+        }
+        if edit.is_quarantined(now) {
+            return Err(format!("local clock cannot advance {key} safely"));
+        }
+        changed |= ledger.stamp(&key, edit);
+    }
+    Ok(changed)
+}
+
 /// Stamp everything that differs between `old` and `new` of one shared file.
 /// Returns whether any key changed. `now` is the commit's UTC seconds, `src`
 /// the commit sha (or the authoring marker pre-commit).
@@ -265,6 +297,24 @@ fn header_text<'a>(d: &'a Doc, key: &str) -> Option<&'a str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn consecutive_local_edits_in_the_same_second_supersede_the_committed_stamp() {
+        use crate::sync::edit_clocks::FILE_KEY;
+        let mut parent = ledger();
+        stamp_whole_file_change(None, Some(b"old"), &mut parent, 100, "z");
+        let mut edits = ledger();
+        stamp_whole_file_change(Some(b"old"), Some(b"new"), &mut edits, 100, "a");
+        let mut worktree = parent.clone();
+        assert!(apply_worktree_edits(&mut worktree, Some(&parent), edits.clone(), 100).unwrap());
+        assert_eq!(worktree.live_stamp(FILE_KEY, b"new", 100).unwrap().t, 101);
+        assert!(!apply_worktree_edits(&mut worktree, Some(&parent), edits, 100).unwrap());
+        let parent = worktree.clone();
+        let mut edits = ledger();
+        stamp_whole_file_change(Some(b"new"), None, &mut edits, 100, "a");
+        assert!(apply_worktree_edits(&mut worktree, Some(&parent), edits, 100).unwrap());
+        assert_eq!(worktree.tombstone(FILE_KEY, 100).unwrap().t, 102);
+    }
+
     use super::*;
 
     fn ledger() -> ClockLedger {
