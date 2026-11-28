@@ -5,6 +5,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 ## [Unreleased]
 
 ### Fixed
+- After chronology activation, reopening a task or deliberately restoring earlier file content is no longer mistaken for a stale copy just because its bytes match Git's merge base. A truly stale incoming snapshot is still held back before fast-forward (T-000276).
 - Shared repositories receive the owner's chronology protocol together with the edit clocks. Activation preserves matching stamps found only on a participant branch. A corrupt or unsupported protocol now blocks the sync instead of silently switching merge rules (T-000275).
 
 ## [1.25.0] — 2026-11-28

@@ -22,6 +22,8 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+mod shortcuts;
+
 use crate::db::AppDb;
 use crate::git_ops::{
     commit_paths, commit_paths_index_only, current_branch, is_git_repo, list_markers_in_rev,
@@ -1329,8 +1331,8 @@ fn last_version_sha(git: &GitBinary, root: &Path, rev: &str, path: &str) -> Opti
 /// `Some(adopt)` when the post-merge union ledger carries a FILE_KEY
 /// winner for the artifact, `None` when there is no stamp evidence (or
 /// the protocol is not active) and the caller falls back to the positional
-/// touched-check. The work tree ledger is the merge union of both sides,
-/// so the winner already reflects every honest stamp: a tombstone means
+/// touched-check. Recheck both immutable trees, not just the ledger ort
+/// selected (a one-sided ledger change bypasses its driver). A tombstone means
 /// the deletion stands — re-adding it would be the oscillation the REQ-018
 /// archaeology documented — and a live winner adopts only when the
 /// remote's content IS that winner.
@@ -1340,25 +1342,41 @@ fn clock_verdict_for_adopt(
     merged: &str,
     remote: &str,
     path: &str,
-) -> Option<bool> {
+    remote_blob: &str,
+) -> Result<Option<bool>, String> {
     use crate::sync::edit_clocks::{
-        ledger_file_name, value_hash, ClockLedger, CLOCKS_DIR, FILE_KEY,
+        ledger_file_name, ClockLedger, CLOCKS_DIR, FILE_KEY, MAX_BYTES,
     };
     let clock_rel = format!("{}/{}", CLOCKS_DIR, ledger_file_name(path));
-    let entry = git_sync::show_file(git, root, merged, &clock_rel)
-        .ok()
-        .flatten()
-        .and_then(|bytes| ClockLedger::parse(&bytes, &clock_rel).ok())
-        .and_then(|l| l.get(FILE_KEY).cloned())
-        .filter(|e| !e.is_quarantined(unix_now()))?;
-    if entry.del {
-        return Some(false);
+    let mut union = ClockLedger::new(path);
+    for rev in [merged, remote] {
+        if let Some(bytes) =
+            git_sync::show_file_capped(git, root, rev, &clock_rel, MAX_BYTES as u64)?
+        {
+            let side = ClockLedger::parse(&bytes, &clock_rel)?;
+            if side.file != path {
+                return Err(format!(
+                    "{rev}:{clock_rel}: ledger belongs to {}",
+                    side.file
+                ));
+            }
+            union = union.merge(&side);
+        }
     }
-    let remote_bytes = git_sync::blob_sha_at(git, root, remote, path)
-        .ok()
-        .flatten()
-        .and_then(|sha| cat_blob(git, root, &sha).ok())?;
-    Some(value_hash(&remote_bytes) == entry.h)
+    let Some(entry) = union
+        .get(FILE_KEY)
+        .filter(|e| !e.is_quarantined(unix_now()))
+    else {
+        return Ok(None);
+    };
+    if entry.del {
+        return Ok(Some(false));
+    }
+    let remote_bytes = cat_blob(git, root, remote_blob)?;
+    Ok(Some(matches!(
+        file_winner(entry, None, Some(&remote_bytes)),
+        FileWinner::TheirsHolds
+    )))
 }
 
 /// T-000273: which side holds the content the file-level clock winner
@@ -2436,6 +2454,29 @@ fn shared_plan_changes(
                 }
             }
             (None, None) => Plan::Skip,
+        };
+        let plan = if chronology && wt.is_some() != br.is_some() {
+            if let Some(kind) = kind_for_path(path) {
+                let (union, diags) = union_clock_for(git, root, ctx, path);
+                clock_diags.extend(diags);
+                let data = if let Some(w) = wt {
+                    ctx.ours.bytes(git, root, path, w)?
+                } else {
+                    cat_blob(git, root, br.unwrap())?
+                };
+                let keep = matches!(plan, Plan::Write(_)) || (br.is_some() && plan == Plan::Skip);
+                match shortcuts::single_side(kind, &data, &union, keep)? {
+                    Some(None) if br.is_some() => Plan::Delete,
+                    Some(None) => Plan::Skip,
+                    Some(Some(v)) if br.is_some() && v == data => Plan::Skip,
+                    Some(Some(v)) => Plan::Write(FileContent::Bytes(v)),
+                    None => plan,
+                }
+            } else {
+                plan
+            }
+        } else {
+            plan
         };
         match plan {
             Plan::Skip => {}
@@ -4787,10 +4828,10 @@ fn settle_recipient(
         };
         if base.as_deref() != Some(remote) {
             if let Some(local) = local.as_deref() {
-                let stale = stale_remote_paths(git, root, local, remote, base.as_deref(), paths);
-                if !stale.is_empty() {
+                let shortcuts = shortcuts::plan(git, root, local, remote, base.as_deref(), paths)?;
+                if !shortcuts.stale.is_empty() {
                     pass.stale_refused.insert(branch.to_ascii_lowercase());
-                    pass.note_remote_stale(branch, &stale);
+                    pass.note_remote_stale(branch, &shortcuts.stale);
                     return Ok(());
                 }
                 if base.as_deref() != Some(local) {
@@ -4821,6 +4862,7 @@ fn settle_recipient(
                         &msg,
                         SDH_COMMIT_NAME,
                         SDH_COMMIT_EMAIL,
+                        &shortcuts.corrections,
                     )? {
                         git_sync::transport::Candidate::Merged(sha) => sha,
                         git_sync::transport::Candidate::Conflict { files, worktree } => {
@@ -4829,8 +4871,15 @@ fn settle_recipient(
                             return Ok(());
                         }
                     };
-                    let restores =
-                        remote_re_adds(git, root, &merged, remote, base.as_deref(), paths)?;
+                    let restores = remote_re_adds(
+                        git,
+                        root,
+                        &merged,
+                        remote,
+                        base.as_deref(),
+                        paths,
+                        &shortcuts.keep_absent,
+                    )?;
                     let (subject, body) = commit_message(&pass.login);
                     let result = if restores.is_empty() {
                         merged
@@ -5853,8 +5902,9 @@ fn adopt_remote_re_adds(
     remote: &str,
     merge_base: Option<&str>,
     pathspec: &[String],
+    keep_absent: &BTreeSet<String>,
 ) -> Result<(), String> {
-    for change in remote_re_adds(git, root, "HEAD", remote, merge_base, pathspec)? {
+    for change in remote_re_adds(git, root, "HEAD", remote, merge_base, pathspec, keep_absent)? {
         let out = spawn_cmd(&git.0)
             .args(["checkout", remote, "--"])
             .arg(&change.rel_path)
@@ -5879,12 +5929,13 @@ fn remote_re_adds(
     remote: &str,
     merge_base: Option<&str>,
     pathspec: &[String],
+    keep_absent: &BTreeSet<String>,
 ) -> Result<Vec<FileChange>, String> {
     let mut active = None;
     let mut restores = Vec::new();
     for (path, (mode, sha)) in ls_tree_with_modes(git, root, remote, pathspec)?
         .into_iter()
-        .filter(|(p, _)| !is_excluded_file(p))
+        .filter(|(p, _)| !is_excluded_file(p) && !keep_absent.contains(p))
     {
         // An existing tree or gitlink also owns this path, not only a blob.
         if git_sync::blob_sha_at(git, root, merged, &path)?.is_some() {
@@ -5898,10 +5949,12 @@ fn remote_re_adds(
         } else {
             false
         };
-        let touched = match clocked
-            .then(|| clock_verdict_for_adopt(git, root, merged, remote, &path))
-            .flatten()
-        {
+        let verdict = if clocked {
+            clock_verdict_for_adopt(git, root, merged, remote, &path, &sha)?
+        } else {
+            None
+        };
+        let touched = match verdict {
             // The clock verdict is unconditional post-activation (T-000274).
             Some(adopt) => adopt,
             None => match merge_base {
@@ -5965,7 +6018,9 @@ fn ff_current(
     driver_ready: bool,
     merge_only: bool,
 ) -> Result<FfResult, String> {
-    if git_sync::is_ancestor(git, root, remote, "HEAD")? {
+    let local = git_sync::rev_parse(git, root, "HEAD")?.ok_or("no local tip")?;
+    let incoming = git_sync::rev_parse(git, root, remote)?.ok_or("no upstream tip")?;
+    if git_sync::is_ancestor(git, root, &incoming, &local)? {
         return Ok(FfResult::Clean);
     }
     // The stale gate precedes even the dirty-worktree deferral: it reads
@@ -5973,12 +6028,21 @@ fn ff_current(
     // the stale verdict it could not act on (T-000260/D5b). A pure
     // fast-forward adopts `theirs` wholesale and a merge's `ours == base`
     // shortcut does the same per file — the same check guards both paths.
-    let merge_base = git_sync::merge_base(git, root, "HEAD", remote)?;
-    let stale = stale_remote_paths(git, root, "HEAD", remote, merge_base.as_deref(), pathspec);
-    if !stale.is_empty() {
-        return Ok(FfResult::Stale { paths: stale });
+    let merge_base = git_sync::merge_base(git, root, &local, &incoming)?;
+    let shortcuts = shortcuts::plan(
+        git,
+        root,
+        &local,
+        &incoming,
+        merge_base.as_deref(),
+        pathspec,
+    )?;
+    if !shortcuts.stale.is_empty() {
+        return Ok(FfResult::Stale {
+            paths: shortcuts.stale,
+        });
     }
-    if !git_sync::is_ancestor(git, root, "HEAD", remote)? {
+    if merge_base.as_deref() != Some(local.as_str()) {
         // True divergence: both sides moved.
         if let Some(deferred) = merge_deferred(git, root, remote, login, pathspec, merge_only)? {
             return Ok(deferred);
@@ -5997,15 +6061,31 @@ fn ff_current(
                 ),
             });
         }
-        if merge_result_is_ours(git, root, remote, login) {
+        if shortcuts.corrections.is_empty() && merge_result_is_ours(git, root, &incoming, login) {
             return Ok(FfResult::Clean);
         }
         let msg = sync_merge_msg(role, login, remote);
         return Ok(
-            match git_sync::merge_or_abort_msg(git, root, remote, Some(&msg), Some(expected))? {
+            match merge_checked(
+                git,
+                root,
+                expected,
+                &local,
+                remote,
+                &incoming,
+                &msg,
+                &shortcuts.corrections,
+            )? {
                 MergeAttempt::UpToDate => FfResult::Clean,
                 MergeAttempt::Merged => {
-                    adopt_remote_re_adds(git, root, remote, merge_base.as_deref(), pathspec)?;
+                    adopt_remote_re_adds(
+                        git,
+                        root,
+                        &incoming,
+                        merge_base.as_deref(),
+                        pathspec,
+                        &shortcuts.keep_absent,
+                    )?;
                     FfResult::Merged
                 }
                 MergeAttempt::Conflict { files } => FfResult::Conflict { files },
@@ -6020,11 +6100,69 @@ fn ff_current(
     if let Some(deferred) = merge_deferred(git, root, remote, login, pathspec, merge_only)? {
         return Ok(deferred);
     }
-    match git_sync::merge_ff_only(git, root, remote)? {
+    verify_merge_inputs(git, root, expected, &local, remote, &incoming)?;
+    match git_sync::merge_ff_only(git, root, &incoming)? {
         FfOutcome::Diverged => Ok(FfResult::Refused {
             reason: "diverged after the ancestry checks".to_string(),
         }),
         _ => Ok(FfResult::Clean),
+    }
+}
+
+fn verify_merge_inputs(
+    git: &GitBinary,
+    root: &Path,
+    branch: &str,
+    local: &str,
+    upstream: &str,
+    remote: &str,
+) -> Result<(), String> {
+    if !current_branch(git, root)?.is_some_and(|b| same_branch(&b, branch))
+        || git_sync::rev_parse(git, root, "HEAD")?.as_deref() != Some(local)
+        || git_sync::rev_parse(git, root, upstream)?.as_deref() != Some(remote)
+    {
+        return Err("merge inputs changed; retry after fetch".into());
+    }
+    Ok(())
+}
+
+fn merge_checked(
+    git: &GitBinary,
+    root: &Path,
+    branch: &str,
+    local: &str,
+    upstream: &str,
+    remote: &str,
+    msg: &str,
+    corrections: &[FileChange],
+) -> Result<MergeAttempt, String> {
+    verify_merge_inputs(git, root, branch, local, upstream, remote)?;
+    if corrections.is_empty() {
+        return git_sync::merge_or_abort_msg(git, root, remote, Some(msg), Some(branch));
+    }
+    // ort would take the non-base side without invoking the driver. Correct
+    // its result tree before committing either parent to the user's branch.
+    match git_sync::transport::merge_candidate(
+        git,
+        root,
+        branch,
+        local,
+        remote,
+        msg,
+        SDH_COMMIT_NAME,
+        SDH_COMMIT_EMAIL,
+        corrections,
+    )? {
+        git_sync::transport::Candidate::Conflict { files, .. } => {
+            Ok(MergeAttempt::Conflict { files })
+        }
+        git_sync::transport::Candidate::Merged(sha) => {
+            verify_merge_inputs(git, root, branch, local, upstream, remote)?;
+            if !git_sync::transport::install_current(git, root, branch, local, &sha)? {
+                return Err("branch changed before installing clocked merge".into());
+            }
+            Ok(MergeAttempt::Merged)
+        }
     }
 }
 
@@ -8838,7 +8976,7 @@ pub fn activate_chronology(
         SDH_COMMIT_EMAIL,
     )?
     .ok_or("activation produced no change")?;
-    if !git_sync::transport::install_activation(git, &root, &dev, &dev_tip, &sha)? {
+    if !git_sync::transport::install_planned(git, &root, &dev, &dev_tip, &sha)? {
         return Err("dev changed while preparing the baseline; retry after sync".into());
     }
     let remote = git_sync::rev_parse(git, &root, &remote_ref(&dev))?;
@@ -8871,7 +9009,8 @@ pub fn merge_shared_upstream(
         .ok_or_else(|| "HEAD is detached: check out a branch first".to_string())?;
     register_merge_driver(git, &root)?;
     let upstream = remote_ref(&cur);
-    protocol_active_in(git, &root, &["HEAD", &upstream])?;
+    let local = git_sync::rev_parse(git, &root, "HEAD")?.ok_or("no local tip")?;
+    let remote = git_sync::rev_parse(git, &root, &upstream)?.ok_or("no upstream tip")?;
     // T-000248: the button's merge carries the same participant trailer as
     // the sync's auto-merge — role/login read under this hold, never guessed.
     let role = db
@@ -8897,40 +9036,58 @@ pub fn merge_shared_upstream(
     // superseded (that would be the bypass `RemoteFileStale` exists to
     // close).
     let pathspec = shared_pathspec(role, &login, own_share_specs(db, repo_id));
-    let merge_base = git_sync::merge_base(git, &root, "HEAD", &upstream)?;
-    let stale = stale_remote_paths(
+    let merge_base = git_sync::merge_base(git, &root, &local, &remote)?;
+    let shortcuts = shortcuts::plan(
         git,
         &root,
-        "HEAD",
-        &upstream,
+        &local,
+        &remote,
         merge_base.as_deref(),
         &pathspec,
-    );
-    if !stale.is_empty() {
+    )?;
+    if !shortcuts.stale.is_empty() {
         return Err(format!(
             "the remote holds superseded shared content in: {} — it cannot be merged; a sync on a publishing install repairs the remote",
-            stale.join(", ")
+            shortcuts.stale.join(", ")
         ));
     }
     // The same no-op probe the pass applies: a merge whose result is HEAD's
     // own tree AND whose remote-only commits are all this install's own
     // carries nothing — the button reports up_to_date instead of minting a
     // merge commit the detached publication can never push.
-    if merge_result_is_ours(git, &root, &upstream, &login) {
+    if merge_base.as_deref() == Some(&remote)
+        || (shortcuts.corrections.is_empty() && merge_result_is_ours(git, &root, &remote, &login))
+    {
         return Ok(SharedMergeResult {
             outcome: "up_to_date".into(),
             files: vec![],
         });
     }
     let msg = sync_merge_msg(role, &login, &upstream);
-    let outcome = git_sync::merge_or_abort_msg(git, &root, &upstream, Some(&msg), Some(&cur))?;
+    let outcome = merge_checked(
+        git,
+        &root,
+        &cur,
+        &local,
+        &upstream,
+        &remote,
+        &msg,
+        &shortcuts.corrections,
+    )?;
     Ok(match outcome {
         MergeAttempt::UpToDate => SharedMergeResult {
             outcome: "up_to_date".into(),
             files: vec![],
         },
         MergeAttempt::Merged => {
-            adopt_remote_re_adds(git, &root, &upstream, merge_base.as_deref(), &pathspec)?;
+            adopt_remote_re_adds(
+                git,
+                &root,
+                &remote,
+                merge_base.as_deref(),
+                &pathspec,
+                &shortcuts.keep_absent,
+            )?;
             // T-000243 review (seventh pass): a successful merge invalidates
             // every pre-merge observation — bump unconditionally, whether or
             // not `needs_manual_merge` was persisted. `root` IS the guarded

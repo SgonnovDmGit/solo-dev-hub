@@ -164,9 +164,9 @@ pub(crate) enum Candidate {
     },
 }
 
-/// Activation is built on an exact dev tip. Git installs that commit in
+/// A planned commit is built on an exact tip. Git installs it in
 /// the selected checkout without staging, stashing, or copying user files.
-pub(crate) fn install_activation(
+pub(crate) fn install_planned(
     git: &GitBinary,
     root: &Path,
     dev: &str,
@@ -178,8 +178,20 @@ pub(crate) fn install_activation(
     if current_branch(git, root)?.as_deref() != Some(dev) {
         return advance(git, root, dev, Some(old), new);
     }
+    install_current(git, root, dev, old, new)
+}
+
+pub(crate) fn install_current(
+    git: &GitBinary,
+    root: &Path,
+    dev: &str,
+    old: &str,
+    new: &str,
+) -> Result<bool, String> {
+    refuse_protected(dev)?;
     if super::repo_state(git, root)? != super::RepoState::Clean
         || rev_parse(git, root, "HEAD")?.as_deref() != Some(old)
+        || current_branch(git, root)?.as_deref() != Some(dev)
     {
         return Ok(false);
     }
@@ -209,6 +221,7 @@ pub(crate) fn merge_candidate(
     message: &str,
     name: &str,
     email: &str,
+    corrections: &[super::FileChange],
 ) -> Result<Candidate, String> {
     refuse_protected(branch)?;
     validate_branch(branch)?;
@@ -216,7 +229,13 @@ pub(crate) fn merge_candidate(
     let scratch = std::env::temp_dir().join(format!("sdh-merge-{}", uuid::Uuid::new_v4()));
     let wt = linked.as_deref().unwrap_or(&scratch);
     if linked.is_some() {
-        ready_for_update(git, root, wt).map_err(|e| format!("{}: {e}", wt.display()))?;
+        // merge-tree only reads this checkout. For a linked worktree, keep
+        // the existing binding/cleanliness checks before any planned move.
+        if wt.canonicalize().map_err(|e| e.to_string())?
+            != root.canonicalize().map_err(|e| e.to_string())?
+        {
+            ready_for_update(git, root, wt).map_err(|e| format!("{}: {e}", wt.display()))?;
+        }
         if current_branch(git, wt)?.as_deref() != Some(branch) {
             return Err(format!("{branch}: checkout changed; retry after fetch"));
         }
@@ -287,6 +306,13 @@ pub(crate) fn merge_candidate(
         if !out.status.success() {
             return Err(failure("merge-tree", &out));
         }
+        let corrected;
+        let tree = if corrections.is_empty() {
+            tree
+        } else {
+            corrected = super::tree_with_changes(git, wt, tree, corrections)?;
+            &corrected
+        };
         let commit = run_ok(
             git,
             wt,

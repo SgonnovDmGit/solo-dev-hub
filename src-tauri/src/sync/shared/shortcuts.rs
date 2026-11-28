@@ -1,0 +1,285 @@
+//! Git does not invoke a merge driver for a fast-forward or a one-sided
+//! file change. Check the tree it would select against the same UTC clocks
+//! as plumbing, before moving a ref or touching a checkout.
+use super::*;
+use crate::sync::edit_clocks::{ledger_file_name, ClockLedger, CLOCKS_DIR, FILE_KEY, MAX_BYTES};
+use crate::sync::merge_by_id::{parse, Line, SharedFileKind};
+
+#[derive(Default)]
+pub(super) struct Shortcuts {
+    pub stale: Vec<String>,
+    pub corrections: Vec<FileChange>,
+    pub keep_absent: BTreeSet<String>,
+}
+
+type Tree = BTreeMap<String, (String, String)>;
+
+fn content(node: Option<&(String, String)>) -> Option<FileContent> {
+    node.map(|(mode, sha)| FileContent::Blob {
+        mode: mode.clone(),
+        sha: sha.clone(),
+    })
+}
+
+fn read_ledger(
+    git: &GitBinary,
+    root: &Path,
+    node: Option<&(String, String)>,
+    rel: &str,
+) -> Result<Option<ClockLedger>, String> {
+    let Some((mode, sha)) = node else {
+        return Ok(None);
+    };
+    if mode != "100644" && mode != "100755" {
+        return Err(format!("{rel}: not a regular ledger"));
+    }
+    let bytes = git_sync::blob_capped(git, root, sha, MAX_BYTES as u64)
+        .map_err(|e| format!("{rel}: {e}"))?;
+    ClockLedger::parse(&bytes, rel).map(Some)
+}
+
+/// A missing task document carries row deletions, not a whole-file stamp.
+/// Only rows with bound evidence override Git's choice for the file.
+pub(super) fn single_side(
+    kind: SharedFileKind,
+    bytes: &[u8],
+    l: &ClockLedger,
+    keep_unstamped: bool,
+) -> Result<Option<Option<Vec<u8>>>, String> {
+    use crate::sync::edit_clocks::{row_key, value_hash};
+    if l.entries.is_empty() {
+        return Ok(None);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+    let doc = parse(kind, text);
+    let now = unix_now();
+    let mut stamped = false;
+    let mut kept = 0;
+    let mut out = String::new();
+    for (line, raw) in doc.lines.iter().zip(text.split_inclusive('\n')) {
+        if let Line::Ent(i) = line {
+            let row = &doc.ents[*i];
+            let decision = l
+                .get(&row_key(&row.key))
+                .filter(|e| !e.is_quarantined(now))
+                .and_then(|e| {
+                    if e.del {
+                        Some(false)
+                    } else if e.h == value_hash(row.raw.as_bytes()) {
+                        Some(true)
+                    } else {
+                        None
+                    }
+                });
+            stamped |= decision.is_some();
+            if !decision.unwrap_or(keep_unstamped) {
+                continue;
+            }
+            kept += 1;
+        }
+        out.push_str(raw);
+    }
+    if !stamped {
+        return Ok(None);
+    }
+    // When Git retains the document, deleting its last row does not delete
+    // independent headings and notes along with it.
+    Ok(Some(
+        (kept != 0 || keep_unstamped).then(|| out.into_bytes()),
+    ))
+}
+
+pub(super) fn plan(
+    git: &GitBinary,
+    root: &Path,
+    local: &str,
+    remote: &str,
+    base: Option<&str>,
+    paths: &[String],
+) -> Result<Shortcuts, String> {
+    if !protocol_active_in(git, root, &[local, remote])? {
+        return Ok(Shortcuts {
+            stale: stale_remote_paths(git, root, local, remote, base, paths),
+            ..Shortcuts::default()
+        });
+    }
+    // A merge-only helper receives ordinary shared artifacts too, although
+    // its publish pathspec may contain only its request and version.
+    let mut scope = shared_pathspec(Role::Contributor, "", false);
+    scope.extend_from_slice(paths);
+    let ours = ls_tree_with_modes(git, root, local, &scope)?;
+    let theirs = ls_tree_with_modes(git, root, remote, &scope)?;
+    let other;
+    let ancestor = match base {
+        Some(b) if b == local => &ours,
+        Some(b) if b == remote => &theirs,
+        _ => {
+            other = match base {
+                Some(b) => ls_tree_with_modes(git, root, b, &scope)?,
+                None => Tree::new(),
+            };
+            &other
+        }
+    };
+    plan_trees(
+        git,
+        root,
+        &ours,
+        &theirs,
+        ancestor,
+        base,
+        base == Some(local),
+    )
+}
+
+fn plan_trees(
+    git: &GitBinary,
+    root: &Path,
+    ours: &Tree,
+    theirs: &Tree,
+    ancestor: &Tree,
+    base: Option<&str>,
+    ff: bool,
+) -> Result<Shortcuts, String> {
+    let mut plan = Shortcuts::default();
+    for p in ours.keys().chain(theirs.keys()).collect::<BTreeSet<_>>() {
+        let (o, t, b) = (ours.get(p), theirs.get(p), ancestor.get(p));
+        if o == t || (o != b && t != b) {
+            continue;
+        }
+        let take_remote = o == b;
+        let picked = if take_remote { t } else { o };
+        let is_ledger = p.starts_with(".sdh/edit-clocks/");
+        let desired = if is_ledger {
+            // A one-sided ledger replacement also bypasses its union driver.
+            let (left, right) = (read_ledger(git, root, o, p)?, read_ledger(git, root, t, p)?);
+            let result = match (&left, &right) {
+                (Some(a), Some(b)) => {
+                    if a.file != b.file {
+                        return Err(format!("{p}: incompatible ledgers"));
+                    }
+                    a.merge(&b)
+                }
+                (Some(l), None) | (None, Some(l)) => l.clone(),
+                (None, None) => continue,
+            };
+            if kind_for_path(&result.file).is_none() && !uses_whole_file_clock(&result.file) {
+                continue;
+            }
+            let chosen = if take_remote { right } else { left };
+            if chosen.as_ref().is_some_and(|l| l.entries == result.entries) {
+                continue;
+            }
+            Some(FileContent::Bytes(result.serialize()?.into_bytes()))
+        } else {
+            let kind = kind_for_path(p);
+            if sole_writer(p) || (kind.is_none() && !uses_whole_file_clock(p)) {
+                continue;
+            }
+            let clock = format!("{CLOCKS_DIR}/{}", ledger_file_name(p));
+            let mut l = ClockLedger::new(p);
+            for node in [ours.get(&clock), theirs.get(&clock)]
+                .into_iter()
+                .flatten()
+                .collect::<BTreeSet<_>>()
+            {
+                if let Some(side) = read_ledger(git, root, Some(node), &clock)? {
+                    if side.file != *p {
+                        return Err(format!("{clock}: ledger belongs to {}", side.file));
+                    }
+                    l = l.merge(&side);
+                }
+            }
+            if kind.is_none() && l.get(FILE_KEY).is_none() {
+                continue;
+            }
+            let bytes =
+                |n: Option<&(String, String)>| n.map(|(_, s)| cat_blob(git, root, s)).transpose();
+            let (ob, tb) = (bytes(o)?, bytes(t)?);
+            if let Some(kind) = kind {
+                let normalize_text = |v: &[u8]| {
+                    String::from_utf8(normalize(v.to_vec())).map_err(|e| format!("{p}: {e}"))
+                };
+                let result = match (&ob, &tb) {
+                    (Some(ov), Some(tv)) => {
+                        let (os, ts) = (normalize_text(ov)?, normalize_text(tv)?);
+                        let bs = if take_remote { &os } else { &ts };
+                        let ancestors = base
+                            .filter(|_| take_remote)
+                            .map(|mb| ancestor_states(git, root, mb, p))
+                            .unwrap_or_default();
+                        let (r, _) = merge_shared_file_clocked(
+                            kind,
+                            bs,
+                            Some(bs),
+                            &[],
+                            &[],
+                            &[],
+                            &ancestors,
+                            &os,
+                            &ts,
+                            &l,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        if r == *if take_remote { &ts } else { &os } {
+                            continue;
+                        }
+                        if r == os {
+                            content(o)
+                        } else if r == ts {
+                            content(t)
+                        } else {
+                            Some(FileContent::Bytes(r.into_bytes()))
+                        }
+                    }
+                    (Some(v), None) | (None, Some(v)) => {
+                        let Some(result) = single_side(kind, v, &l, picked.is_some())? else {
+                            continue;
+                        };
+                        if result.is_none() {
+                            plan.keep_absent.insert(p.clone());
+                        }
+                        if result.as_deref()
+                            == if picked.is_some() {
+                                Some(v.as_slice())
+                            } else {
+                                None
+                            }
+                        {
+                            continue;
+                        }
+                        result.map(FileContent::Bytes)
+                    }
+                    _ => continue,
+                };
+                result
+            } else {
+                let Some(e) = l.get(FILE_KEY).filter(|e| !e.is_quarantined(unix_now())) else {
+                    continue;
+                };
+                let winner = match file_winner(e, ob.as_deref(), tb.as_deref()) {
+                    FileWinner::OursHolds => o,
+                    FileWinner::TheirsHolds => t,
+                    FileWinner::Tombstone => None,
+                    FileWinner::NeitherHolds => continue,
+                };
+                if winner.is_none() {
+                    plan.keep_absent.insert(p.clone());
+                }
+                if winner == picked {
+                    continue;
+                }
+                content(winner)
+            }
+        };
+        if ff || (take_remote && !is_ledger) {
+            plan.stale.push(p.clone());
+        } else {
+            plan.corrections.push(FileChange {
+                rel_path: p.into(),
+                content: desired,
+            });
+        }
+    }
+    Ok(plan)
+}

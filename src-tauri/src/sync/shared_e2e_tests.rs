@@ -60,12 +60,14 @@ fn merge_driver_shim() {
     // T-000260: `sdh-shim-flat` marks an inner recursive merge — the flat
     // driver `merge.sdhflat` git invokes for it (arm_driver points it here
     // too). Anything else shaped like an ordinary `--merge-driver` call.
-    let (pos, flag) = match args.iter().position(|a| a == "sdh-shim-flat") {
-        Some(p) => (p, "--merge-driver-flat"),
-        None => match args.iter().position(|a| a == "sdh-shim") {
-            Some(p) => (p, "--merge-driver"),
-            None => return,
-        },
+    let Some((pos, flag)) = [
+        ("sdh-shim", "--merge-driver"),
+        ("sdh-shim-flat", "--merge-driver-flat"),
+        ("sdh-shim-clocks", "--merge-driver-clocks"),
+    ]
+    .into_iter()
+    .find_map(|(marker, flag)| args.iter().position(|s| s == marker).map(|i| (i, flag))) else {
+        return;
     };
     let mut call = vec!["app".to_string(), flag.to_string()];
     call.extend(args[pos + 1..].iter().cloned());
@@ -89,7 +91,8 @@ fn arm_driver(dir: &Path) {
         .replace('\\', "/");
     let driver = format!(
         "[merge \"sdh\"]\n\tdriver = \"{e}\" --exact --nocapture sync::shared_e2e_tests::merge_driver_shim -- sdh-shim %O %A %B %P\n\
-         [merge \"sdhflat\"]\n\tdriver = \"{e}\" --exact --nocapture sync::shared_e2e_tests::merge_driver_shim -- sdh-shim-flat %O %A %B %P\n",
+         [merge \"sdhflat\"]\n\tdriver = \"{e}\" --exact --nocapture sync::shared_e2e_tests::merge_driver_shim -- sdh-shim-flat %O %A %B %P\n\
+         [merge \"sdhclocks\"]\n\tdriver = \"{e}\" --exact --nocapture sync::shared_e2e_tests::merge_driver_shim -- sdh-shim-clocks %O %A %B %P\n",
         e = exe
     );
     fs::write(dir.join(".git").join("sdh-test-driver.config"), driver).unwrap();
@@ -141,6 +144,7 @@ fn transport_preview_runs_the_driver_on_the_recipient_and_leaves_conflicts_untou
             "transport",
             "sdh",
             "test@example.com",
+            &[],
         )
         .unwrap()
     };
@@ -169,6 +173,214 @@ fn transport_preview_runs_the_driver_on_the_recipient_and_leaves_conflicts_untou
 // ---------------------------------------------------------------------------
 // The world
 // ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn owner_accepts_a_stamped_revert_but_repairs_the_same_unstamped_copy() {
+    use crate::git_sync::{commit_files_onto_rev, FileChange, FileContent};
+    use crate::sync::{
+        clock_stamp::stamp_file_delta, edit_clocks::ClockLedger, merge_by_id::SharedFileKind,
+    };
+    let w = World::new();
+    w.owner_shares();
+    let fx = &w.fx;
+    let d = &fx.main_dir;
+    let rel = "docs/todo.md";
+    let clock = ".sdh/edit-clocks/docs--todo.md.json";
+    let old = todo(&["T-000001"]);
+    let new = old.replace("| open |", "| review |");
+    assert_ne!(old, new);
+    let mut ledger = ClockLedger::new(rel);
+    let stamp = |l: &mut ClockLedger, a: &str, b: &str, t| {
+        stamp_file_delta(SharedFileKind::Todo, a, b, l, t, "reader");
+        l.serialize().unwrap()
+    };
+    write(d, rel, &old);
+    write(d, clock, &stamp(&mut ledger, "", &old, 100));
+    write(
+        d,
+        ".sdh/protocol.json",
+        &crate::sync::edit_clocks::render_protocol(
+            "2026-11-28T00:00:00Z",
+            &g(d, &["rev-parse", "HEAD"]),
+        ),
+    );
+    g(d, &["add", "-f", rel, clock, ".sdh/protocol.json"]);
+    g(d, &["commit", "-qm", "original state"]);
+    write(d, rel, &new);
+    write(d, clock, &stamp(&mut ledger, &old, &new, 200));
+    g(d, &["commit", "-qam", "mark ready for review"]);
+    g(d, &["push", "-q", "origin", "dev"]);
+    let publish = |text: &str, log: Option<String>| {
+        let parent = fx.remote_rev("dev").unwrap();
+        g(d, &["fetch", "-q", "origin"]);
+        let mut changes = vec![FileChange {
+            rel_path: rel.into(),
+            content: Some(FileContent::Bytes(text.as_bytes().into())),
+        }];
+        if let Some(l) = log {
+            changes.push(FileChange {
+                rel_path: clock.into(),
+                content: Some(FileContent::Bytes(l.into_bytes())),
+            });
+        }
+        let oid = commit_files_onto_rev(
+            &gb(),
+            d,
+            &parent,
+            &changes,
+            "participant update",
+            "helper",
+            "helper@example.com",
+        )
+        .unwrap()
+        .unwrap();
+        g(
+            d,
+            &["push", "-q", "origin", &format!("{oid}:refs/heads/dev")],
+        );
+        oid
+    };
+    let honest = publish(&old, Some(stamp(&mut ledger, &new, &old, 300)));
+    let pass = w.sync_owner();
+    g(d, &["merge-base", "--is-ancestor", &honest, "HEAD"]);
+    assert_eq!(w.owner_file(rel).trim(), old.trim(), "{:?}", pass.errors);
+    let stale = publish(&new, None);
+    let pass = w.sync_owner();
+    assert!(
+        pass.errors
+            .iter()
+            .any(|i| i.code == crate::models::SyncIssueCode::SharedRemoteFileStale),
+        "{:?}",
+        pass.errors
+    );
+    assert_eq!(w.owner_file(rel).trim(), old.trim());
+    assert_eq!(fx.remote_file("dev", rel).unwrap().trim(), old.trim());
+    g(&fx.origin, &["merge-base", "--is-ancestor", &stale, "dev"]);
+    w.sync_owner();
+    assert_eq!(fx.main_status(), None);
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn merge_installs_the_clocked_tree_when_the_remote_bytes_equal_base() {
+    use crate::sync::{
+        clock_stamp::{stamp_file_delta, stamp_whole_file_change},
+        edit_clocks::{ledger_file_name, render_protocol, ClockLedger, CLOCKS_DIR},
+        merge_by_id::SharedFileKind,
+    };
+    let w = World::new();
+    let fx = &w.fx;
+    let d = &fx.main_dir;
+    crate::merge_driver::register_merge_driver(&gb(), d).unwrap();
+    arm_driver(d);
+    let rel = "docs/todo.md";
+    let artifact = "docs/InOutBox/outbox/api/REQ-001.md";
+    let old = todo(&["T-000001"]);
+    let review = old.replace("| open |", "| review |");
+    let renamed = review.replace("task T-000001", "renamed");
+    let persist = |p: &str, l: &ClockLedger| {
+        write(
+            d,
+            &format!("{CLOCKS_DIR}/{}", ledger_file_name(p)),
+            &l.serialize().unwrap(),
+        )
+    };
+    let mut base = ClockLedger::new(rel);
+    let mut receipt = ClockLedger::new(artifact);
+    stamp_file_delta(SharedFileKind::Todo, "", &old, &mut base, 100, "baseline");
+    stamp_whole_file_change(None, Some(b"initial"), &mut receipt, 100, "baseline");
+    write(d, rel, &old);
+    write(d, artifact, "initial");
+    persist(rel, &base);
+    persist(artifact, &receipt);
+    write(
+        d,
+        ".sdh/protocol.json",
+        &render_protocol("2026-11-28T00:00:00Z", &g(d, &["rev-parse", "HEAD"])),
+    );
+    write(
+        d,
+        ".gitattributes",
+        "docs/todo.md merge=sdh\n.sdh/edit-clocks/*.json merge=sdhclocks\n",
+    );
+    g(d, &["add", "-f", rel, artifact, ".sdh", ".gitattributes"]);
+    g(d, &["commit", "-qm", "open"]);
+    let fork = g(d, &["rev-parse", "HEAD"]);
+    let mut local_log = base.clone();
+    stamp_file_delta(
+        SharedFileKind::Todo,
+        &old,
+        &renamed,
+        &mut local_log,
+        200,
+        "owner",
+    );
+    persist(rel, &local_log);
+    write(d, rel, &renamed);
+    let mut deleted = receipt.clone();
+    stamp_whole_file_change(Some(b"initial"), None, &mut deleted, 200, "owner");
+    persist(artifact, &deleted);
+    g(d, &["rm", "-q", artifact]);
+    g(d, &["commit", "-qam", "local edit and deletion"]);
+    let local = g(d, &["rev-parse", "HEAD"]);
+    g(d, &["switch", "-qc", "reader", &fork]);
+    write(d, rel, &review);
+    write(d, artifact, "edited");
+    stamp_file_delta(
+        SharedFileKind::Todo,
+        &old,
+        &review,
+        &mut base,
+        240,
+        "reader",
+    );
+    stamp_whole_file_change(
+        Some(b"initial"),
+        Some(b"edited"),
+        &mut receipt,
+        240,
+        "reader",
+    );
+    persist(rel, &base);
+    persist(artifact, &receipt);
+    g(d, &["commit", "-qam", "edit"]);
+    write(d, rel, &old);
+    write(d, artifact, "initial");
+    stamp_file_delta(
+        SharedFileKind::Todo,
+        &review,
+        &old,
+        &mut base,
+        300,
+        "reader",
+    );
+    stamp_whole_file_change(
+        Some(b"edited"),
+        Some(b"initial"),
+        &mut receipt,
+        300,
+        "reader",
+    );
+    persist(rel, &base);
+    persist(artifact, &receipt);
+    g(d, &["commit", "-qam", "deliberate return to base bytes"]);
+    let remote = g(d, &["rev-parse", "HEAD"]);
+    g(d, &["update-ref", "refs/remotes/origin/dev", &remote]);
+    g(d, &["switch", "-q", "dev"]);
+    let out = merge_shared_upstream(&fx.main_db, &gb(), fx.main_repo).unwrap();
+    assert_eq!(out.outcome, "merged");
+    assert_eq!(
+        g(d, &["show", "-s", "--format=%P", "HEAD"]),
+        format!("{local} {remote}")
+    );
+    assert_eq!(
+        g(d, &["show", &format!("HEAD:{rel}")]),
+        renamed.replace("| review |", "| open |").trim()
+    );
+    assert_eq!(g(d, &["show", &format!("HEAD:{artifact}")]), "initial");
+    assert!(g(d, &["status", "--porcelain"]).is_empty());
+}
 
 struct World {
     fx: TwoInstalls,

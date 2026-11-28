@@ -357,31 +357,24 @@ fn valid_stamp<'a>(
 /// order decides (deterministic on every machine, keeping commutativity) and
 /// the key is reported.
 fn pick_clocked(clocks: &Clocks, key: &str, o: &str, t: &str) -> String {
-    let so = valid_stamp(clocks.ledger, key, o, clocks.now);
-    let st = valid_stamp(clocks.ledger, key, t, clocks.now);
-    match (so, st) {
-        (Some(a), Some(b)) => {
-            if b.t > a.t || (b.t == a.t && b.src > a.src) {
-                t.to_string()
-            } else {
-                o.to_string()
-            }
-        }
-        (Some(_), None) => o.to_string(),
-        (None, Some(_)) => t.to_string(),
-        (None, None) => {
+    stamped_choice(clocks, key, o, t)
+        .unwrap_or_else(|| {
             clocks.diag(format!(
                 "no valid stamp on either side for {} — content order decided",
                 key
             ));
-            // Deterministic degraded tie-break: never positional. The larger
-            // value wins identically on both machines.
-            if t > o {
-                t.to_string()
-            } else {
-                o.to_string()
-            }
-        }
+            o.max(t)
+        })
+        .to_owned()
+}
+
+fn stamped_choice<'a>(c: &Clocks, key: &str, o: &'a str, t: &'a str) -> Option<&'a str> {
+    if valid_stamp(c.ledger, key, o, c.now).is_some() {
+        Some(o)
+    } else if valid_stamp(c.ledger, key, t, c.now).is_some() {
+        Some(t)
+    } else {
+        None
     }
 }
 
@@ -433,8 +426,8 @@ fn status_rank(role: Role, v: &str) -> i32 {
 }
 
 /// Three-way pick of one field. `b` is `None` when the base has no such field.
-/// `clocks`/`ckey` carry the UTC-resolution context; the base-match rules above
-/// stay genuine three-way in both modes.
+/// Equal-to-base bytes may be an intentional later revert. Only an unbound
+/// choice goes through the three-way shortcut.
 fn pick(
     role: Role,
     b: Option<&str>,
@@ -447,11 +440,11 @@ fn pick(
         return o.to_string();
     }
     if let Some(b) = b {
-        if b == o {
-            return t.to_string();
-        }
-        if b == t {
-            return o.to_string();
+        if b == o || b == t {
+            let winner = clocks
+                .zip(ckey.as_deref())
+                .and_then(|(c, k)| stamped_choice(c, k, o, t));
+            return winner.unwrap_or(if b == o { t } else { o }).to_owned();
         }
     }
     match clocks {
@@ -1319,7 +1312,7 @@ fn merge_with_bases(
     if ours == theirs {
         return Ok(ours.to_string());
     }
-    if overrides.is_empty() && header_overrides.is_empty() {
+    if clocks.is_none() && overrides.is_empty() && header_overrides.is_empty() {
         let ours_headers = header_occurrences(ours);
         if base == ours && (ours_headers.is_empty() || ours_headers == header_occurrences(theirs)) {
             return Ok(theirs.to_string());
@@ -1427,16 +1420,18 @@ fn merge_with_bases(
                         Some(h) => h.as_ref(),
                         None => b_hdr.get(key),
                     };
-                    let adopt = if hb == Some(otext) && text != otext {
-                        true
-                    } else if let (Some(c), true) = (clocks, text != otext) {
-                        // Clocked rename (T-000267): both sides hold the key
-                        // with different texts and the base rules did not
-                        // decide — the later valid stamp wins, either way.
+                    let adopt = if let (Some(c), true) = (clocks, text != otext) {
                         use crate::sync::edit_clocks::header_key;
-                        pick_clocked(c, &header_key(key), otext, text) == text.as_str()
+                        pick(
+                            Role::Other,
+                            hb.map(String::as_str),
+                            otext,
+                            text,
+                            Some(c),
+                            Some(header_key(key)),
+                        ) == text.as_str()
                     } else {
-                        false
+                        hb == Some(otext) && text != otext
                     };
                     if adopt {
                         if let Some(p) = find_header(&out, key) {
@@ -2524,6 +2519,19 @@ mod clocked_tests {
 
 - [ ] T-000001 | task | 1 | low | open | 2026-10-01
 ";
+
+    #[test]
+    fn stamped_return_to_base_wins_in_both_directions() {
+        let review = BASE.replace("| open |", "| review |");
+        let changed_title = review.replace("| task |", "| renamed |");
+        let clocks = ledger_of(&[(&field_key("T-000001", 4), ent("open", 300, "reopen", false))]);
+        for other in [&review, &changed_title] {
+            let expected = other.replace("| review |", "| open |");
+            for (o, t) in [(BASE, other.as_str()), (other.as_str(), BASE)] {
+                assert_eq!(merge6(BASE, o, t, &clocks).0, expected);
+            }
+        }
+    }
 
     #[test]
     fn clocked_field_resolution_later_utc_wins_both_orders() {

@@ -712,7 +712,17 @@ pub fn show_file_capped(
     let Some(sha) = blob_sha_at(git, repo, rev, path)? else {
         return Ok(None);
     };
-    let size = run_ok(git, repo, &["cat-file", "-s", sha.as_str()])?;
+    blob_capped(git, repo, &sha, max_len).map(Some)
+}
+
+pub(crate) fn blob_capped(
+    git: &GitBinary,
+    repo: &Path,
+    sha: &str,
+    max_len: u64,
+) -> Result<Vec<u8>, String> {
+    validate_rev(sha)?;
+    let size = run_ok(git, repo, &["cat-file", "-s", sha])?;
     let size: u64 = stdout_text(&size)
         .parse()
         .map_err(|e| format!("git cat-file -s: bad size: {}", e))?;
@@ -722,8 +732,8 @@ pub fn show_file_capped(
             size, max_len
         ));
     }
-    let out = run_ok(git, repo, &["cat-file", "blob", sha.as_str()])?;
-    Ok(Some(out.stdout))
+    let out = run_ok(git, repo, &["cat-file", "blob", sha])?;
+    Ok(out.stdout)
 }
 
 // ---------------------------------------------------------------------------
@@ -1330,6 +1340,54 @@ fn commit_tree_onto(
     if changes.is_empty() {
         return Ok(None);
     }
+    let tree = tree_with_changes(git, repo, base, changes)?;
+    let old_tree_spec = format!("{}^{{tree}}", base);
+    let old_tree = stdout_text(&run_ok(
+        git,
+        repo,
+        &["rev-parse", "--verify", old_tree_spec.as_str()],
+    )?);
+    if tree == old_tree {
+        return Ok(None);
+    }
+
+    let mut msg = message.to_string();
+    if !msg.ends_with('\n') {
+        msg.push('\n');
+    }
+    let name_cfg = format!("user.name={}", author_name);
+    let email_cfg = format!("user.email={}", author_email);
+    let commit_opts = RunOpts {
+        env: &[],
+        stdin: Some(msg.as_bytes()),
+        timeout: LOCAL_TIMEOUT,
+    };
+    let new = stdout_text(&run_ok_with(
+        git,
+        repo,
+        &[
+            "-c",
+            name_cfg.as_str(),
+            "-c",
+            email_cfg.as_str(),
+            "-c",
+            "commit.gpgsign=false",
+            "commit-tree",
+            tree.as_str(),
+            "-p",
+            base,
+        ],
+        &commit_opts,
+    )?);
+    Ok(Some(new))
+}
+
+fn tree_with_changes(
+    git: &GitBinary,
+    repo: &Path,
+    base: &str,
+    changes: &[FileChange],
+) -> Result<String, String> {
     // Validate every path before creating anything.
     let paths: Vec<String> = changes
         .iter()
@@ -1382,46 +1440,12 @@ fn commit_tree_onto(
             }
         }
     }
-    let tree = stdout_text(&run_ok_with(git, repo, &["write-tree"], &idx_opts)?);
-    let old_tree_spec = format!("{}^{{tree}}", base);
-    let old_tree = stdout_text(&run_ok(
+    Ok(stdout_text(&run_ok_with(
         git,
         repo,
-        &["rev-parse", "--verify", old_tree_spec.as_str()],
-    )?);
-    if tree == old_tree {
-        return Ok(None);
-    }
-
-    let mut msg = message.to_string();
-    if !msg.ends_with('\n') {
-        msg.push('\n');
-    }
-    let name_cfg = format!("user.name={}", author_name);
-    let email_cfg = format!("user.email={}", author_email);
-    let commit_opts = RunOpts {
-        env: &[],
-        stdin: Some(msg.as_bytes()),
-        timeout: LOCAL_TIMEOUT,
-    };
-    let new = stdout_text(&run_ok_with(
-        git,
-        repo,
-        &[
-            "-c",
-            name_cfg.as_str(),
-            "-c",
-            email_cfg.as_str(),
-            "-c",
-            "commit.gpgsign=false",
-            "commit-tree",
-            tree.as_str(),
-            "-p",
-            base,
-        ],
-        &commit_opts,
-    )?);
-    Ok(Some(new))
+        &["write-tree"],
+        &idx_opts,
+    )?))
 }
 
 // ---------------------------------------------------------------------------
