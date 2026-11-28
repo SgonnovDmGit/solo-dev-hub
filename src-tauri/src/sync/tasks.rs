@@ -38,6 +38,10 @@ pub struct SyncTasksReport {
 /// Who an event belongs to: given the id of a task, the GitHub login of the
 /// participant whose commit caused it (`None` = this install).
 type AuthorOf<'a> = &'a dyn Fn(&str) -> Option<String>;
+type TaskClocks<'a> = (
+    &'a crate::sync::edit_clocks::ClockLedger,
+    &'a crate::sync::edit_clocks::ClockLedger,
+);
 
 struct CoreOpts<'a> {
     author: AuthorOf<'a>,
@@ -230,6 +234,7 @@ pub fn sync_tasks_incoming(
     prev: (&str, &str),
     head: (Option<&str>, Option<&str>),
     author_of: AuthorOf,
+    clocks: Option<TaskClocks<'_>>,
 ) -> Result<SyncTasksReport, String> {
     let mut changed: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Some(text) = head.0 {
@@ -276,10 +281,7 @@ pub fn sync_tasks_incoming(
             author: author_of,
             only_ids: Some(&changed),
             cleanup: false,
-            // Incoming deltas never consumed ledgers in v1.25.0; T-000285 is
-            // the separate task that will add HEAD-snapshot plumbing. When it
-            // lands it must use the same activation gate as the disk run.
-            clocks: None,
+            clocks,
         },
     )
 }
@@ -1465,7 +1467,7 @@ mod tests {
             "T-000001 | A | 1 | low | in-progress",
         );
         let by_helper = |_: &str| Some("helper".to_string());
-        sync_tasks_incoming(&db, rid, (prev, ""), (Some(&head), None), &by_helper).unwrap();
+        sync_tasks_incoming(&db, rid, (prev, ""), (Some(&head), None), &by_helper, None).unwrap();
 
         let todos = db.list_tasks_by_repo(rid, "todo").unwrap();
         let status = |id: &str| {
@@ -1482,7 +1484,8 @@ mod tests {
         assert_eq!(evs, vec![("taken".to_string(), Some("helper".to_string()))]);
         // nothing changed -> nothing done
         let again =
-            sync_tasks_incoming(&db, rid, (&head, ""), (Some(&head), None), &by_helper).unwrap();
+            sync_tasks_incoming(&db, rid, (&head, ""), (Some(&head), None), &by_helper, None)
+                .unwrap();
         assert_eq!(again.events_emitted, 0);
     }
 

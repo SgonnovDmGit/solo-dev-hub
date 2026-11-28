@@ -2732,17 +2732,18 @@ impl Authors {
         git: &GitBinary,
         root: &Path,
         from: Option<&str>,
+        head: &str,
         path: &str,
     ) -> Option<Vec<String>> {
         let from = from?;
-        if !git_sync::is_ancestor(git, root, from, "HEAD").unwrap_or(false) {
+        if !git_sync::is_ancestor(git, root, from, head).unwrap_or(false) {
             return None;
         }
         let out = spawn_cmd(&git.0)
             .args([
                 "log",
                 "--format=%(trailers:key=SDH-Participant,valueonly)",
-                &format!("{}..HEAD", from),
+                &format!("{from}..{head}"),
                 "--",
                 path,
             ])
@@ -2854,30 +2855,44 @@ pub fn import_incoming(
     let mut done: Vec<&str> = Vec::new();
     let mut skip_reconcile = false;
     let active = protocol_blob(git, root, &head)?.is_some();
-    let validate = |rel| {
-        if active {
-            if let Some(ledger) = committed_ledger(git, root, &head, rel, head_blob[rel].is_some())?
-            {
-                ledger.require_unfrozen(unix_now())?;
-            }
+    let read_clock = |rel| {
+        if !active {
+            return Ok(None);
         }
-        Ok::<_, String>(())
+        let ledger = committed_ledger(git, root, &head, rel, head_blob[rel].is_some())?;
+        if let Some(ledger) = &ledger {
+            ledger.require_unfrozen(unix_now())?;
+        }
+        Ok::<_, String>(ledger)
     };
 
     // Tasks.
     if pending(&imp, TODO_REL) || pending(&imp, DONE_REL) {
-        match validate(TODO_REL)
-            .and_then(|()| validate(DONE_REL))
-            .and_then(|()| import_tasks(db, git, root, repo_id, &imp, &head_blob, &authors))
-        {
+        let run = || {
+            use crate::sync::edit_clocks::ClockLedger;
+            let todo = read_clock(TODO_REL)?.unwrap_or_else(|| ClockLedger::new(TODO_REL));
+            let done = read_clock(DONE_REL)?.unwrap_or_else(|| ClockLedger::new(DONE_REL));
+            import_tasks(
+                db,
+                git,
+                root,
+                repo_id,
+                &imp,
+                &head,
+                &head_blob,
+                &authors,
+                active.then_some((&todo, &done)),
+            )
+        };
+        match run() {
             Ok(()) => done.extend([TODO_REL, DONE_REL]),
             Err(e) => errors.push(format!("tasks: {}", e)),
         }
     }
     // Bugs.
     if pending(&imp, BUGS_REL) {
-        match validate(BUGS_REL)
-            .and_then(|()| import_bugs(db, git, root, repo_id, &imp, &head_blob, &authors))
+        match read_clock(BUGS_REL)
+            .and_then(|_| import_bugs(db, git, root, repo_id, &imp, &head, &head_blob, &authors))
         {
             Ok(refused) => {
                 done.push(BUGS_REL);
@@ -2937,8 +2952,13 @@ fn import_tasks(
     root: &Path,
     repo_id: i64,
     imp: &ss::SharedImport,
+    head_oid: &str,
     head_blob: &BTreeMap<&str, Option<String>>,
     authors: &Authors,
+    clocks: Option<(
+        &crate::sync::edit_clocks::ClockLedger,
+        &crate::sync::edit_clocks::ClockLedger,
+    )>,
 ) -> Result<(), String> {
     let (st_todo, st_done) = (stored_pair(imp, TODO_REL), stored_pair(imp, DONE_REL));
     if st_todo.is_none() && st_done.is_none() {
@@ -2974,7 +2994,10 @@ fn import_tasks(
             continue;
         }
         let from = st.as_ref().and_then(|s| s.1.as_deref());
-        match (Authors::trailer_logins(git, root, from, p), logins.as_mut()) {
+        match (
+            Authors::trailer_logins(git, root, from, head_oid, p),
+            logins.as_mut(),
+        ) {
             (Some(l), Some(all)) => all.extend(l),
             _ => logins = None,
         }
@@ -2987,6 +3010,7 @@ fn import_tasks(
         (&prev_todo, &prev_done),
         (head_todo.as_deref(), head_done.as_deref()),
         &author_of,
+        clocks,
     )?;
     Ok(())
 }
@@ -3004,6 +3028,7 @@ fn import_bugs(
     root: &Path,
     repo_id: i64,
     imp: &ss::SharedImport,
+    head_oid: &str,
     head_blob: &BTreeMap<&str, Option<String>>,
     authors: &Authors,
 ) -> Result<Vec<String>, String> {
@@ -3049,7 +3074,7 @@ fn import_bugs(
     };
     let head_text = blob_text(git, root, head_sha)?;
     let from = stored.as_ref().and_then(|s| s.1.as_deref());
-    let rule = authors.rule(Authors::trailer_logins(git, root, from, BUGS_REL));
+    let rule = authors.rule(Authors::trailer_logins(git, root, from, head_oid, BUGS_REL));
     let author_of = |n: i64| authors.resolve(&rule, Some(n));
     Ok(bugs_sync::import_bug_delta(db, repo_id, &prev_text, &head_text, &author_of)?.refused)
 }
@@ -15248,6 +15273,84 @@ mod tests {
         g(d, &["add", "-A"]);
         g(d, &["commit", "-q", "-m", "base"]);
         dir
+    }
+
+    #[test]
+    fn incoming_tasks_use_the_committed_clocks_and_author() {
+        use crate::sync::clock_stamp::stamp_file_baseline;
+        use crate::sync::edit_clocks::{ledger_path, render_protocol, ClockLedger};
+        use crate::sync::merge_by_id::SharedFileKind;
+        let dir = stamp_fixture();
+        let root = dir.path();
+        let db = AppDb::new(PathBuf::from(":memory:")).unwrap();
+        let id = db
+            .insert_local_repository(root.to_str().unwrap(), "incoming", None, None)
+            .unwrap()
+            .id;
+        let done = "## 2026-11-27\n- T-000001 | task T-000001 | v1.0.0\n";
+        write(root, DONE_REL, done);
+        g(root, &["add", DONE_REL]);
+        g(root, &["commit", "-qm", "both rows before activation"]);
+        crate::sync::tasks::sync_tasks_for_repo(&db, id).unwrap();
+        record_own_commit(&db, &gb(), root, id, None);
+        assert_eq!(db.list_tasks_by_repo(id, "done").unwrap().len(), 1);
+        let todo = todo(&["T-000001"]).replace("| open |", "| in-progress |");
+        let ledger = |rel, kind, text, t| {
+            let mut l = ClockLedger::new(rel);
+            stamp_file_baseline(kind, text, &mut l, t, "fixture");
+            l.serialize().unwrap()
+        };
+        let committed = ledger(TODO_REL, SharedFileKind::Todo, &todo, 500);
+        write(root, TODO_REL, &todo);
+        write(root, CLOCK_REL, &committed);
+        write(
+            root,
+            &ledger_path(DONE_REL),
+            &ledger(DONE_REL, SharedFileKind::Done, done, 300),
+        );
+        write(
+            root,
+            PROTOCOL_PATH,
+            &render_protocol("2026-11-28T00:00:00Z", "abc"),
+        );
+        g(root, &["add", "-A"]);
+        g(
+            root,
+            &["commit", "-qm", "reopen\n\nSDH-Participant: helper"],
+        );
+        write(
+            root,
+            CLOCK_REL,
+            &ledger(TODO_REL, SharedFileKind::Todo, &todo, 100),
+        );
+        import_incoming(&db, &gb(), id, root).unwrap();
+        assert_eq!(db.list_tasks_by_repo(id, "todo").unwrap().len(), 1);
+        assert!(db.list_tasks_by_repo(id, "done").unwrap().is_empty());
+        write(root, CLOCK_REL, &committed);
+        import_incoming(&db, &gb(), id, root).unwrap();
+        crate::sync::tasks::sync_tasks_for_repo(&db, id).unwrap();
+        let events = db
+            .read_timeline_filtered(
+                &crate::models::TimelineFilter {
+                    start_date: "1970-01-01".into(),
+                    end_date: "2100-01-01".into(),
+                    event_kinds: None,
+                    project_ids: None,
+                    repo_ids: Some(vec![id]),
+                    search: None,
+                    author: None,
+                    author_is_me: false,
+                },
+                0,
+                100,
+            )
+            .unwrap();
+        let reopened: Vec<_> = events
+            .iter()
+            .filter(|e| e.event_type == "reopened")
+            .collect();
+        assert_eq!(reopened.len(), 1, "{events:?}");
+        assert_eq!(reopened[0].author.as_deref(), Some("helper"));
     }
 
     fn worktree_clock(d: &Path) -> Option<String> {
