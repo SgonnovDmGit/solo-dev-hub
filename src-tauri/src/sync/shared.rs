@@ -12792,7 +12792,19 @@ mod tests {
     #[test]
     fn main_plumbs_a_merged_todo_into_a_participant_branch() {
         let fx = two_installs();
+        // This fixture calls shared phases directly, bypassing the project
+        // sync that normally renders these attributes before committing.
+        write(
+            &fx.main_dir,
+            ".gitattributes",
+            &format!("{}\n", SHARED_ATTRIBUTE_LINES.join("\n")),
+        );
+        g(&fx.main_dir, &["add", ".gitattributes"]);
+        g(&fx.main_dir, &["commit", "-qm", "shared merge attributes"]);
+        g(&fx.main_dir, &["push", "-q", "origin", "dev"]);
         fx.make_participant();
+        assert!(g(&fx.main_dir, &["check-attr", "merge", "--", CLOCK_REL])
+            .ends_with(": merge: sdhclocks"));
         // The helper adds a task on its own branch.
         write(&fx.helper_dir, "docs/todo.md", &todo(&["T-500000"]));
         fx.sync_helper();
