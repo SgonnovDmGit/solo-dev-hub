@@ -12805,6 +12805,7 @@ mod tests {
             .unwrap()
             .contains("T-500000"));
         fx.sync_main(); // main's dev fast-forwards to the helper's task
+        crate::sync::shared_e2e_tests::arm_driver(&fx.main_dir);
         assert!(fs::read_to_string(fx.main_dir.join("docs/todo.md"))
             .unwrap()
             .contains("T-500000"));
@@ -12861,7 +12862,7 @@ mod tests {
         // committed by the pass above) and merges the divergence itself —
         // no Merge button click.
         let out = fx.sync_main();
-        assert_eq!(fx.main_status(), None);
+        assert_eq!(fx.main_status(), None, "{:?}", out.issues);
         assert_eq!(fx.main_status_detail(), None);
         assert!(out.committed.contains(&"api".to_string()));
         let parents = g(&fx.main_dir, &["rev-list", "--parents", "-n", "1", "HEAD"]);
