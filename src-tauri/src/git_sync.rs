@@ -16,6 +16,8 @@
 // Consumed by the contributor-mode tasks that follow (T-000218, T-000220).
 #![allow(dead_code)]
 
+pub(crate) mod transport;
+
 use crate::git_ops::{self, GitBinary, RepoState};
 use std::ffi::OsStr;
 use std::fmt;

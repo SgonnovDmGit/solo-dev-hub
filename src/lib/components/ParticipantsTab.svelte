@@ -10,6 +10,8 @@
 
   interface Props {
     rows: ParticipantRow[];
+    loading?: boolean;
+    readFailed?: boolean;
     /** Offer "Подтвердить" (the owner's install). */
     isOwnerInstall: boolean;
     /** Login of the request being approved right now. */
@@ -27,6 +29,8 @@
 
   let {
     rows,
+    loading = false,
+    readFailed = false,
     isOwnerInstall,
     approving,
     onApprove,
@@ -87,9 +91,11 @@
       {/if}
     </div>
   {/if}
-  {#if rows.length === 0}
+  {#if rows.length === 0 && loading}
+    <div class="empty" role="status">{$tStore('shared.participantsLoading')}</div>
+  {:else if rows.length === 0 && !readFailed}
     <div class="empty">{$tStore('shared.participantsEmpty' as any)}</div>
-  {:else}
+  {:else if rows.length > 0}
     <table>
       <thead>
         <tr>

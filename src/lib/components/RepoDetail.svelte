@@ -83,6 +83,11 @@
   let activatingChrono = $state(false);
   // The repo `structure` and `joinRequests` were loaded for; null while loading.
   let sharedDataRepoId = $state<number | null>(null);
+  let sharedRead = 0;
+  let structureLoaded = $state(false);
+  let structureError = $state('');
+  let requestsError = $state('');
+  let gateError = $state('');
   let approving = $state<string | null>(null);
   // Why switching shared mode on was refused (project / dev branch missing).
   let preflightErrors = $state<string[]>([]);
@@ -138,33 +143,29 @@
 
   async function loadSharedDetails() {
     const id = repo?.id;
+    const read = ++sharedRead;
+    const current = () => read === sharedRead && repo?.id === id;
     if (id === undefined || !isShared) {
       structure = null;
       joinRequests = [];
+      chronoGate = null;
       sharedDataRepoId = null;
+      structureLoaded = false;
+      structureError = requestsError = gateError = '';
       return;
     }
     const owner = isOwnerInstall;
-    try {
-      const [s, r, g] = await Promise.all([
-        getRepoStructure(id),
-        owner ? listJoinRequests(id) : Promise.resolve([] as JoinRequest[]),
-        owner ? chronologyGate(id).catch(() => null) : Promise.resolve(null),
-      ]);
-      if (repo?.id === id) {
-        structure = s;
-        joinRequests = r;
-        chronoGate = g;
-        sharedDataRepoId = id;
-      }
-    } catch {
-      if (repo?.id === id) {
-        structure = null;
-        joinRequests = [];
-        chronoGate = null;
-        sharedDataRepoId = null;
-      }
-    }
+    await Promise.all([
+      getRepoStructure(id).then(s => {
+        if (current()) { structure = s; structureLoaded = true; structureError = ''; }
+      }, e => { if (current()) { structure = null; structureError = String(e); } }),
+      (owner ? listJoinRequests(id) : Promise.resolve([] as JoinRequest[])).then(r => {
+        if (current()) { joinRequests = r; sharedDataRepoId = id; requestsError = ''; }
+      }, e => { if (current()) { joinRequests = []; sharedDataRepoId = null; requestsError = String(e); } }),
+      (owner ? chronologyGate(id) : Promise.resolve(null)).then(g => {
+        if (current()) { chronoGate = g; gateError = ''; }
+      }, e => { if (current()) { chronoGate = null; gateError = String(e); } }),
+    ]);
   }
 
   // Another repo: drop the previous one's structure and requests at once, so
@@ -176,6 +177,8 @@
     joinRequests = [];
     chronoGate = null;
     sharedDataRepoId = null;
+    structureLoaded = false;
+    structureError = requestsError = gateError = '';
     preflightErrors = [];
   });
 
@@ -231,8 +234,8 @@
 
   // T-000266: the owner confirmed the activation — one commit on dev.
   async function handleActivateChronology() {
-    if (!repo || activatingChrono || sharedDataRepoId !== repo.id) return;
-    const repoId = sharedDataRepoId;
+    if (!repo || activatingChrono || !isOwnerInstall || !chronoGate?.ready) return;
+    const repoId = repo.id;
     activatingChrono = true;
     try {
       const res = await activateChronology(repoId);
@@ -917,7 +920,7 @@
           class:active={activeTab === 'participants'}
           onclick={() => (activeTab = 'participants')}
           type="button"
-        >{$tStore('shared.tabParticipants' as any).replace('{0}', String(participantRows.length))}</button>
+        >{$tStore('shared.tabParticipants' as any).replace('{0}', structureError || requestsError ? '—' : structureLoaded && sharedDataRepoId === repo.id ? String(participantRows.length) : '…')}</button>
       {/if}
       {#if !isContributor}
         <button
@@ -984,8 +987,13 @@
         </div>
       {/if}
     {:else if activeTab === 'participants'}
+      {#if structureError}<p role="status">{$tStore('shared.structureFailed').replace('{0}', structureError)}</p>{/if}
+      {#if requestsError}<p role="status">{$tStore('shared.requestsFailed').replace('{0}', requestsError)}</p>{/if}
+      {#if gateError}<p role="status">{$tStore('shared.gateFailed').replace('{0}', gateError)}</p>{/if}
       <ParticipantsTab
         rows={participantRows}
+        loading={!structureError && (!structureLoaded || (!requestsError && sharedDataRepoId !== repo.id))}
+        readFailed={Boolean(structureError || requestsError)}
         {isOwnerInstall}
         {approving}
         onApprove={handleApprove}

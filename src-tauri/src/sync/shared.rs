@@ -1312,12 +1312,20 @@ fn last_version_sha(git: &GitBinary, root: &Path, rev: &str, path: &str) -> Opti
 /// the deletion stands — re-adding it would be the oscillation the REQ-018
 /// archaeology documented — and a live winner adopts only when the
 /// remote's content IS that winner.
-fn clock_verdict_for_adopt(git: &GitBinary, root: &Path, remote: &str, path: &str) -> Option<bool> {
+fn clock_verdict_for_adopt(
+    git: &GitBinary,
+    root: &Path,
+    merged: &str,
+    remote: &str,
+    path: &str,
+) -> Option<bool> {
     use crate::sync::edit_clocks::{
         ledger_file_name, value_hash, ClockLedger, CLOCKS_DIR, FILE_KEY,
     };
     let clock_rel = format!("{}/{}", CLOCKS_DIR, ledger_file_name(path));
-    let entry = read_worktree(root, &clock_rel)
+    let entry = git_sync::show_file(git, root, merged, &clock_rel)
+        .ok()
+        .flatten()
         .and_then(|bytes| ClockLedger::parse(&bytes, &clock_rel).ok())
         .and_then(|l| l.get(FILE_KEY).cloned())
         .filter(|e| !e.is_quarantined(unix_now()))?;
@@ -2391,7 +2399,40 @@ fn plumb_into_branch(
     held_skills: &Option<BTreeSet<String>>,
     clock_diags: &mut Vec<String>,
 ) -> Result<BranchCommit, String> {
-    let refname = local_ref(branch);
+    let tip = git_sync::rev_parse(git, root, &local_ref(branch))?
+        .ok_or_else(|| format!("branch '{branch}' disappeared before publication"))?;
+    let Some(new) = worktree_commit_on_tip(
+        git,
+        root,
+        &tip,
+        pathspec,
+        login,
+        approved,
+        held_skills,
+        clock_diags,
+    )?
+    else {
+        return Ok(BranchCommit::NothingToCommit);
+    };
+    Ok(
+        if git_sync::transport::advance(git, root, branch, Some(&tip), &new)? {
+            BranchCommit::Committed { sha: new }
+        } else {
+            BranchCommit::RefMoved
+        },
+    )
+}
+
+fn worktree_commit_on_tip(
+    git: &GitBinary,
+    root: &Path,
+    refname: &str,
+    pathspec: &[String],
+    login: &str,
+    approved: &[String],
+    held_skills: &Option<BTreeSet<String>>,
+    clock_diags: &mut Vec<String>,
+) -> Result<Option<String>, String> {
     let base_rev = git_sync::merge_base(git, root, "HEAD", &refname)?;
     let br_tree = ls_tree(git, root, &refname, pathspec)?;
     let base_tree = match &base_rev {
@@ -2438,13 +2479,13 @@ fn plumb_into_branch(
         });
     }
     if changes.is_empty() {
-        return Ok(BranchCommit::NothingToCommit);
+        return Ok(None);
     }
     let (subject, body) = commit_message(login);
-    git_sync::commit_files_to_branch(
+    git_sync::commit_files_onto_rev(
         git,
         root,
-        branch,
+        &refname,
         &changes,
         &format!("{}\n\n{}", subject, body),
         SDH_COMMIT_NAME,
@@ -2879,6 +2920,9 @@ struct RepoPass {
     /// Lower-cased non-current recipient branches that hold commits that are
     /// not ours: never plumbed into, never pushed.
     blocked: HashSet<String>,
+    /// Do not plumb into a private branch; publish shared paths on origin's tip.
+    detached_only: HashSet<String>,
+    checked_merges: HashSet<String>,
     committed: bool,
     /// Rules whose canon this pass took from the owner (T-000224).
     canon_changed: Vec<String>,
@@ -2994,17 +3038,6 @@ impl RepoPass {
         });
     }
 
-    /// `NeedsManualMerge` for `branch`; `current` is true when it is checked out.
-    fn note_diverged(&mut self, branch: &str, current: bool) {
-        self.notes.push(StatusNote {
-            status: SharedStatus::NeedsManualMerge,
-            detail: diverged_detail(branch, current),
-            diverged: Some((branch.to_string(), current)),
-            rejected_branch: None,
-            ui: None,
-        });
-    }
-
     /// `RemoteFileStale` for `branch`: the remote tip restores content the
     /// shared timeline superseded. `diverged` stays `None` — the UI detail
     /// carries the branch and the refused paths, and nothing in it may arm
@@ -3026,17 +3059,19 @@ impl RepoPass {
     /// `NeedsManualMerge` after the sync's own merge attempt hit real
     /// conflicts — the settled issue's detail names the files so the user
     /// sees WHAT conflicts, not only that it diverged (T-000248).
-    fn note_conflict(&mut self, branch: &str, files: &[String]) {
+    fn note_conflict(
+        &mut self,
+        branch: &str,
+        files: &[String],
+        current: bool,
+        worktree: Option<&Path>,
+    ) {
         self.notes.push(StatusNote {
             status: SharedStatus::NeedsManualMerge,
-            detail: format!(
-                "{} — conflict in: {}",
-                diverged_detail(branch, true),
-                files.join(", ")
-            ),
-            diverged: Some((branch.to_string(), true)),
+            detail: format!("{branch}: conflict in: {}", files.join(", ")),
+            diverged: Some((branch.to_string(), current)),
             rejected_branch: None,
-            ui: None,
+            ui: Some(serde_json::json!({ "branch": branch, "current": current, "files": files, "worktree": worktree }).to_string()),
         });
     }
 
@@ -3309,12 +3344,24 @@ fn local_only_commits_are_ours(git: &GitBinary, root: &Path, branch: &str) -> Re
 fn local_tip_if_ours(git: &GitBinary, root: &Path, branch: &str) -> Result<Option<String>, String> {
     let tip = git_sync::rev_parse(git, root, &local_ref(branch))?
         .ok_or_else(|| format!("branch '{}' does not exist", branch))?;
-    let remote = remote_ref(branch);
+    let remote = git_sync::rev_parse(git, root, &remote_ref(branch))?;
+    Ok(commits_are_ours(git, root, &tip, remote.as_deref(), false)?.then_some(tip))
+}
+
+const TRANSPORT_MERGE_SUBJECT: &str = "chore(sdh-sync): merge transport histories";
+
+fn commits_are_ours(
+    git: &GitBinary,
+    root: &Path,
+    tip: &str,
+    remote: Option<&str>,
+    allow_transport_merge: bool,
+) -> Result<bool, String> {
     let mut args: Vec<String> = vec!["rev-list".into(), "--reverse".into()];
-    if git_sync::rev_parse(git, root, &remote)?.is_some() {
+    if let Some(remote) = remote {
         args.push(format!("{}..{}", remote, tip));
     } else {
-        args.push(tip.clone());
+        args.push(tip.to_string());
         args.push("--not".into());
         args.push(format!("--remotes={}", REMOTE));
     }
@@ -3359,17 +3406,35 @@ fn local_tip_if_ours(git: &GitBinary, root: &Path, branch: &str) -> Result<Optio
             lines.next().unwrap_or(""),
         );
         let has_trailer = lines.any(|l| l.starts_with("SDH-Participant:"));
-        if name != SDH_COMMIT_NAME
-            || email != SDH_COMMIT_EMAIL
-            || parents.split_whitespace().count() != 1
-            || (subject != "chore(sdh-sync): sync shared files"
-                && subject != REMOVAL_SUBJECT
-                && subject != PROPOSAL_SUBJECT
-                && subject != DECISION_SUBJECT)
-            || !has_trailer
-        {
-            return Ok(None);
+        if name != SDH_COMMIT_NAME || email != SDH_COMMIT_EMAIL || !has_trailer {
+            return Ok(false);
         }
+        let parents = parents.split_whitespace().collect::<Vec<_>>();
+        let baseline = match parents.as_slice() {
+            [p] if matches!(
+                subject,
+                "chore(sdh-sync): sync shared files"
+                    | REMOVAL_SUBJECT
+                    | PROPOSAL_SUBJECT
+                    | DECISION_SUBJECT
+            ) =>
+            {
+                *p
+            }
+            [_, p] if subject == TRANSPORT_MERGE_SUBJECT && allow_transport_merge => {
+                // The second parent must already belong to the destination.
+                // rev-list above checks every unpublished first-parent commit
+                // too; a trailer alone never authorizes private ancestry.
+                let Some(remote) = remote else {
+                    return Ok(false);
+                };
+                if !git_sync::is_ancestor(git, root, p, remote)? {
+                    return Ok(false);
+                }
+                *p
+            }
+            _ => return Ok(false),
+        };
         let files = git_bytes(
             git,
             root,
@@ -3379,29 +3444,17 @@ fn local_tip_if_ours(git: &GitBinary, root: &Path, branch: &str) -> Result<Optio
                 "--name-only",
                 "-r",
                 "-z",
+                "--no-renames",
+                baseline,
                 commit,
             ],
             &[],
         )?;
         if split_nul(&files).iter().any(|f| !path_in_specs(f, &specs)) {
-            return Ok(None);
+            return Ok(false);
         }
     }
-    Ok(Some(tip))
-}
-
-fn diverged_detail(branch: &str, current: bool) -> String {
-    if current {
-        format!(
-            "{b}: the local branch and origin/{b} have diverged (use the Merge button)",
-            b = branch
-        )
-    } else {
-        format!(
-            "{b}: the branch is not checked out and has diverged or holds commits that are not sync commits - run `git fetch`, then merge origin/{b} into {b} by hand",
-            b = branch
-        )
-    }
+    Ok(true)
 }
 
 // ----- phase A ---------------------------------------------------------------------------
@@ -3608,6 +3661,8 @@ fn new_pass(repo: &Repository, root: &Path, login: &str) -> RepoPass {
         net_ok: true,
         fetched: false,
         blocked: HashSet::new(),
+        detached_only: HashSet::new(),
+        checked_merges: HashSet::new(),
         committed: false,
         canon_changed: Vec::new(),
         admin_checks: Vec::new(),
@@ -4414,11 +4469,21 @@ fn after_fetch(db: &AppDb, git: &GitBinary, pass: &mut RepoPass, gen0: u64) {
                 }
                 let merge_only = !recipients.iter().any(|r| same_branch(r, b));
                 let remote = remote_ref(b);
-                let has_remote =
-                    matches!(git_sync::rev_parse(git, &pass.root, &remote), Ok(Some(_)));
+                let remote_oid = match git_sync::rev_parse(git, &pass.root, &remote) {
+                    Ok(oid) => oid,
+                    Err(e) => {
+                        pass.blocked.insert(b.to_ascii_lowercase());
+                        pass.issue(
+                            repo_issue(Code::AutocommitFailed, &pass.repo)
+                                .target(b)
+                                .detail(e),
+                        );
+                        continue;
+                    }
+                };
                 let is_current = cur.as_deref().is_some_and(|c| same_branch(c, b));
                 if is_current {
-                    if !has_remote {
+                    if remote_oid.is_none() {
                         continue;
                     }
                     let ff = ff_current(
@@ -4438,6 +4503,17 @@ fn after_fetch(db: &AppDb, git: &GitBinary, pass: &mut RepoPass, gen0: u64) {
                     // unevaluated.
                     if ff.is_ok() {
                         pass.stale_checked = true;
+                    }
+                    if pass.fetched
+                        && matches!(
+                            ff,
+                            Ok(FfResult::Clean
+                                | FfResult::Merged
+                                | FfResult::Conflict { .. }
+                                | FfResult::Stale { .. })
+                        )
+                    {
+                        pass.checked_merges.insert(b.to_ascii_lowercase());
                     }
                     match ff {
                         Ok(FfResult::Clean) => {}
@@ -4468,12 +4544,13 @@ fn after_fetch(db: &AppDb, git: &GitBinary, pass: &mut RepoPass, gen0: u64) {
                             }
                         }
                         Ok(FfResult::Conflict { files }) => {
-                            pass.note_conflict(b, &files);
+                            pass.blocked.insert(b.to_ascii_lowercase());
+                            pass.note_conflict(b, &files, true, None);
                         }
                         Ok(FfResult::Refused { reason }) => {
-                            pass.note_diverged(b, true);
+                            pass.blocked.insert(b.to_ascii_lowercase());
                             pass.issue(
-                                repo_issue(Code::AutocommitFailed, &pass.repo)
+                                repo_issue(Code::SharedMergeDeferred, &pass.repo)
                                     .target(b)
                                     .detail(reason),
                             );
@@ -4493,74 +4570,15 @@ fn after_fetch(db: &AppDb, git: &GitBinary, pass: &mut RepoPass, gen0: u64) {
                     }
                     continue;
                 }
-                // Not the current branch: it may only ever hold our own sync commits.
-                let mut check = true;
-                if has_remote {
-                    // T-000260: a stale remote must not be adopted — neither
-                    // by a fast-forward of the local ref nor by the diverged
-                    // branch's reset onto it. The gate runs only when a local
-                    // `b` exists to protect (no local tip → the remote is
-                    // adopted wholesale, which is its owner's business).
-                    let merge_base = git_sync::merge_base(git, &pass.root, b, &remote)
-                        .ok()
-                        .flatten();
-                    let stale = stale_remote_paths(
-                        git,
-                        &pass.root,
-                        b,
-                        &remote,
-                        merge_base.as_deref(),
-                        &pathspec,
+                if let Err(e) = settle_recipient(git, pass, b, remote_oid.as_deref(), &pathspec) {
+                    pass.blocked.insert(b.to_ascii_lowercase());
+                    pass.issue(
+                        repo_issue(Code::SharedMergeDeferred, &pass.repo)
+                            .target(b)
+                            .detail(e),
                     );
-                    if !stale.is_empty() {
-                        check = false;
-                        pass.stale_refused.insert(b.to_ascii_lowercase());
-                        pass.note_remote_stale(b, &stale);
-                    } else {
-                        match git_sync::fast_forward_ref(git, &pass.root, b, &remote) {
-                            Ok(FfOutcome::Diverged) => {
-                                check = false;
-                                let tip = if pass.fetched {
-                                    local_tip_if_ours(git, &pass.root, b).unwrap_or(None)
-                                } else {
-                                    None
-                                };
-                                let reset = tip.is_some_and(|t| {
-                                    reset_to_origin(git, &pass.root, b, &t).unwrap_or(false)
-                                });
-                                if !reset {
-                                    pass.blocked.insert(b.to_ascii_lowercase());
-                                    pass.note_diverged(b, false);
-                                }
-                            }
-                            Ok(FfOutcome::LocalAhead) => {}
-                            Ok(_) => check = false,
-                            Err(e) => {
-                                check = false;
-                                let issue =
-                                    repo_issue(Code::AutocommitFailed, &pass.repo).detail(e);
-                                pass.issue(issue)
-                            }
-                        }
-                    }
-                }
-                let exists = matches!(
-                    git_sync::rev_parse(git, &pass.root, &local_ref(b)),
-                    Ok(Some(_))
-                );
-                if check && exists {
-                    match local_only_commits_are_ours(git, &pass.root, b) {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            pass.blocked.insert(b.to_ascii_lowercase());
-                            pass.note_diverged(b, false);
-                        }
-                        Err(e) => {
-                            pass.blocked.insert(b.to_ascii_lowercase());
-                            let issue = repo_issue(Code::AutocommitFailed, &pass.repo).detail(e);
-                            pass.issue(issue)
-                        }
-                    }
+                } else if pass.fetched && remote_oid.is_some() {
+                    pass.checked_merges.insert(b.to_ascii_lowercase());
                 }
             }
             // T-000248: an unrestored merge ends the mutating tail — no
@@ -4625,6 +4643,131 @@ fn after_fetch(db: &AppDb, git: &GitBinary, pass: &mut RepoPass, gen0: u64) {
             }
         }
     }
+}
+
+/// Only a recipient other than the configured checkout's current branch.
+/// Determine ancestry before deciding whether a worktree needs a write.
+fn settle_recipient(
+    git: &GitBinary,
+    pass: &mut RepoPass,
+    branch: &str,
+    remote: Option<&str>,
+    paths: &[String],
+) -> Result<(), String> {
+    let root = &pass.root;
+    let local = git_sync::rev_parse(git, root, &local_ref(branch))?;
+    if let Some(remote) = remote {
+        if local.as_deref() == Some(remote) {
+            return Ok(());
+        }
+        let base = match local.as_deref() {
+            Some(local) => git_sync::merge_base(git, root, local, remote)?,
+            None => None,
+        };
+        if base.as_deref() != Some(remote) {
+            if let Some(local) = local.as_deref() {
+                let stale = stale_remote_paths(git, root, local, remote, base.as_deref(), paths);
+                if !stale.is_empty() {
+                    pass.stale_refused.insert(branch.to_ascii_lowercase());
+                    pass.note_remote_stale(branch, &stale);
+                    return Ok(());
+                }
+                if base.as_deref() != Some(local) {
+                    if !commits_are_ours(git, root, local, Some(remote), true)? {
+                        pass.detached_only.insert(branch.to_ascii_lowercase());
+                        return Ok(());
+                    }
+                    if !pass.fetched || !pass.driver_ready || base.is_none() {
+                        return Err(format!("{branch}: merge requires a fresh fetch, common ancestor and registered driver"));
+                    }
+                    let msg = format!(
+                        "{TRANSPORT_MERGE_SUBJECT}\n\nSDH-Participant: {}",
+                        pass.login
+                    );
+                    let merged = match git_sync::transport::merge_candidate(
+                        git,
+                        root,
+                        branch,
+                        local,
+                        remote,
+                        &msg,
+                        SDH_COMMIT_NAME,
+                        SDH_COMMIT_EMAIL,
+                    )? {
+                        git_sync::transport::Candidate::Merged(sha) => sha,
+                        git_sync::transport::Candidate::Conflict { files, worktree } => {
+                            pass.blocked.insert(branch.to_ascii_lowercase());
+                            pass.note_conflict(branch, &files, false, worktree.as_deref());
+                            return Ok(());
+                        }
+                    };
+                    let restores =
+                        remote_re_adds(git, root, &merged, remote, base.as_deref(), paths)?;
+                    let (subject, body) = commit_message(&pass.login);
+                    let result = if restores.is_empty() {
+                        merged
+                    } else {
+                        git_sync::commit_files_onto_rev(
+                            git,
+                            root,
+                            &merged,
+                            &restores,
+                            &format!("{subject}\n\n{body}"),
+                            SDH_COMMIT_NAME,
+                            SDH_COMMIT_EMAIL,
+                        )?
+                        .unwrap_or(merged)
+                    };
+                    if !commits_are_ours(git, root, &result, Some(remote), true)? {
+                        return Err(format!(
+                            "{branch}: merge would publish non-transport changes"
+                        ));
+                    }
+                    // Historical SDH authorship doesn't grant today's role
+                    // permission to publish every path in those old commits.
+                    let mut allowed = paths.to_vec();
+                    match pass.role {
+                        Some(Role::Main) => allowed.push(rp::RULE_DECISIONS_REL_DIR.into()),
+                        Some(Role::Contributor) => allowed.push(rp::RULE_PROPOSALS_REL_DIR.into()),
+                        _ => {}
+                    }
+                    let delta = git_bytes(
+                        git,
+                        root,
+                        &["diff", "--no-renames", "--name-only", "-z", remote, &result],
+                        &[],
+                    )?;
+                    if split_nul(&delta)
+                        .iter()
+                        .any(|p| !path_in_specs(p, &allowed))
+                    {
+                        pass.detached_only.insert(branch.to_ascii_lowercase());
+                        return Ok(());
+                    }
+                    if git_sync::rev_parse(git, root, &remote_ref(branch))?.as_deref()
+                        != Some(remote)
+                        || !git_sync::transport::advance(git, root, branch, Some(local), &result)?
+                    {
+                        return Err(format!("{branch}: tips changed; retry after fetch"));
+                    }
+                    pass.committed = true;
+                    return Ok(());
+                }
+            }
+            if git_sync::rev_parse(git, root, &remote_ref(branch))?.as_deref() != Some(remote)
+                || !git_sync::transport::advance(git, root, branch, local.as_deref(), remote)?
+            {
+                return Err(format!("{branch}: tips changed; retry after fetch"));
+            }
+            return Ok(());
+        }
+    }
+    if let Some(local) = local {
+        if !commits_are_ours(git, root, &local, remote, true)? {
+            pass.detached_only.insert(branch.to_ascii_lowercase());
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -5569,19 +5712,46 @@ fn adopt_remote_re_adds(
     merge_base: Option<&str>,
     pathspec: &[String],
 ) -> Result<(), String> {
+    for change in remote_re_adds(git, root, "HEAD", remote, merge_base, pathspec)? {
+        let out = spawn_cmd(&git.0)
+            .args(["checkout", remote, "--"])
+            .arg(&change.rel_path)
+            .current_dir(root)
+            .output()
+            .map_err(|e| format!("git checkout failed to start: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "git checkout {}: {}",
+                change.rel_path.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn remote_re_adds(
+    git: &GitBinary,
+    root: &Path,
+    merged: &str,
+    remote: &str,
+    merge_base: Option<&str>,
+    pathspec: &[String],
+) -> Result<Vec<FileChange>, String> {
     let mut active = None;
-    for path in ls_tree(git, root, remote, pathspec)?
-        .into_keys()
-        .filter(|p| !is_excluded_file(p))
+    let mut restores = Vec::new();
+    for (path, (mode, sha)) in ls_tree_with_modes(git, root, remote, pathspec)?
+        .into_iter()
+        .filter(|(p, _)| !is_excluded_file(p))
     {
         // An existing tree or gitlink also owns this path, not only a blob.
-        if git_sync::blob_sha_at(git, root, "HEAD", &path)?.is_some() {
+        if git_sync::blob_sha_at(git, root, merged, &path)?.is_some() {
             continue;
         }
         let clocked =
-            *active.get_or_insert_with(|| protocol_active_in(git, root, &["HEAD", remote]));
+            *active.get_or_insert_with(|| protocol_active_in(git, root, &[merged, remote]));
         let touched = match clocked
-            .then(|| clock_verdict_for_adopt(git, root, remote, &path))
+            .then(|| clock_verdict_for_adopt(git, root, merged, remote, &path))
             .flatten()
         {
             // The clock verdict is unconditional post-activation (T-000274).
@@ -5614,23 +5784,14 @@ fn adopt_remote_re_adds(
                 }
             },
         };
-        if !touched {
-            continue;
-        }
-        let out = spawn_cmd(&git.0)
-            .args(["checkout", remote, "--", path.as_str()])
-            .current_dir(root)
-            .output()
-            .map_err(|e| format!("git checkout failed to start: {}", e))?;
-        if !out.status.success() {
-            return Err(format!(
-                "git checkout exit {}: {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
-            ));
+        if touched {
+            restores.push(FileChange {
+                rel_path: path.into(),
+                content: Some(FileContent::Blob { sha, mode }),
+            });
         }
     }
-    Ok(())
+    Ok(restores)
 }
 
 /// Bring the CURRENT branch up to `remote`: fast-forward when it is only
@@ -5808,6 +5969,27 @@ fn settle_status(db: &AppDb, pass: &RepoPass, out: &mut SharedOutcome) {
     let new_detail = best.and_then(|n| n.ui_detail());
     let old_state = db.get_shared_state(pass.repo.id).ok();
     let old = old_state.as_ref().and_then(|s| s.shared_status.clone());
+    if old.as_deref() == Some(SharedStatus::NeedsManualMerge.as_str())
+        && (new.is_none() || new == Some(SharedStatus::FetchFailed.as_str()))
+    {
+        let detail = old_state
+            .as_ref()
+            .and_then(|s| s.shared_status_detail.as_deref())
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+        let warned = detail
+            .as_ref()
+            .and_then(|d| d.get("branch"))
+            .and_then(|b| b.as_str());
+        if !pass.fetched
+            || warned.is_some_and(|b| !pass.checked_merges.contains(&b.to_ascii_lowercase()))
+        {
+            if let Some(n) = best {
+                out.issues
+                    .push(repo_issue(n.status.issue_code(), &pass.repo).detail(&n.detail));
+            }
+            return;
+        }
+    }
     // T-000260: a `RemoteFileStale` verdict clears only when the gate
     // actually evaluated the remote this pass (a successful check that
     // flagged nothing, a merge, or a repair). A pass that settled nothing —
@@ -6371,6 +6553,9 @@ fn phase_b_repo(db: &AppDb, git: &GitBinary, pass: &mut RepoPass) {
 
     let recipients = pass.recipients.clone();
     for b in &recipients {
+        if pass.is_blocked(b) {
+            continue;
+        }
         let is_current = cur.as_deref().is_some_and(|c| same_branch(c, b));
         if is_current {
             // T-000244: markers this branch still tracks leave it as deletions
@@ -6433,7 +6618,7 @@ fn phase_b_repo(db: &AppDb, git: &GitBinary, pass: &mut RepoPass) {
                 }
             }
         } else {
-            if pass.is_blocked(b) {
+            if pass.detached_only.contains(&b.to_ascii_lowercase()) {
                 continue;
             }
             // The branch must exist locally (phase A creates it from origin).
@@ -6453,10 +6638,20 @@ fn phase_b_repo(db: &AppDb, git: &GitBinary, pass: &mut RepoPass) {
                 &mut clock_diags,
             ) {
                 Ok(BranchCommit::Committed { .. }) => pass.committed = true,
-                // RefMoved: left for the next sync.
-                Ok(_) => {}
+                Ok(BranchCommit::NothingToCommit) => {}
+                Ok(BranchCommit::RefMoved) => {
+                    pass.blocked.insert(b.to_ascii_lowercase());
+                    pass.issue(
+                        repo_issue(Code::SharedMergeDeferred, &pass.repo)
+                            .target(b)
+                            .detail("recipient changed during publication"),
+                    );
+                }
                 Err(e) => {
-                    let issue = repo_issue(Code::AutocommitFailed, &pass.repo).detail(e);
+                    pass.blocked.insert(b.to_ascii_lowercase());
+                    let issue = repo_issue(Code::SharedMergeDeferred, &pass.repo)
+                        .target(b)
+                        .detail(e);
                     pass.issue(issue)
                 }
             }
@@ -6522,19 +6717,26 @@ fn push_recipients(
     catalogs: &Option<ProposalSnapshot>,
 ) {
     let root = pass.root.clone();
-    let mut to_push: Vec<String> = Vec::new();
     let mut onto_remote: Vec<(String, String)> = Vec::new();
     for b in pass.recipients.clone() {
         let is_current = cur.is_some_and(|c| same_branch(c, &b));
-        if !is_current && pass.is_blocked(&b) {
+        if pass.is_blocked(&b) {
             continue;
         }
         let Ok(Some(local)) = git_sync::rev_parse(git, &root, &local_ref(&b)) else {
             continue;
         };
-        let remote = git_sync::rev_parse(git, &root, &remote_ref(&b))
-            .ok()
-            .flatten();
+        let remote = match git_sync::rev_parse(git, &root, &remote_ref(&b)) {
+            Ok(remote) => remote,
+            Err(e) => {
+                pass.issue(
+                    repo_issue(Code::AutocommitFailed, &pass.repo)
+                        .target(&b)
+                        .detail(e),
+                );
+                continue;
+            }
+        };
         if remote.as_deref() == Some(local.as_str()) {
             continue;
         }
@@ -6569,20 +6771,54 @@ fn push_recipients(
             }
             continue;
         }
-        if !local_only_commits_are_ours(git, &root, &b).unwrap_or(false) {
-            if !is_current {
-                pass.blocked.insert(b.to_ascii_lowercase());
-                pass.note_diverged(&b, false);
-            } else if let Some(remote) = remote.as_deref() {
+        let ours = match commits_are_ours(git, &root, &local, remote.as_deref(), true) {
+            Ok(ours) => ours,
+            Err(e) => {
+                pass.issue(
+                    repo_issue(Code::AutocommitFailed, &pass.repo)
+                        .target(&b)
+                        .detail(e),
+                );
+                continue;
+            }
+        };
+        if !ours || pass.detached_only.contains(&b.to_ascii_lowercase()) {
+            if let Some(remote) = remote.as_deref() {
                 // T-000256: republish the shared paths on the remote tip.
                 // `remote` absent (a never-pushed branch) defers silently —
                 // an orphan remote branch would only fork the history.
                 let held = pending_skill_holds_for(catalogs, pass, &b);
                 let mut clock_diags: Vec<String> = Vec::new();
+                let source = if !is_current {
+                    // The same worktree plan as ordinary phase B, without
+                    // moving the recipient ref that holds the user's work.
+                    match worktree_commit_on_tip(
+                        git,
+                        &root,
+                        &local,
+                        plumb_spec,
+                        &pass.login,
+                        approved,
+                        &held,
+                        &mut clock_diags,
+                    ) {
+                        Ok(tip) => tip.unwrap_or(local),
+                        Err(e) => {
+                            pass.issue(
+                                repo_issue(Code::AutocommitFailed, &pass.repo)
+                                    .target(&b)
+                                    .detail(e),
+                            );
+                            continue;
+                        }
+                    }
+                } else {
+                    local
+                };
                 match shared_commit_on_tip(
                     git,
                     &root,
-                    &local,
+                    &source,
                     remote,
                     &pass.login,
                     plumb_spec,
@@ -6601,40 +6837,15 @@ fn push_recipients(
             }
             continue;
         }
-        to_push.push(b);
+        onto_remote.push((b, local));
     }
-    if to_push.is_empty() && onto_remote.is_empty() {
+    if onto_remote.is_empty() {
         return;
     }
     if !net_slot(NetKind::Push, pass.repo.id, &root, min_net_interval()) {
         return;
     }
-    if !to_push.is_empty() {
-        let refs: Vec<&str> = to_push.iter().map(String::as_str).collect();
-        match git_sync::push_branches(git, &root, REMOTE, &refs) {
-            Err(e) => pass.note(SharedStatus::PushFailed, e.to_string()),
-            Ok(results) => {
-                for (branch, outcome) in results {
-                    match outcome {
-                        PushOutcome::Pushed | PushOutcome::UpToDate => {}
-                        PushOutcome::RejectedNonFastForward => {
-                            let current = cur.is_some_and(|c| same_branch(c, &branch));
-                            pass.note_diverged(&branch, current)
-                        }
-                        PushOutcome::RejectedProtected(m) => {
-                            pass.note_push_rejected(&branch, m);
-                            mark_receipts_blocked(db, pass, &branch);
-                        }
-                        PushOutcome::RejectedOther(m) => {
-                            pass.note(SharedStatus::PushFailed, m);
-                            mark_receipts_blocked(db, pass, &branch);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if !onto_remote.is_empty() {
+    {
         let refs: Vec<(&str, &str)> = onto_remote
             .iter()
             .map(|(b, s)| (s.as_str(), b.as_str()))
@@ -6647,7 +6858,11 @@ fn push_recipients(
                         PushOutcome::Pushed | PushOutcome::UpToDate => {}
                         // The remote tip moved since the fetch: nothing was
                         // published, the next sync rebuilds the commit.
-                        PushOutcome::RejectedNonFastForward => pass.note_diverged(&branch, true),
+                        PushOutcome::RejectedNonFastForward => pass.issue(
+                            repo_issue(Code::SharedMergeDeferred, &pass.repo)
+                                .target(&branch)
+                                .detail("origin moved; fetch and retry on the next pass"),
+                        ),
                         PushOutcome::RejectedProtected(m) => {
                             pass.note_push_rejected(&branch, m);
                             mark_receipts_blocked(db, pass, &branch);
@@ -9003,6 +9218,108 @@ mod tests {
 
     // ----- T-000227: administrator checks and eligibility ---------------------
 
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
+    #[test]
+    fn linked_recipient_catches_up_then_delivers_without_moving_dev() {
+        let fx = two_installs();
+        let root = &fx.main_dir;
+        let branch = "Helper/dev";
+        let wt = fx._tmp.path().join("helper handoff");
+        let w = wt.to_str().unwrap();
+        let before = g(root, &["rev-parse", "HEAD"]);
+        g(root, &["worktree", "add", "-qb", branch, w]);
+        write(&fx.helper_dir, "delivery", "from helper\n");
+        g(&fx.helper_dir, &["add", "delivery"]);
+        g(&fx.helper_dir, &["commit", "-qm", "delivery"]);
+        g(
+            &fx.helper_dir,
+            &["push", "-q", "origin", "HEAD:refs/heads/Helper/dev"],
+        );
+        g(root, &["fetch", "-q", "origin"]);
+        let remote = fx.remote_rev(branch).unwrap();
+        let repo = fx.main_db.get_repository(fx.main_repo).unwrap();
+        let mut pass = new_pass(&repo, root, "Owner");
+        let git = gb();
+        let path = "docs/server-api/api.md";
+        let spec = vec!["docs/server-api".into()];
+        let update =
+            |pass: &mut RepoPass| settle_recipient(&git, pass, branch, Some(&remote), &spec);
+        g(root, &["worktree", "lock", "--reason", "handoff", w]);
+        assert!(update(&mut pass).unwrap_err().contains("locked"));
+        g(root, &["worktree", "unlock", w]);
+        write(&wt, "private", "local\n");
+        g(&wt, &["add", "private"]);
+        assert!(update(&mut pass).unwrap_err().contains("local changes"));
+        assert_eq!(g(&wt, &["rev-parse", "HEAD"]), before);
+        assert_eq!(g(&wt, &["show", ":private"]), "local");
+        g(&wt, &["stash", "push", "-qm", "keep private change"]);
+        update(&mut pass).unwrap();
+        assert_eq!(g(&wt, &["rev-parse", "HEAD"]), remote);
+        assert_eq!(
+            fs::read_to_string(wt.join("delivery")).unwrap(),
+            "from helper\n"
+        );
+        write(root, path, "back to helper\n");
+        // As in phase B, dev records the bytes the owner is delivering.
+        // Without that history its later edit is indistinguishable from
+        // overwriting bytes that only the participant ever held.
+        g(root, &["add", path]);
+        g(root, &["commit", "-qm", "owner API"]);
+        let owner_tip = g(root, &["rev-parse", "HEAD"]);
+        assert!(matches!(
+            plumb_into_branch(&git, root, branch, &spec, "owner", &[], &None, &mut vec![]).unwrap(),
+            BranchCommit::Committed { .. }
+        ));
+        assert_eq!(
+            fs::read_to_string(wt.join(path)).unwrap(),
+            "back to helper\n"
+        );
+        let transport = g(&wt, &["rev-parse", "HEAD"]);
+        write(&fx.helper_dir, "second-delivery", "more\n");
+        g(&fx.helper_dir, &["add", "second-delivery"]);
+        g(&fx.helper_dir, &["commit", "-qm", "second delivery"]);
+        g(
+            &fx.helper_dir,
+            &["push", "-q", "origin", "HEAD:refs/heads/Helper/dev"],
+        );
+        g(root, &["fetch", "-q", "origin"]);
+        let upstream = fx.remote_rev(branch).unwrap();
+        pass.driver_ready = true;
+        pass.fetched = true;
+        settle_recipient(&git, &mut pass, branch, Some(&upstream), &spec).unwrap();
+        assert_eq!(
+            g(&wt, &["show", "-s", "--format=%P", "HEAD"]),
+            format!("{transport} {upstream}")
+        );
+        pass.recipients = vec![branch.to_string()];
+        push_recipients(&fx.main_db, &git, &mut pass, Some("dev"), &spec, &[], &None);
+        assert_eq!(
+            fx.remote_file(branch, path).as_deref(),
+            Some("back to helper\n")
+        );
+        assert_eq!(g(root, &["rev-parse", "HEAD"]), owner_tip);
+        assert_eq!(g(&wt, &["status", "--porcelain"]), "");
+        let published = fx.remote_rev(branch).unwrap();
+        write(&wt, "private.rs", "// private\n");
+        g(&wt, &["add", "private.rs"]);
+        g(&wt, &["commit", "-qm", "personal work"]);
+        let private = g(&wt, &["rev-parse", "HEAD"]);
+        write(root, path, "accepted\n");
+        settle_recipient(&git, &mut pass, branch, Some(&published), &spec).unwrap();
+        assert!(pass.detached_only.contains(&branch.to_ascii_lowercase()));
+        push_recipients(&fx.main_db, &git, &mut pass, Some("dev"), &spec, &[], &None);
+        assert_eq!(fx.remote_file(branch, path).as_deref(), Some("accepted\n"));
+        assert_eq!(
+            fx.remote_rev(&format!("{branch}^")).as_deref(),
+            Some(published.as_str())
+        );
+        assert_eq!(fx.remote_file(branch, "private.rs"), None);
+        assert!(!g_may_fail(&fx.origin, &["cat-file", "-e", &private])
+            .status
+            .success());
+        assert_eq!(g(&wt, &["rev-parse", "HEAD"]), private);
+    }
+
     fn org_db(login: &str) -> (AppDb, Repository) {
         let db = AppDb::new(PathBuf::from(":memory:")).unwrap();
         db.set_setting("github_login", login).unwrap();
@@ -9010,6 +9327,43 @@ mod tests {
             .upsert_repository("Acme-Org/web", None, None, None, None, None)
             .unwrap();
         (db, repo)
+    }
+
+    #[test]
+    fn stale_merge_warning_requires_a_fresh_check_of_its_own_branch() {
+        let (db, repo) = org_db("owner");
+        let mut pass = new_pass(&repo, Path::new("unused"), "owner");
+        let detail = r#"{"branch":"helper/dev","current":false}"#;
+        db.set_shared_status_with_detail(repo.id, Some("needs_manual_merge"), Some(detail))
+            .unwrap();
+        let mut out = SharedOutcome::default();
+        pass.note(SharedStatus::FetchFailed, "offline");
+        settle_status(&db, &pass, &mut out);
+        assert_eq!(
+            db.get_shared_state(repo.id)
+                .unwrap()
+                .shared_status_detail
+                .as_deref(),
+            Some(detail)
+        );
+        pass.notes.clear();
+        pass.fetched = true;
+        pass.checked_merges.insert("dev".into());
+        settle_status(&db, &pass, &mut out);
+        assert_eq!(
+            db.get_shared_state(repo.id)
+                .unwrap()
+                .shared_status
+                .as_deref(),
+            Some("needs_manual_merge")
+        );
+        pass.checked_merges.insert("helper/dev".into());
+        settle_status(&db, &pass, &mut out);
+        let state = db.get_shared_state(repo.id).unwrap();
+        assert_eq!(
+            (state.shared_status, state.shared_status_detail),
+            (None, None)
+        );
     }
 
     #[test]
@@ -11099,10 +11453,10 @@ mod tests {
             );
         }
         // Main's own dev diverged from the helper's push to it: this pass
-        // still reports it — the dirty todo deferred any merge attempt to
-        // after phase B's commit (T-000248, D3).
-        assert_eq!(fx.main_status().as_deref(), Some("needs_manual_merge"));
-        assert!(codes(&out).contains(&Code::SharedNeedsManualMerge));
+        // retries it after phase B's commit. A rejected push is not a
+        // confirmed merge conflict and must not arm the manual Merge button.
+        assert_eq!(fx.main_status(), None);
+        assert!(codes(&out).contains(&Code::SharedMergeDeferred));
         // Neither checkout was touched by the plumbing.
         assert_eq!(
             g(&fx.helper_dir, &["branch", "--show-current"]),
@@ -12799,25 +13153,22 @@ mod tests {
             &todo(&["T-500000", "T-500001"]),
         );
         let out = fx.sync_helper();
-        assert_eq!(fx.remote_rev("dev").unwrap(), remote_dev, "never pushed");
+        assert_eq!(
+            fx.remote_rev("dev^").unwrap(),
+            remote_dev,
+            "only the shared changes were published"
+        );
         assert_eq!(
             g(&fx.helper_dir, &["rev-parse", "dev"]),
             local_dev,
             "never plumbed"
         );
         assert_eq!(fx.remote_file("dev", "src.rs"), None);
-        assert_eq!(fx.helper_status().as_deref(), Some("needs_manual_merge"));
-        let issue = out
-            .issues
-            .iter()
-            .find(|i| i.code == Code::SharedNeedsManualMerge)
-            .unwrap();
-        let detail = issue.detail.as_deref().unwrap();
-        assert!(
-            detail.contains("dev") && detail.contains("git fetch"),
-            "{}",
-            detail
-        );
+        assert_eq!(fx.helper_status(), None, "{:?}", out.issues);
+        assert!(fx
+            .remote_file("dev", "docs/todo.md")
+            .unwrap()
+            .contains("T-500001"));
         // The own branch still went through.
         assert!(fx
             .remote_file("helper-dev", "docs/todo.md")
@@ -12887,9 +13238,13 @@ mod tests {
             merged,
             "never reset"
         );
-        assert_eq!(fx.remote_rev("dev").unwrap(), remote_dev, "never pushed");
+        assert_eq!(
+            fx.remote_rev("dev^").unwrap(),
+            remote_dev,
+            "the private merge was not pushed"
+        );
         assert_eq!(fx.remote_file("dev", "src.rs"), None);
-        assert_eq!(fx.helper_status().as_deref(), Some("needs_manual_merge"));
+        assert_eq!(fx.helper_status(), None);
         assert!(fx
             .remote_file("helper-dev", "docs/todo.md")
             .unwrap()
@@ -12901,10 +13256,9 @@ mod tests {
         g(&fx.helper_dir, &["checkout", "-q", "dev"]);
         fx.sync_helper();
         assert_eq!(fx.helper_status(), None);
-        assert_eq!(
-            g(&fx.helper_dir, &["rev-parse", "dev"]),
-            merged,
-            "never reset"
+        assert!(
+            git_sync::is_ancestor(&gb(), &fx.helper_dir, &merged, "dev").unwrap(),
+            "private history is preserved"
         );
         assert_eq!(
             fx.remote_file("dev", "src.rs"),
@@ -12926,7 +13280,7 @@ mod tests {
 
     #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
     #[test]
-    fn a_diverged_branch_holding_only_our_commits_is_reset_with_a_backup() {
+    fn a_diverged_branch_holding_only_our_commits_keeps_both_histories() {
         let fx = two_installs();
         fx.make_participant();
         let hook = block_pushes_to(&fx, "refs/heads/dev");
@@ -12939,13 +13293,11 @@ mod tests {
         fx.sync_main();
         assert!(fx.remote_file("dev", "docs/server-api/api.md").is_some());
         let old_local = g(&fx.helper_dir, &["rev-parse", "dev"]);
+        let old_remote = fx.remote_rev("dev").unwrap();
 
         let out = fx.sync_helper();
-        assert_eq!(
-            g(&fx.helper_dir, &["rev-parse", "refs/sdh-backup/dev"]),
-            old_local
-        );
-        // Re-plumbed on top of origin's dev and pushed.
+        assert!(git_sync::is_ancestor(&gb(), &fx.origin, &old_local, "dev").unwrap());
+        assert!(git_sync::is_ancestor(&gb(), &fx.origin, &old_remote, "dev").unwrap());
         assert!(fx
             .remote_file("dev", "docs/todo.md")
             .unwrap()

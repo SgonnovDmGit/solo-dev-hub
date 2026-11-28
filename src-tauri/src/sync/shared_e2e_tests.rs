@@ -101,6 +101,71 @@ fn arm_driver(dir: &Path) {
     fs::write(cfg, new).unwrap();
 }
 
+#[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
+#[test]
+fn transport_preview_runs_the_driver_on_the_recipient_and_leaves_conflicts_untouched() {
+    use crate::git_sync::transport::{merge_candidate, Candidate};
+    let tmp = TempDir::new().unwrap();
+    let d = tmp.path();
+    g(d, &["init", "-qb", "dev"]);
+    configure(d);
+    crate::merge_driver::register_merge_driver(&gb(), d).unwrap();
+    arm_driver(d);
+    write(d, ".gitattributes", "docs/todo.md merge=sdh\n");
+    write(d, "docs/todo.md", &todo(&["T-000001"]));
+    g(d, &["add", "."]);
+    g(d, &["commit", "-qm", "base"]);
+    let base = g(d, &["rev-parse", "HEAD"]);
+    g(d, &["switch", "-qc", "helper"]);
+    write(d, "docs/todo.md", &todo(&["T-000001", "T-500001"]));
+    write(d, "docs/api.md", "one\n");
+    g(d, &["add", "docs"]);
+    g(d, &["commit", "-qm", "local"]);
+    let local = g(d, &["rev-parse", "HEAD"]);
+    g(d, &["switch", "-qc", "incoming", &base]);
+    write(d, "docs/todo.md", &todo(&["T-000001", "T-000002"]));
+    g(d, &["commit", "-qam", "incoming"]);
+    let remote = g(d, &["rev-parse", "HEAD"]);
+    write(d, "docs/api.md", "two\n");
+    g(d, &["add", "docs/api.md"]);
+    g(d, &["commit", "-qm", "incompatible"]);
+    let conflicting = g(d, &["rev-parse", "HEAD"]);
+    g(d, &["switch", "-q", "dev"]);
+    let preview = |oid: &str| {
+        merge_candidate(
+            &gb(),
+            d,
+            "helper",
+            &local,
+            oid,
+            "transport",
+            "sdh",
+            "test@example.com",
+        )
+        .unwrap()
+    };
+    let Candidate::Merged(join) = preview(&remote) else {
+        panic!("driver did not resolve todo")
+    };
+    let result = g(d, &["show", &format!("{join}:docs/todo.md")]);
+    assert!(
+        result.contains("T-500001") && result.contains("T-000002"),
+        "{result}"
+    );
+    let Candidate::Conflict { files, .. } = preview(&conflicting) else {
+        panic!("hidden conflict")
+    };
+    assert_eq!(files, ["docs/api.md"]);
+    assert_eq!(g(d, &["rev-parse", "HEAD"]), base);
+    assert_eq!(g(d, &["rev-parse", "helper"]), local);
+    assert_eq!(
+        g(d, &["worktree", "list", "--porcelain"])
+            .matches("worktree ")
+            .count(),
+        1
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The world
 // ---------------------------------------------------------------------------
