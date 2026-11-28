@@ -42,7 +42,7 @@ pub fn run_from_args(args: &[String]) -> Option<i32> {
         return Some(1);
     };
     let result = if flag == FLAG_CLOCKS {
-        run_clocks(a, b)
+        run_clocks(a, b, path)
     } else {
         run(o, a, b, path, flag == FLAG_FLAT, labels)
     };
@@ -65,11 +65,17 @@ pub fn run_from_args(args: &[String]) -> Option<i32> {
 /// ours ∪ theirs by per-key maximum is the unique correct result whatever
 /// the ancestor held. Both sides must parse; a corrupt ledger fails the
 /// merge into a manual conflict rather than silently dropping entries.
-fn run_clocks(a: &str, b: &str) -> Result<(), String> {
+fn run_clocks(a: &str, b: &str, path: &str) -> Result<(), String> {
     let ours = std::fs::read(a).map_err(|e| format!("read {}: {}", a, e))?;
     let theirs = std::fs::read(b).map_err(|e| format!("read {}: {}", b, e))?;
-    let lo = ClockLedger::parse(&ours, a)?;
-    let lt = ClockLedger::parse(&theirs, b)?;
+    let lo = ClockLedger::parse_at(&ours, path)?;
+    let lt = ClockLedger::parse_at(&theirs, path)?;
+    if lo.file != lt.file {
+        return Err(format!(
+            "incompatible ledgers for {} and {}",
+            lo.file, lt.file
+        ));
+    }
     let merged = lo.merge(&lt).serialize()?;
     write_over(a, merged.as_bytes())
 }

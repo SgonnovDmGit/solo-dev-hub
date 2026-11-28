@@ -16,6 +16,8 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::Path;
 
 pub const CLOCKS_DIR: &str = ".sdh/edit-clocks";
 pub const FORMAT_VERSION: u32 = 1;
@@ -46,6 +48,10 @@ fn hex_lower(bytes: &[u8]) -> String {
 /// appears inside a single path component.
 pub fn ledger_file_name(repo_path: &str) -> String {
     format!("{}.json", repo_path.replace(['/', '\\'], "--"))
+}
+
+pub fn ledger_path(repo_path: &str) -> String {
+    format!("{CLOCKS_DIR}/{}", ledger_file_name(repo_path))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +88,7 @@ impl ClockLedger {
     /// Canonical serialization: sorted keys (BTreeMap), compact separators —
     /// byte-stable across machines so identical content never dirties git.
     pub fn serialize(&self) -> Result<String, String> {
+        self.check_entry_count()?;
         let out = serde_json::to_string(self).map_err(|e| format!("serialize clocks: {}", e))?;
         if out.len() > MAX_BYTES {
             return Err(format!(
@@ -99,14 +106,41 @@ impl ClockLedger {
                 file_hint, MAX_BYTES
             ));
         }
-        let text = std::str::from_utf8(bytes).map_err(|e| format!("clocks utf8: {}", e))?;
-        let ledger: ClockLedger = serde_json::from_str(text)
+        let ledger: ClockLedger = serde_json::from_slice(bytes)
             .map_err(|e| format!("parse clocks for {}: {}", file_hint, e))?;
-        if ledger.entries.len() > MAX_ENTRIES {
+        if ledger.format != FORMAT_VERSION {
+            return Err(format!(
+                "{file_hint}: unsupported ledger format {}",
+                ledger.format
+            ));
+        }
+        ledger.check_entry_count()?;
+        Ok(ledger)
+    }
+
+    fn check_entry_count(&self) -> Result<(), String> {
+        if self.entries.len() > MAX_ENTRIES {
             return Err(format!(
                 "edit-clock ledger for {} exceeds {} entries",
-                file_hint, MAX_ENTRIES
+                self.file, MAX_ENTRIES
             ));
+        }
+        Ok(())
+    }
+
+    pub fn parse_for(bytes: &[u8], rel: &str) -> Result<Self, String> {
+        let path = ledger_path(rel);
+        let ledger = Self::parse(bytes, &path)?;
+        if ledger.file != rel {
+            return Err(format!("{path}: ledger belongs to {}", ledger.file));
+        }
+        Ok(ledger)
+    }
+
+    pub fn parse_at(bytes: &[u8], path: &str) -> Result<Self, String> {
+        let ledger = Self::parse(bytes, path)?;
+        if ledger_path(&ledger.file) != path {
+            return Err(format!("{path}: ledger belongs to {}", ledger.file));
         }
         Ok(ledger)
     }
@@ -232,16 +266,47 @@ pub fn row_key(id: &str) -> String {
     format!("r:{}", id)
 }
 
-/// T-000268: the edit-clock ledger of one shared file, read from the repo
-/// worktree's `.sdh/edit-clocks/` — `None` when absent or unreadable. The
-/// absence keeps every consumer in its legacy rule (pre-activation repos);
-/// a corrupt ledger reads as absent too — the sync layer already reports
-/// ledger corruption as its own sync issue (spec D1a), so double-reporting
-/// from a consumer would only spam.
-pub(crate) fn load_worktree_ledger(repo: &std::path::Path, rel: &str) -> Option<ClockLedger> {
-    let path = repo.join(CLOCKS_DIR).join(ledger_file_name(rel));
-    let bytes = std::fs::read(path).ok()?;
-    ClockLedger::parse(&bytes, rel).ok()
+pub(crate) fn read_worktree_file(
+    repo: &Path,
+    rel: &str,
+    max_bytes: Option<usize>,
+) -> Result<Option<Vec<u8>>, String> {
+    let path = repo.join(rel);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{rel}: {e}")),
+    };
+    if !meta.file_type().is_file() {
+        return Err(format!("{rel}: not a regular file"));
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("{rel}: {e}"))?;
+    let mut bytes = Vec::new();
+    match max_bytes {
+        Some(max) => file.take(max as u64 + 1).read_to_end(&mut bytes),
+        None => (&file).read_to_end(&mut bytes),
+    }
+    .map_err(|e| format!("{rel}: {e}"))?;
+    if max_bytes.is_some_and(|max| bytes.len() > max) {
+        return Err(format!(
+            "{rel}: edit-clock ledger exceeds {} bytes",
+            bytes.len() - 1
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+pub(crate) fn load_worktree_ledger(
+    repo: &Path,
+    rel: &str,
+    required: bool,
+) -> Result<Option<ClockLedger>, String> {
+    let path = ledger_path(rel);
+    match read_worktree_file(repo, &path, Some(MAX_BYTES))? {
+        Some(bytes) => ClockLedger::parse_for(&bytes, rel).map(Some),
+        None if required => Err(format!("{path}: missing edit clocks for {rel}")),
+        None => Ok(None),
+    }
 }
 
 pub fn field_key(id: &str, field_index: usize) -> String {

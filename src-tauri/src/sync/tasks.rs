@@ -117,9 +117,12 @@ fn sync_tasks_for_repo_in_checkout(
 
     // T-000268: the edit-clock ledgers ride next to the files they stamp.
     // Before activation they are write-only evidence, never a resolution input;
-    // after activation their absence or corruption degrades to the legacy
-    // done-wins rule (corruption itself is reported by the sync layer).
-    let clock_ledgers = clock_ledgers_if_active(root, chronology_active);
+    // An unreadable active pair cannot safely decide whether a task moved.
+    let clock_ledgers = clock_ledgers_if_active(
+        root,
+        chronology_active,
+        (todo_text.is_some(), done_text.is_some()),
+    )?;
     let clocks = clock_ledgers.as_ref().map(|pair| (&pair.0, &pair.1));
 
     let none = |_: &str| None;
@@ -144,20 +147,26 @@ fn sync_tasks_for_repo_in_checkout(
 fn clock_ledgers_if_active(
     repo: &Path,
     active: bool,
-) -> Option<(
-    crate::sync::edit_clocks::ClockLedger,
-    crate::sync::edit_clocks::ClockLedger,
-)> {
+    present: (bool, bool),
+) -> Result<
+    Option<(
+        crate::sync::edit_clocks::ClockLedger,
+        crate::sync::edit_clocks::ClockLedger,
+    )>,
+    String,
+> {
+    use crate::sync::edit_clocks::{load_worktree_ledger, ClockLedger};
     if !active {
-        return None;
+        return Ok(None);
     }
-    load_clock_ledger(repo, "docs/todo.md").zip(load_clock_ledger(repo, "docs/done.md"))
-}
-
-/// The edit-clock ledger of one shared file, read from the repo's
-/// `.sdh/edit-clocks/` — `None` when absent or unreadable.
-fn load_clock_ledger(repo: &Path, rel: &str) -> Option<crate::sync::edit_clocks::ClockLedger> {
-    crate::sync::edit_clocks::load_worktree_ledger(repo, rel)
+    let read = |rel, required| {
+        load_worktree_ledger(repo, rel, required)
+            .map(|ledger| ledger.unwrap_or_else(|| ClockLedger::new(rel)))
+    };
+    Ok(Some((
+        read("docs/todo.md", present.0)?,
+        read("docs/done.md", present.1)?,
+    )))
 }
 
 /// Text of `path` and its modification day (`YYYY-MM-DD`); `(None, "")` when the

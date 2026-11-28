@@ -942,13 +942,15 @@ fn shared_dirty_paths(
         if e.len() < 4 {
             continue;
         }
-        // A rename/copy record carries a second NUL-separated path — skip it,
-        // both names stay dirty anyway.
+        // A rename's old path needs a tombstone even though Git lists it
+        // only as the second NUL-separated name.
         let renamed = e[0] == b'R' || e[0] == b'C';
         let untracked = e[0] == b'?' && e[1] == b'?';
         res.push((String::from_utf8_lossy(&e[3..]).into_owned(), untracked));
         if renamed {
-            let _ = it.next();
+            if let Some(old) = it.next().filter(|_| e[0] == b'R') {
+                res.push((String::from_utf8_lossy(old).into_owned(), false));
+            }
         }
     }
     Ok(res)
@@ -1153,130 +1155,109 @@ fn stamp_src_marker(head_sha: &str, rel: &str) -> String {
 /// therefore never restamp. A corrupt ledger freezes its file for the pass
 /// — never silently rewritten, never dropped (the diagnostics slice of
 /// T-000266 surfaces the freeze as a sync issue).
-fn stamp_worktree_clocks(git: &GitBinary, root: &Path) {
-    use crate::sync::edit_clocks::{ledger_file_name, ClockLedger, CLOCKS_DIR};
-    for rel in IMPORT_FILES {
-        let Some(kind) = kind_for_path(rel) else {
-            continue;
-        };
-        let Some(wt) = read_worktree(root, rel) else {
-            continue;
-        };
-        let head = git_sync::blob_sha_at(git, root, "HEAD", rel)
-            .ok()
-            .flatten()
-            .and_then(|sha| cat_blob(git, root, &sha).ok())
-            .unwrap_or_default();
-        if head == wt {
+fn stamp_worktree(
+    git: &GitBinary,
+    root: &Path,
+    pathspec: &[String],
+    diagnostics: &mut Vec<String>,
+) -> Result<BTreeSet<String>, String> {
+    use crate::sync::edit_clocks::{
+        ledger_path, read_worktree_file, ClockLedger, CLOCKS_DIR, MAX_BYTES,
+    };
+    let dirty = shared_dirty_paths(git, root, pathspec)?;
+    let mut held = BTreeSet::new();
+    if dirty.is_empty() {
+        return Ok(held);
+    }
+    let head = git_sync::rev_parse(git, root, "HEAD")?.ok_or("HEAD disappeared before stamping")?;
+    let active = protocol_blob(git, root, &head)?.is_some();
+    let prefix = format!("{CLOCKS_DIR}/");
+    for (rel, _) in dirty {
+        let kind = kind_for_path(&rel);
+        let ledger_only = rel.starts_with(&prefix);
+        if !ledger_only && kind.is_none() && !uses_whole_file_clock(&rel) {
             continue;
         }
-        let (Ok(head_text), Ok(wt_text)) = (std::str::from_utf8(&head), std::str::from_utf8(&wt))
-        else {
-            continue;
+        let clock = if ledger_only {
+            rel.clone()
+        } else {
+            ledger_path(&rel)
         };
-        let clock_rel = format!("{}/{}", CLOCKS_DIR, ledger_file_name(rel));
-        // The work-tree ledger is authoritative (it is what the commit will
-        // carry); HEAD's copy is the fallback for a ledger not yet written
-        // here. Either being corrupt freezes the file — parse failures skip.
-        let wt_clock = read_worktree(root, &clock_rel);
-        let clock_bytes = wt_clock.or_else(|| {
-            git_sync::blob_sha_at(git, root, "HEAD", &clock_rel)
-                .ok()
-                .flatten()
-                .and_then(|sha| cat_blob(git, root, &sha).ok())
-        });
-        let mut ledger = match clock_bytes {
-            Some(bytes) => match ClockLedger::parse(&bytes, &clock_rel) {
-                Ok(l) => l,
-                Err(_) => continue,
-            },
-            None => ClockLedger::new(rel),
-        };
-        let head_sha = git_sync::rev_parse(git, root, "HEAD")
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let src = stamp_src_marker(&head_sha, rel);
-        if crate::sync::clock_stamp::stamp_file_delta(
-            kind,
-            head_text,
-            wt_text,
-            &mut ledger,
-            unix_now(),
-            &src,
-        ) {
-            if let Ok(text) = ledger.serialize() {
-                let p = root.join(&clock_rel);
-                if let Some(parent) = p.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+        let stamp = || -> Result<(), String> {
+            let wt_clock = read_worktree_file(root, &clock, Some(MAX_BYTES))?;
+            let head_clock =
+                git_sync::show_file_capped(git, root, &head, &clock, MAX_BYTES as u64)?;
+            if ledger_only {
+                if let Some(bytes) = &wt_clock {
+                    ClockLedger::parse_at(bytes, &clock)?;
+                } else if head_clock.is_some() {
+                    return Err("a tracked edit-clock ledger cannot be deleted".into());
                 }
-                let _ = std::fs::write(&p, text);
+                return Ok(());
             }
+            let old = git_sync::show_file(git, root, &head, &rel)?;
+            let new = read_worktree_file(root, &rel, None)?;
+            let new_present = new.is_some();
+            let parent = head_clock
+                .as_deref()
+                .map(|b| ClockLedger::parse_for(b, &rel))
+                .transpose()?;
+            if active && parent.is_none() && old.is_some() {
+                return Err(format!("missing edit clocks on HEAD for {rel}"));
+            }
+            let mut ledger = match wt_clock {
+                Some(bytes) => ClockLedger::parse_for(&bytes, &rel)?,
+                None if parent.is_some() => {
+                    return Err("a tracked edit-clock ledger cannot be deleted".into())
+                }
+                None => ClockLedger::new(&rel),
+            };
+            let src = stamp_src_marker(&head, &rel);
+            let now = unix_now();
+            let changed = if let Some(kind) = kind {
+                let old = normalize(old.unwrap_or_default());
+                let new = normalize(new.unwrap_or_default());
+                let old = std::str::from_utf8(&old).map_err(|e| format!("{rel}: {e}"))?;
+                let new = std::str::from_utf8(&new).map_err(|e| format!("{rel}: {e}"))?;
+                crate::sync::clock_stamp::stamp_file_delta(kind, old, new, &mut ledger, now, &src)
+            } else {
+                crate::sync::clock_stamp::stamp_whole_file_change(
+                    old.as_deref(),
+                    new.as_deref(),
+                    &mut ledger,
+                    now,
+                    &src,
+                )
+            };
+            if changed || (active && parent.is_none() && new_present) {
+                let dest = root.join(&clock);
+                let dir = dest.parent().ok_or("edit-clock directory missing")?;
+                let bytes = ledger.serialize()?;
+                use std::io::Write;
+                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+                let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+                tmp.write_all(bytes.as_bytes()).map_err(|e| e.to_string())?;
+                tmp.persist(dest).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        };
+        if let Err(e) = stamp() {
+            diagnostics.push(format!("{clock}: {e}; content and ledger held"));
+            held.insert(rel);
+            held.insert(clock);
         }
     }
+    Ok(held)
 }
 
-/// T-000273: the whole-file half of the write side. Every shared path that
-/// is not entity-merged (the three task files carry their own element keys)
-/// and not `.sdh/` machine-internal is a file-level artifact: its add/edit
-/// stamps the content hash, its deletion the tombstone, in the artifact's
-/// own one-key ledger riding the same commit. The dirty set is the work
-/// tree's own delta against HEAD, so transport copies — which never touch
-/// the work tree — never restamp, exactly like the entity writer.
+#[cfg(test)]
+fn stamp_worktree_clocks(git: &GitBinary, root: &Path) {
+    stamp_worktree(git, root, &IMPORT_FILES.map(str::to_owned), &mut vec![]).unwrap();
+}
+
+#[cfg(test)]
 fn stamp_whole_file_clocks(git: &GitBinary, root: &Path, pathspec: &[String]) {
-    use crate::sync::edit_clocks::{ledger_file_name, ClockLedger, CLOCKS_DIR};
-    let dirty = match shared_dirty_paths(git, root, pathspec) {
-        Ok(d) => d,
-        Err(_) => return,
-    };
-    for (rel, _untracked) in dirty {
-        if !uses_whole_file_clock(&rel) {
-            continue;
-        }
-        let wt = read_worktree(root, &rel);
-        let head = git_sync::blob_sha_at(git, root, "HEAD", &rel)
-            .ok()
-            .flatten()
-            .and_then(|sha| cat_blob(git, root, &sha).ok());
-        if head == wt {
-            continue;
-        }
-        let clock_rel = format!("{}/{}", CLOCKS_DIR, ledger_file_name(&rel));
-        let wt_clock = read_worktree(root, &clock_rel);
-        let clock_bytes = wt_clock.or_else(|| {
-            git_sync::blob_sha_at(git, root, "HEAD", &clock_rel)
-                .ok()
-                .flatten()
-                .and_then(|sha| cat_blob(git, root, &sha).ok())
-        });
-        let mut ledger = match clock_bytes {
-            Some(bytes) => match ClockLedger::parse(&bytes, &clock_rel) {
-                Ok(l) => l,
-                Err(_) => continue,
-            },
-            None => ClockLedger::new(&rel),
-        };
-        let head_sha = git_sync::rev_parse(git, root, "HEAD")
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        let src = stamp_src_marker(&head_sha, &rel);
-        if crate::sync::clock_stamp::stamp_whole_file_change(
-            head.as_deref(),
-            wt.as_deref(),
-            &mut ledger,
-            unix_now(),
-            &src,
-        ) {
-            if let Ok(text) = ledger.serialize() {
-                let p = root.join(&clock_rel);
-                if let Some(parent) = p.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let _ = std::fs::write(&p, text);
-            }
-        }
-    }
+    stamp_worktree(git, root, pathspec, &mut vec![]).unwrap();
 }
 
 fn same_branch(a: &str, b: &str) -> bool {
@@ -1344,25 +1325,15 @@ fn clock_verdict_for_adopt(
     path: &str,
     remote_blob: &str,
 ) -> Result<Option<bool>, String> {
-    use crate::sync::edit_clocks::{
-        ledger_file_name, ClockLedger, CLOCKS_DIR, FILE_KEY, MAX_BYTES,
-    };
-    let clock_rel = format!("{}/{}", CLOCKS_DIR, ledger_file_name(path));
+    use crate::sync::edit_clocks::{ClockLedger, FILE_KEY};
     let mut union = ClockLedger::new(path);
     for rev in [merged, remote] {
-        if let Some(bytes) =
-            git_sync::show_file_capped(git, root, rev, &clock_rel, MAX_BYTES as u64)?
-        {
-            let side = ClockLedger::parse(&bytes, &clock_rel)?;
-            if side.file != path {
-                return Err(format!(
-                    "{rev}:{clock_rel}: ledger belongs to {}",
-                    side.file
-                ));
-            }
+        let required = rev == remote && protocol_blob(git, root, rev)?.is_some();
+        if let Some(side) = committed_ledger(git, root, rev, path, required)? {
             union = union.merge(&side);
         }
     }
+    union.serialize()?;
     let Some(entry) = union
         .get(FILE_KEY)
         .filter(|e| !e.is_quarantined(unix_now()))
@@ -1900,6 +1871,7 @@ struct SharedPlan<'a> {
     /// means the proposal catalogs could not be evaluated, in which case
     /// EVERY skill path is held: the conservative answer.
     held_skills: &'a Option<BTreeSet<String>>,
+    held_clocks: &'a BTreeSet<String>,
 }
 
 impl SharedPlan<'_> {
@@ -1958,6 +1930,23 @@ pub(crate) fn protocol_active_in(
         active |= protocol_blob(git, root, rev)?.is_some();
     }
     Ok(active)
+}
+
+fn committed_ledger(
+    git: &GitBinary,
+    root: &Path,
+    rev: &str,
+    rel: &str,
+    required: bool,
+) -> Result<Option<crate::sync::edit_clocks::ClockLedger>, String> {
+    use crate::sync::edit_clocks::ledger_path;
+    let path = ledger_path(rel);
+    let tree = ls_tree_with_modes(git, root, rev, std::slice::from_ref(&path))?;
+    match shortcuts::read_ledger(git, root, tree.get(&path), &path)? {
+        Some(l) if l.file != rel => Err(format!("{rev}:{path}: ledger belongs to {}", l.file)),
+        None if required => Err(format!("{rev}:{path}: missing edit clocks for {rel}")),
+        l => Ok(l),
+    }
 }
 
 /// Inner driver inputs are synthetic: even if neither outer tip has a
@@ -2034,107 +2023,67 @@ pub(crate) fn chronology_for_mirror(db: &AppDb, repo: &Repository) -> Result<boo
     )
 }
 
-/// The union ledger one shared file resolves against: both sides' copies
-/// merged per key. A corrupt side degrades to empty WITH a diagnostic — the
-/// resolution then runs stamp-poor but deterministic, never positional.
-fn union_clock_for(
+/// Read and validate both halves before either the ledger or the content
+/// enters the plan. None is a genuinely absent pair, not a failed read.
+fn planned_clock(
     git: &GitBinary,
     root: &Path,
     ctx: &SharedPlan,
     path: &str,
-) -> (crate::sync::edit_clocks::ClockLedger, Vec<String>) {
-    use crate::sync::edit_clocks::{ledger_file_name, ClockLedger, CLOCKS_DIR};
-    let clock_rel = format!("{}/{}", CLOCKS_DIR, ledger_file_name(path));
-    let mut diags = Vec::new();
-    let ours_bytes = match ctx.ours.sha(&clock_rel) {
-        Some(w) => ctx.ours.bytes(git, root, &clock_rel, w).ok(),
-        None => None,
-    };
-    let theirs_bytes = ctx
-        .theirs
-        .get(&clock_rel)
-        .and_then(|b| cat_blob(git, root, b).ok());
-    let mut parse_side = |bytes: Option<Vec<u8>>, side: &str| -> ClockLedger {
-        match bytes {
-            Some(b) if !b.is_empty() => match ClockLedger::parse(&b, &clock_rel) {
-                Ok(l) => l,
-                Err(e) => {
-                    diags.push(format!(
-                        "{}: corrupt {} clock ledger ({}); resolving without its stamps",
-                        path, side, e
-                    ));
-                    ClockLedger::new(path)
+    artifact: Option<&str>,
+    active: (bool, bool),
+) -> Result<Option<(crate::sync::edit_clocks::ClockLedger, Option<FileContent>)>, String> {
+    use crate::sync::edit_clocks::{read_worktree_file, ClockLedger, MAX_BYTES};
+    let blob = |sha: &str| git_sync::blob_capped(git, root, sha, MAX_BYTES as u64);
+    let ours_bytes = match &ctx.ours {
+        OursSide::Worktree(_) => read_worktree_file(root, path, Some(MAX_BYTES))?,
+        OursSide::Tree(tree) => {
+            if let Some((mode, sha)) = tree.get(path) {
+                if !matches!(mode.as_str(), "100644" | "100755") {
+                    return Err("source ledger is not a regular file".into());
                 }
-            },
-            _ => ClockLedger::new(path),
-        }
-    };
-    let lo = parse_side(ours_bytes, "ours");
-    let lt = parse_side(theirs_bytes, "theirs");
-    (lo.merge(&lt), diags)
-}
-
-/// Union-merge one edit-clock ledger for the plumbing plan (T-000265/274).
-/// `None` — nothing to write: either the union is what the target already
-/// holds, or a side is corrupt / over the caps (the file freezes for this
-/// pass; the anomaly surfaces through the clock diagnostics, never through
-/// a silent positional pick). The result is the canonical serialization, so
-/// a recipient converges byte-wise after one write. Never a Delete.
-fn plan_clock_union(
-    git: &GitBinary,
-    root: &Path,
-    ctx: &SharedPlan,
-    path: &str,
-    clock_diags: &mut Vec<String>,
-) -> Result<Option<FileContent>, String> {
-    use crate::sync::edit_clocks::ClockLedger;
-    let ours_bytes = match ctx.ours.sha(path) {
-        Some(w) => ctx.ours.bytes(git, root, path, w)?,
-        None => Vec::new(),
-    };
-    let theirs_bytes = match ctx.theirs.get(path) {
-        Some(b) => cat_blob(git, root, b)?,
-        None => Vec::new(),
-    };
-    let mut side = |bytes: &[u8], name: &str| -> Option<ClockLedger> {
-        if bytes.is_empty() {
-            return Some(ClockLedger::new(path));
-        }
-        match ClockLedger::parse(bytes, path) {
-            Ok(l) => Some(l),
-            Err(e) => {
-                clock_diags.push(format!(
-                    "{}: corrupt {} clock ledger ({}); the file freezes for this pass",
-                    path, name, e
-                ));
+                Some(blob(sha)?)
+            } else {
                 None
             }
         }
     };
-    let (Some(lo), Some(lt)) = (side(&ours_bytes, "ours"), side(&theirs_bytes, "theirs")) else {
-        return Ok(None);
+    let theirs_bytes = ctx.theirs.get(path).map(|sha| blob(sha)).transpose()?;
+    let read = |bytes: Option<&[u8]>, side, required| match bytes {
+        Some(b) => artifact
+            .map_or_else(
+                || ClockLedger::parse_at(b, path),
+                |rel| ClockLedger::parse_for(b, rel),
+            )
+            .map(Some)
+            .map_err(|e| format!("corrupt {side} clock ledger: {e}")),
+        None if required => Err(format!(
+            "missing edit clocks on {side} for {}",
+            artifact.unwrap_or(path)
+        )),
+        None => Ok(None),
     };
-    // The merge is commutative, so orient it for the authentic `file` field:
-    // the side that actually carries the ledger leads.
-    let merged = if ours_bytes.is_empty() {
-        lt.merge(&lo)
-    } else {
-        lo.merge(&lt)
-    };
-    let text = match merged.serialize() {
-        Ok(t) => t,
-        Err(e) => {
-            clock_diags.push(format!(
-                "{}: clock ledger union cannot serialize ({}); the file freezes for this pass",
-                path, e
+    let ours_required = active.0
+        && artifact.is_some_and(|rel| ctx.ours.sha(rel).is_some() || ctx.base.contains_key(rel));
+    let theirs_required = active.1
+        && artifact.is_some_and(|rel| ctx.theirs.contains_key(rel) || ctx.base.contains_key(rel));
+    let ours = read(ours_bytes.as_deref(), "source", ours_required)?;
+    let theirs = read(theirs_bytes.as_deref(), "destination", theirs_required)?;
+    let merged = match (ours, theirs) {
+        (Some(lo), Some(lt)) if lo.file == lt.file => lo.merge(&lt),
+        (Some(lo), Some(lt)) => {
+            return Err(format!(
+                "incompatible ledgers for {} and {}",
+                lo.file, lt.file
             ));
-            return Ok(None);
         }
+        (Some(ledger), None) | (None, Some(ledger)) => ledger,
+        (None, None) => return Ok(None),
     };
-    if text.as_bytes() == theirs_bytes.as_slice() {
-        return Ok(None);
-    }
-    Ok(Some(FileContent::Bytes(text.into_bytes())))
+    let text = merged.serialize()?;
+    let change = (Some(text.as_bytes()) != theirs_bytes.as_deref())
+        .then(|| FileContent::Bytes(text.into_bytes()));
+    Ok(Some((merged, change)))
 }
 
 /// The shared planner: decides one FileChange per path that differs between
@@ -2154,28 +2103,75 @@ fn shared_plan_changes(
     // Spec D1a: the chronology flag rides the refs — once `.sdh/protocol.json`
     // is in either input tree, resolution is clocked and the positional
     // fallback is abolished. Pre-activation nothing changes below.
-    let chronology = protocol_active_in(git, root, &[ctx.ours_rev, ctx.theirs_rev])?;
+    use crate::sync::edit_clocks::{ledger_path, ClockLedger, CLOCKS_DIR};
+    let active = (
+        protocol_blob(git, root, ctx.ours_rev)?.is_some(),
+        protocol_blob(git, root, ctx.theirs_rev)?.is_some(),
+    );
+    let chronology = active.0 || active.1;
 
     let mut changes: Vec<FileChange> = Vec::new();
-    for path in &all {
-        if is_excluded_file(path) || ctx.held(path) {
+    let clock_prefix = format!("{CLOCKS_DIR}/");
+    let clock_owners: BTreeMap<_, _> = all
+        .iter()
+        .filter(|p| kind_for_path(p).is_some() || uses_whole_file_clock(p))
+        .map(|p| (ledger_path(p), p.as_str()))
+        .collect();
+    let clocks: BTreeSet<_> = all
+        .iter()
+        .filter(|p| p.starts_with(&clock_prefix))
+        .cloned()
+        .chain(
+            chronology
+                .then_some(clock_owners.keys())
+                .into_iter()
+                .flatten()
+                .cloned(),
+        )
+        .collect();
+    let mut held = BTreeSet::new();
+    let mut unions = BTreeMap::new();
+    for clock in clocks {
+        let artifact = clock_owners.get(&clock).copied();
+        if artifact.is_some_and(|p| ctx.held(p) || ctx.held_clocks.contains(p))
+            || ctx.held_clocks.contains(&clock)
+        {
             continue;
         }
-        // T-000265/274: an edit-clock ledger never enters the positional
-        // three-way matrix — the CRDT union of both sides is the unique
-        // correct content, the base is irrelevant and file-level deletion is
-        // meaningless (tombstones live inside the register). A corrupt side
-        // freezes the file for this pass rather than propagating or dropping
-        // entries; the union is identical on every machine by construction.
-        if path.starts_with(&format!("{}/", crate::sync::edit_clocks::CLOCKS_DIR)) {
-            if let Some(content) = plan_clock_union(git, root, &ctx, path, clock_diags)? {
-                changes.push(FileChange {
-                    rel_path: PathBuf::from(path),
-                    content: Some(content),
-                });
+        match planned_clock(git, root, ctx, &clock, artifact, active) {
+            Ok(Some((ledger, change))) => {
+                unions.insert(clock.clone(), ledger);
+                if let Some(content) = change {
+                    changes.push(FileChange {
+                        rel_path: clock.into(),
+                        content: Some(content),
+                    });
+                }
             }
+            Ok(None) => {}
+            Err(e) => {
+                clock_diags.push(format!("{clock}: {e}; content and ledger held"));
+                held.insert(clock);
+            }
+        }
+    }
+    for path in &all {
+        let clock = ledger_path(path);
+        if is_excluded_file(path)
+            || ctx.held(path)
+            || path.starts_with(&clock_prefix)
+            || held.contains(&clock)
+            || ctx.held_clocks.contains(&clock)
+            || ctx.held_clocks.contains(path)
+        {
             continue;
         }
+        let union = || {
+            unions
+                .get(&clock)
+                .cloned()
+                .unwrap_or_else(|| ClockLedger::new(path))
+        };
         let wt = ctx.ours.sha(path);
         let br = ctx.theirs.get(path).map(String::as_str);
         let merge_base_blob = ctx.base.get(path).map(String::as_str);
@@ -2203,8 +2199,7 @@ fn shared_plan_changes(
         // stamp evidence and the positional arms below decide as before.
         let fclock: Option<crate::sync::edit_clocks::ClockEntry> =
             if chronology && wt != br && uses_whole_file_clock(path) && !sole_writer(path) {
-                let (union, udiags) = union_clock_for(git, root, &ctx, path);
-                clock_diags.extend(udiags);
+                let union = union();
                 match union.get(crate::sync::edit_clocks::FILE_KEY).cloned() {
                     Some(e) if e.is_quarantined(unix_now()) => {
                         // T-000267 quarantine consumption: a far-future stamp on
@@ -2274,8 +2269,7 @@ fn shared_plan_changes(
                         // ancestry, so the positional fallback split is gone.
                         let (versions, os, ts) =
                             hv.unwrap_or_else(|| (Vec::new(), Vec::new(), Vec::new()));
-                        let (union, udiags) = union_clock_for(git, root, &ctx, path);
-                        clock_diags.extend(udiags);
+                        let union = union();
                         match (
                             std::str::from_utf8(&base),
                             std::str::from_utf8(&ours),
@@ -2473,8 +2467,7 @@ fn shared_plan_changes(
         };
         let plan = if chronology && wt.is_some() != br.is_some() {
             if let Some(kind) = kind_for_path(path) {
-                let (union, diags) = union_clock_for(git, root, ctx, path);
-                clock_diags.extend(diags);
+                let union = union();
                 let data = if let Some(w) = wt {
                     ctx.ours.bytes(git, root, path, w)?
                 } else {
@@ -2524,6 +2517,7 @@ fn shared_plan_changes(
 /// so is the request file of an approved participant. A file the branch deleted
 /// is not resurrected unless we changed it. Files outside `pathspec` are never
 /// touched; the caller leaves the managed root files out of it.
+#[cfg(test)]
 fn plumb_into_branch(
     git: &GitBinary,
     root: &Path,
@@ -2532,6 +2526,30 @@ fn plumb_into_branch(
     login: &str,
     approved: &[String],
     held_skills: &Option<BTreeSet<String>>,
+    clock_diags: &mut Vec<String>,
+) -> Result<BranchCommit, String> {
+    plumb_worktree(
+        git,
+        root,
+        branch,
+        pathspec,
+        login,
+        approved,
+        held_skills,
+        &BTreeSet::new(),
+        clock_diags,
+    )
+}
+
+fn plumb_worktree(
+    git: &GitBinary,
+    root: &Path,
+    branch: &str,
+    pathspec: &[String],
+    login: &str,
+    approved: &[String],
+    held_skills: &Option<BTreeSet<String>>,
+    held_clocks: &BTreeSet<String>,
     clock_diags: &mut Vec<String>,
 ) -> Result<BranchCommit, String> {
     let tip = git_sync::rev_parse(git, root, &local_ref(branch))?
@@ -2544,6 +2562,7 @@ fn plumb_into_branch(
         login,
         approved,
         held_skills,
+        held_clocks,
         clock_diags,
     )?
     else {
@@ -2566,6 +2585,7 @@ fn worktree_commit_on_tip(
     login: &str,
     approved: &[String],
     held_skills: &Option<BTreeSet<String>>,
+    held_clocks: &BTreeSet<String>,
     clock_diags: &mut Vec<String>,
 ) -> Result<Option<String>, String> {
     let base_rev = git_sync::merge_base(git, root, "HEAD", &refname)?;
@@ -2596,6 +2616,7 @@ fn worktree_commit_on_tip(
         has_merge_base: base_rev.is_some(),
         approved,
         held_skills,
+        held_clocks,
     };
     let mut changes = shared_plan_changes(git, root, &ctx, clock_diags)?;
     // T-000244: rule hand-back markers this branch still tracks leave it as
@@ -2786,7 +2807,7 @@ pub fn import_incoming(
     };
     let mut head_blob: BTreeMap<&str, Option<String>> = BTreeMap::new();
     for p in IMPORT_FILES {
-        head_blob.insert(p, git_sync::blob_sha_at(git, root, "HEAD", p)?);
+        head_blob.insert(p, git_sync::blob_sha_at(git, root, &head, p)?);
     }
     let pending = |imp: &ss::SharedImport, p: &str| -> bool {
         match (&head_blob[p], stored_pair(imp, p)) {
@@ -2798,17 +2819,29 @@ pub fn import_incoming(
     let mut errors: Vec<String> = Vec::new();
     let mut done: Vec<&str> = Vec::new();
     let mut skip_reconcile = false;
+    let active = protocol_blob(git, root, &head)?.is_some();
+    let validate = |rel| {
+        if active {
+            committed_ledger(git, root, &head, rel, head_blob[rel].is_some())?;
+        }
+        Ok::<_, String>(())
+    };
 
     // Tasks.
     if pending(&imp, TODO_REL) || pending(&imp, DONE_REL) {
-        match import_tasks(db, git, root, repo_id, &imp, &head_blob, &authors) {
+        match validate(TODO_REL)
+            .and_then(|()| validate(DONE_REL))
+            .and_then(|()| import_tasks(db, git, root, repo_id, &imp, &head_blob, &authors))
+        {
             Ok(()) => done.extend([TODO_REL, DONE_REL]),
             Err(e) => errors.push(format!("tasks: {}", e)),
         }
     }
     // Bugs.
     if pending(&imp, BUGS_REL) {
-        match import_bugs(db, git, root, repo_id, &imp, &head_blob, &authors) {
+        match validate(BUGS_REL)
+            .and_then(|()| import_bugs(db, git, root, repo_id, &imp, &head_blob, &authors))
+        {
             Ok(refused) => {
                 done.push(BUGS_REL);
                 if !refused.is_empty() {
@@ -6844,14 +6877,35 @@ fn phase_b_repo(db: &AppDb, git: &GitBinary, pass: &mut RepoPass) {
     // the same auto-commit as the content (atomic content+clocks rule).
     // Inert pre-activation; from the first v1.25.0 pass the honest times
     // accumulate for the activation baseline to inherit.
+    let mut held_clocks = BTreeSet::new();
     if cur
         .as_deref()
         .is_some_and(|c| pass.recipients.iter().any(|b| same_branch(c, b)))
     {
-        stamp_worktree_clocks(git, &root);
-        stamp_whole_file_clocks(git, &root, &pathspec);
+        let mut diags = Vec::new();
+        match stamp_worktree(git, &root, &pathspec, &mut diags) {
+            Ok(held) => held_clocks = held,
+            Err(e) => {
+                pass.issue(repo_issue(Code::AutocommitFailed, &pass.repo).detail(e));
+                return;
+            }
+        }
+        report_clock_diags(pass, diags);
     }
-    let active = match active_paths(git, &root, &pathspec) {
+    let allowed = if held_clocks.is_empty() {
+        active_paths(git, &root, &pathspec)
+    } else {
+        shared_dirty_paths(git, &root, &pathspec).map(|dirty| {
+            dirty
+                .into_iter()
+                .map(|(p, _)| p)
+                .filter(|p| !held_clocks.contains(p))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        })
+    };
+    let active = match allowed {
         Ok(a) => a,
         Err(e) => {
             let issue = repo_issue(Code::AutocommitFailed, &pass.repo).detail(e);
@@ -6936,7 +6990,7 @@ fn phase_b_repo(db: &AppDb, git: &GitBinary, pass: &mut RepoPass) {
             }
             let held = pending_skill_holds_for(&catalogs, pass, b);
             let mut clock_diags: Vec<String> = Vec::new();
-            match plumb_into_branch(
+            match plumb_worktree(
                 git,
                 &root,
                 b,
@@ -6944,6 +6998,7 @@ fn phase_b_repo(db: &AppDb, git: &GitBinary, pass: &mut RepoPass) {
                 &login,
                 &approved,
                 &held,
+                &held_clocks,
                 &mut clock_diags,
             ) {
                 Ok(BranchCommit::Committed { .. }) => pass.committed = true,
@@ -6977,6 +7032,7 @@ fn phase_b_repo(db: &AppDb, git: &GitBinary, pass: &mut RepoPass) {
             &plumb_spec,
             &approved,
             &catalogs,
+            &held_clocks,
         );
     }
 }
@@ -7021,13 +7077,13 @@ fn activation_delivery(
     tip: &str,
     login: &str,
 ) -> Result<String, String> {
-    use crate::sync::edit_clocks::{ClockLedger, CLOCKS_DIR, MAX_BYTES};
+    use crate::sync::edit_clocks::CLOCKS_DIR;
     if protocol_blob(git, root, tip)?.as_deref() == Some(marker) {
         return Ok(tip.to_string());
     }
     let paths = &[CLOCKS_DIR.to_owned()];
-    let source = ls_tree(git, root, dev, paths)?;
-    let target = ls_tree(git, root, tip, paths)?;
+    let source = ls_tree_with_modes(git, root, dev, paths)?;
+    let target = ls_tree_with_modes(git, root, tip, paths)?;
     let mut changes = vec![FileChange {
         rel_path: PROTOCOL_PATH.into(),
         content: Some(FileContent::Blob {
@@ -7035,30 +7091,26 @@ fn activation_delivery(
             mode: "100644".into(),
         }),
     }];
-    for (path, sha) in source {
-        if target.get(&path) == Some(&sha) {
+    for path in source.keys().chain(target.keys()).collect::<BTreeSet<_>>() {
+        let owner = shortcuts::read_ledger(git, root, source.get(path), path)?;
+        let receiver = shortcuts::read_ledger(git, root, target.get(path), path)?;
+        let Some(owner) = owner else { continue };
+        if source.get(path) == target.get(path) {
             continue;
         }
-        let read = |rev| {
-            let bytes = git_sync::show_file_capped(git, root, rev, &path, MAX_BYTES as u64)?
-                .ok_or_else(|| format!("{rev}:{path}: missing activation ledger"))?;
-            ClockLedger::parse(&bytes, &path)
-        };
-        let owner = read(dev)?;
-        let content = if target.contains_key(&path) {
-            let receiver = read(tip)?;
+        let content = if let Some(receiver) = receiver {
             if owner.file != receiver.file {
                 return Err(format!("{path}: ledger file mismatch"));
             }
             FileContent::Bytes(owner.merge(&receiver).serialize()?.into_bytes())
         } else {
             FileContent::Blob {
-                sha,
+                sha: source[path].1.clone(),
                 mode: "100644".into(),
             }
         };
         changes.push(FileChange {
-            rel_path: path.into(),
+            rel_path: PathBuf::from(path),
             content: Some(content),
         });
     }
@@ -7089,6 +7141,7 @@ fn push_recipients(
     plumb_spec: &[String],
     approved: &[String],
     catalogs: &Option<ProposalSnapshot>,
+    held_clocks: &BTreeSet<String>,
 ) {
     let root = pass.root.clone();
     let mut onto_remote: Vec<(String, String)> = Vec::new();
@@ -7187,6 +7240,7 @@ fn push_recipients(
                         &pass.login,
                         approved,
                         &held,
+                        held_clocks,
                         &mut clock_diags,
                     ) {
                         Ok(tip) => tip.unwrap_or(local),
@@ -7330,6 +7384,7 @@ fn shared_commit_on_tip(
         has_merge_base: base_rev.is_some(),
         approved,
         held_skills,
+        held_clocks: &BTreeSet::new(),
     };
     let mut changes = shared_plan_changes(git, root, &ctx, clock_diags)?;
     // T-000244: markers the remote branch still tracks leave it as deletions,
@@ -8849,10 +8904,7 @@ fn baseline_union(
         let bytes = git_sync::show_file_capped(git, root, tip, &path, MAX_BYTES as u64)
             .map_err(|e| format!("{tip}:{path}: {e}"))?;
         if let Some(b) = &bytes {
-            let ledger = ClockLedger::parse(b, &path)?;
-            if ledger.file != rel {
-                return Err(format!("{tip}:{path}: wrong ledger file"));
-            }
+            let ledger = ClockLedger::parse_for(b, rel).map_err(|e| format!("{tip}:{e}"))?;
             union = union.merge(&ledger);
         }
         if tip == dev_tip {
@@ -9714,7 +9766,16 @@ mod tests {
             format!("{transport} {upstream}")
         );
         pass.recipients = vec![branch.to_string()];
-        push_recipients(&fx.main_db, &git, &mut pass, Some("dev"), &spec, &[], &None);
+        push_recipients(
+            &fx.main_db,
+            &git,
+            &mut pass,
+            Some("dev"),
+            &spec,
+            &[],
+            &None,
+            &BTreeSet::new(),
+        );
         assert_eq!(
             fx.remote_file(branch, path).as_deref(),
             Some("back to helper\n")
@@ -9729,7 +9790,16 @@ mod tests {
         write(root, path, "accepted\n");
         settle_recipient(&git, &mut pass, branch, Some(&published), &spec).unwrap();
         assert!(pass.detached_only.contains(&branch.to_ascii_lowercase()));
-        push_recipients(&fx.main_db, &git, &mut pass, Some("dev"), &spec, &[], &None);
+        push_recipients(
+            &fx.main_db,
+            &git,
+            &mut pass,
+            Some("dev"),
+            &spec,
+            &[],
+            &None,
+            &BTreeSet::new(),
+        );
         assert_eq!(fx.remote_file(branch, path).as_deref(), Some("accepted\n"));
         assert_eq!(
             fx.remote_rev(&format!("{branch}^")).as_deref(),
@@ -15092,6 +15162,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_planner_holds_content_next_to_an_empty_ledger() {
+        let dir = clock_fixture();
+        let d = dir.path();
+        g(d, &["checkout", "-q", "other"]);
+        commit_clock(d, "");
+        let before = branch_clock(d, "other");
+        let foreign = g(d, &["show", "other:docs/todo.md"]);
+        g(d, &["checkout", "-q", "dev"]);
+        write(d, "docs/todo.md", &todo(&["T-000001", "T-000003"]));
+        write(d, "docs/done.md", "an independent document\n");
+        let mut diags = Vec::new();
+        plumb_into_branch(
+            &gb(),
+            d,
+            "other",
+            &["docs".to_string(), ".sdh/edit-clocks".to_string()],
+            "me",
+            &[],
+            &None,
+            &mut diags,
+        )
+        .unwrap();
+        assert_eq!(g(d, &["show", "other:docs/todo.md"]), foreign);
+        assert_eq!(branch_clock(d, "other"), before);
+        assert!(diags.iter().any(|d| d.contains(CLOCK_REL)), "{diags:?}");
+        assert_eq!(
+            g(d, &["show", "other:docs/done.md"]).trim(),
+            "an independent document"
+        );
+    }
+
     // ----- T-000274: write-side stamping at the auto-commit path -----------
 
     fn stamp_fixture() -> tempfile::TempDir {
@@ -15141,6 +15243,32 @@ mod tests {
         let d = dir.path();
         stamp_worktree_clocks(&gb(), d);
         assert!(worktree_clock(d).is_none(), "inert without a delta");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_atomic_clock_write_holds_both_paths() {
+        let dir = stamp_fixture();
+        let d = dir.path();
+        let original = ledger_json(&[("r:OLD", "keep", 50, false)]);
+        commit_clock(d, &original);
+        let clock = d.join(CLOCK_REL);
+        let mut permissions = std::fs::metadata(&clock).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&clock, permissions.clone()).unwrap();
+        write(
+            d,
+            TODO_REL,
+            &todo(&["T-000001"]).replace("| open |", "| review |"),
+        );
+        let mut diags = Vec::new();
+        let result = stamp_worktree(&gb(), d, &[TODO_REL.into(), CLOCK_REL.into()], &mut diags);
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&clock, permissions).unwrap();
+        let held = result.unwrap();
+        assert_eq!(held, BTreeSet::from([TODO_REL.into(), CLOCK_REL.into()]));
+        assert_eq!(worktree_clock(d).unwrap(), original);
+        assert!(diags.iter().any(|d| d.starts_with(CLOCK_REL)), "{diags:?}");
     }
 
     #[test]

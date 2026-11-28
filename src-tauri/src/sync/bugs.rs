@@ -289,11 +289,14 @@ fn reconcile_bugs_in_checkout(
     // activation: without it the regen below resurrects the row, the next
     // commit re-stamps it fresh, and the fresh stamp defeats the tombstone
     // forever — the REQ-018 mechanism, one level down. Before activation the
-    // ledger is write-only evidence and is not consumed at all; after
-    // activation, absent/corrupt ledger = degraded mode and the legacy restore
-    // rule stands.
+    // ledger is write-only evidence. After activation a damaged pair must
+    // not enter the legacy restore rule.
     let ledger = if chronology_active {
-        crate::sync::edit_clocks::load_worktree_ledger(Path::new(local_path), BUG_REPORTS_REL)
+        crate::sync::edit_clocks::load_worktree_ledger(
+            Path::new(local_path),
+            BUG_REPORTS_REL,
+            file_exists,
+        )?
     } else {
         None
     };

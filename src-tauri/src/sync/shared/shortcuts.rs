@@ -35,7 +35,7 @@ pub(super) fn read_ledger(
     }
     let bytes = git_sync::blob_capped(git, root, sha, MAX_BYTES as u64)
         .map_err(|e| format!("{rel}: {e}"))?;
-    ClockLedger::parse(&bytes, rel).map(Some)
+    ClockLedger::parse_at(&bytes, rel).map(Some)
 }
 
 /// A missing task document carries row deletions, not a whole-file stamp.
@@ -97,7 +97,11 @@ pub(super) fn plan(
     base: Option<&str>,
     paths: &[String],
 ) -> Result<Shortcuts, String> {
-    if !protocol_active_in(git, root, &[local, remote])? {
+    let active = (
+        protocol_blob(git, root, local)?.is_some(),
+        protocol_blob(git, root, remote)?.is_some(),
+    );
+    if !active.0 && !active.1 {
         return Ok(Shortcuts {
             stale: stale_remote_paths(git, root, local, remote, base, paths),
             ..Shortcuts::default()
@@ -129,6 +133,7 @@ pub(super) fn plan(
         ancestor,
         base,
         base == Some(local),
+        active,
     )
 }
 
@@ -140,10 +145,39 @@ fn plan_trees(
     ancestor: &Tree,
     base: Option<&str>,
     ff: bool,
+    active: (bool, bool),
 ) -> Result<Shortcuts, String> {
     let mut plan = Shortcuts::default();
     for p in ours.keys().chain(theirs.keys()).collect::<BTreeSet<_>>() {
         let (o, t, b) = (ours.get(p), theirs.get(p), ancestor.get(p));
+        let kind = kind_for_path(p);
+        let clock = format!("{CLOCKS_DIR}/{}", ledger_file_name(p));
+        let mut union = None;
+        if (kind.is_some() || uses_whole_file_clock(p))
+            && (o != t || ours.get(&clock) != theirs.get(&clock))
+        {
+            let side = |tree: &Tree, present, active, name| match read_ledger(
+                git,
+                root,
+                tree.get(&clock),
+                &clock,
+            )? {
+                Some(l) if l.file != *p => Err(format!("{clock}: ledger belongs to {}", l.file)),
+                None if active && (present || b.is_some()) => {
+                    Err(format!("{clock}: missing edit clocks on {name} for {p}"))
+                }
+                l => Ok(l),
+            };
+            let left = side(ours, o.is_some(), active.0, "local tip")?;
+            let right = side(theirs, t.is_some(), active.1, "remote tip")?;
+            union = match (left, right) {
+                (Some(l), Some(r)) => Some(l.merge(&r)),
+                (l, r) => l.or(r),
+            };
+            if let Some(l) = &union {
+                l.serialize()?;
+            }
+        }
         if o == t || (o != b && t != b) {
             continue;
         }
@@ -172,24 +206,10 @@ fn plan_trees(
             }
             Some(FileContent::Bytes(result.serialize()?.into_bytes()))
         } else {
-            let kind = kind_for_path(p);
             if sole_writer(p) || (kind.is_none() && !uses_whole_file_clock(p)) {
                 continue;
             }
-            let clock = format!("{CLOCKS_DIR}/{}", ledger_file_name(p));
-            let mut l = ClockLedger::new(p);
-            for node in [ours.get(&clock), theirs.get(&clock)]
-                .into_iter()
-                .flatten()
-                .collect::<BTreeSet<_>>()
-            {
-                if let Some(side) = read_ledger(git, root, Some(node), &clock)? {
-                    if side.file != *p {
-                        return Err(format!("{clock}: ledger belongs to {}", side.file));
-                    }
-                    l = l.merge(&side);
-                }
-            }
+            let l = union.unwrap_or_else(|| ClockLedger::new(p));
             if kind.is_none() && l.get(FILE_KEY).is_none() {
                 continue;
             }
