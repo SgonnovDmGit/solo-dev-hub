@@ -2,6 +2,15 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Changelog.ru.md](Changelog.ru.md).
 
+## [Unreleased]
+
+## [1.25.2] — 2026-12-02
+
+### Fixed
+- Shared sync can retry interrupted chronology activation without publishing leftover worktree files as authoritative state. On retry, it recovers committed deletions using the original author time rather than the time of a later sync copy (T-000291, T-000292).
+- Shared sync repairs already published stale content and clocks using Git edit history. If an activation stamp masks a real edit, the owner waits for compatible writer versions on both the canonical and enrolled branches, then publishes chronology v2 with the repaired pairs (T-000292).
+- Chronology recovery preserves proven legacy moves from Todo to Done without treating sync time as completion time. It reads large document histories in bounded batches (T-000292).
+
 ## [1.25.1] — 2026-11-29
 
 ### Changed
