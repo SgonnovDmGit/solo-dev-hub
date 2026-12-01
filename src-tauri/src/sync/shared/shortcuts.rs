@@ -95,6 +95,26 @@ pub(super) fn plan(
     base: Option<&str>,
     paths: &[String],
 ) -> Result<Shortcuts, String> {
+    if let Some((marker, structure, origin)) = driver_recovered_origin(git, root, &[local, remote])?
+    {
+        let mut scope = plumb_pathspec(Role::Contributor, "", paths.iter().any(|p| p == SPECS_DIR));
+        scope.retain(|p| !p.starts_with(".sdh/"));
+        verify_recovered_input(
+            git,
+            root,
+            remote,
+            &marker,
+            scope.clone(),
+            &structure,
+            &origin,
+        )?;
+        if base == Some(local) {
+            // The verified replacement already reconciles the evidence.
+            // Unioning the old local ledger would restore a discarded seed.
+            return Ok(Shortcuts::default());
+        }
+        verify_recovered_input(git, root, local, &marker, scope, &structure, &origin)?;
+    }
     let active = (
         protocol_blob(git, root, local)?.is_some(),
         protocol_blob(git, root, remote)?.is_some(),
@@ -330,6 +350,16 @@ fn plan_trees(
                     plan.keep_absent.insert(p.clone());
                 }
                 if winner == picked {
+                    // A true merge can infer a rename and apply an edit
+                    // from the old path to this new file. Pin the addition
+                    // to its own clocked bytes, independent of that guess.
+                    if !ff && b.is_none() && winner.is_some() {
+                        plan.whole_file_resolutions.insert(p.clone());
+                        plan.corrections.push(FileChange {
+                            rel_path: p.into(),
+                            content: content(winner),
+                        });
+                    }
                     continue;
                 }
                 content(winner)

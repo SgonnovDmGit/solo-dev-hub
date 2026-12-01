@@ -177,12 +177,216 @@ fn transport_preview_runs_the_driver_on_the_recipient_and_leaves_conflicts_untou
 
 #[test]
 #[ignore = "spawns git: slow on Windows; run with --include-ignored"]
-fn owner_accepts_a_stamped_revert_but_repairs_the_same_unstamped_copy() {
+fn automatic_activation_retries_verified_residue_without_publishing_it() {
     use crate::git_sync::{commit_files_onto_rev, FileChange, FileContent};
-    use crate::sync::{
-        clock_stamp::stamp_file_delta, edit_clocks::ClockLedger, merge_by_id::SharedFileKind,
-    };
-    let w = World::new();
+    use crate::sync::autocommit::{SDH_COMMIT_EMAIL, SDH_COMMIT_NAME};
+    use crate::sync::edit_clocks::{encoded_ledger_path, render_protocol, PROTOCOL_PATH};
+
+    let mut w = World::new();
+    w.auto_activate = false;
+    w.owner_shares();
+    let dir = &w.fx.main_dir;
+    let todo_path = "docs/todo.md";
+    let accepted = "# Todo\n\n## v1.24.0\n\nStale note\n";
+    // These edits happen after the initial sync, not before the test's
+    // real-time SDH writers stamped the stock task skeleton.
+    let start = chrono::Utc::now().timestamp();
+    let git_date = |offset| format!("--date=@{} +0000", start + offset);
+    write(dir, todo_path, accepted);
+    g(dir, &["add", "-f", todo_path]);
+    g(dir, &["commit", "-qm", "accepted text", &git_date(10)]);
+    write(dir, todo_path, "# Todo\n");
+    g(
+        dir,
+        &["commit", "-qam", "remove obsolete notes", &git_date(20)],
+    );
+    write(dir, todo_path, accepted);
+    g(
+        dir,
+        &[
+            "-c",
+            &format!("user.name={SDH_COMMIT_NAME}"),
+            "-c",
+            &format!("user.email={SDH_COMMIT_EMAIL}"),
+            "commit",
+            "-qam",
+            "chore(sdh-sync): sync shared files",
+            "-m",
+            "SDH-Participant: owner",
+        ],
+    );
+    g(dir, &["push", "-q", "origin", "dev"]);
+    let old = w.fx.remote_rev("dev").unwrap();
+    let follower = &w.fx.helper_dir;
+    let pull = || g(follower, &["pull", "-q", "--ff-only", "origin", "dev"]);
+    pull();
+    assert_eq!(
+        g(follower, &["show", &format!("HEAD:{todo_path}")]),
+        accepted.trim()
+    );
+    assert!(w.fx.remote_file("dev", PROTOCOL_PATH).is_none());
+    let rel = encoded_ledger_path("docs/InOutBox/registry/nested/peer.md").unwrap();
+    let residue = [
+        (PROTOCOL_PATH, render_protocol("2025-01-01T00:00:00Z", &old)),
+        (
+            rel.as_str(),
+            r#"{"format":1,"file":"docs/InOutBox/registry/nested/peer.md","entries":{}}"#.into(),
+        ),
+    ];
+    let candidate = commit_files_onto_rev(
+        &gb(),
+        dir,
+        &old,
+        &residue
+            .iter()
+            .map(|(p, s)| FileChange {
+                rel_path: (*p).into(),
+                content: Some(FileContent::Bytes(s.as_bytes().to_vec())),
+            })
+            .collect::<Vec<_>>(),
+        "chore(sdh-sync): activate UTC chronology\n\nSDH-Participant: owner",
+        SDH_COMMIT_NAME,
+        SDH_COMMIT_EMAIL,
+    )
+    .unwrap()
+    .unwrap();
+    for (p, s) in &residue {
+        write(dir, p, s);
+    }
+    write(dir, &rel, "unknown file in activation slot");
+    write(dir, "private-wip.txt", "staged");
+    g(dir, &["add", "private-wip.txt"]);
+    write(dir, "private-wip.txt", "unstaged");
+
+    w.auto_activate = true;
+    let refused = w.sync_owner();
+    assert_eq!(w.fx.remote_rev("dev").as_deref(), Some(old.as_str()));
+    assert!(
+        refused
+            .errors
+            .iter()
+            .any(|i| format!("{i:?}").contains(&rel)),
+        "unexpected diagnostics: {:?}",
+        refused.errors
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join(&rel)).unwrap(),
+        "unknown file in activation slot"
+    );
+    write(dir, &rel, &residue[1].1);
+
+    let reported = w.sync_owner();
+    let activated = w.fx.remote_rev("dev").unwrap();
+    assert_ne!(activated, old, "{:?}", reported.errors);
+    assert_ne!(
+        activated, candidate,
+        "the abandoned tree must not be adopted"
+    );
+    assert_eq!(g(dir, &["show", "-s", "--format=%P", &activated]), old);
+    assert!(w.fx.remote_file("dev", PROTOCOL_PATH).is_some());
+    let repaired = w.fx.remote_file("dev", todo_path).unwrap();
+    assert!(!repaired.contains("v1.24.0"), "{repaired}");
+    assert!(!repaired.contains("Stale note"), "{repaired}");
+    let clock = crate::sync::edit_clocks::ledger_path(todo_path);
+    let ledger = crate::sync::edit_clocks::ClockLedger::parse_at(
+        w.fx.remote_file("dev", &clock).unwrap().as_bytes(),
+        &clock,
+    )
+    .unwrap();
+    let tombstone = ledger.get("h:v1.24.0").unwrap();
+    assert!(tombstone.del);
+    assert_eq!(tombstone.t, start + 20);
+    pull();
+    assert_eq!(g(follower, &["rev-parse", "HEAD"]), activated);
+    assert_eq!(
+        g(follower, &["show", &format!("HEAD:{todo_path}")]),
+        repaired.trim()
+    );
+    assert_eq!(
+        g(follower, &["show", &format!("HEAD:{clock}")]),
+        w.fx.remote_file("dev", &clock).unwrap().trim(),
+    );
+    assert!(w.fx.remote_file("dev", &rel).is_none());
+    assert_eq!(g(dir, &["show", ":private-wip.txt"]), "staged");
+    assert_eq!(
+        fs::read_to_string(dir.join("private-wip.txt")).unwrap(),
+        "unstaged"
+    );
+    let backup = fs::read_dir(dir.join(".git"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("sdh-activation-retry-")
+        })
+        .expect("activation artifacts preserved");
+    for (p, s) in &residue {
+        assert_eq!(
+            fs::read(backup.path().join(p)).unwrap(),
+            s.as_bytes(),
+            "{p}"
+        );
+    }
+    w.sync_owner();
+    assert_eq!(w.fx.remote_rev("dev").as_deref(), Some(activated.as_str()));
+    pull();
+    assert_eq!(g(follower, &["rev-parse", "HEAD"]), activated);
+
+    // A newer hand-authored re-add must win. Publish the owner's updated
+    // version with it so this fixture also enters the active repair path.
+    write(dir, todo_path, accepted);
+    let version_rel = ".sdh/app-versions/owner.json";
+    write(dir, version_rel, "{\"app_version\":\"1.25.2\"}\n");
+    g(dir, &["add", todo_path, version_rel]);
+    g(
+        dir,
+        &[
+            "commit",
+            "--only",
+            "-qm",
+            "re-add historical note explicitly",
+            &git_date(30),
+            "--",
+            todo_path,
+            version_rel,
+        ],
+    );
+    g(dir, &["push", "-q", "origin", "dev"]);
+    let readded = w.fx.remote_rev("dev").unwrap();
+    let pass = w.sync_owner();
+    assert_ne!(
+        w.fx.remote_rev("dev").as_deref(),
+        Some(readded.as_str()),
+        "{:?}",
+        pass.errors
+    );
+    let clock_bytes = w.fx.remote_file("dev", &clock).unwrap();
+    let replay =
+        crate::sync::edit_clocks::ClockLedger::parse_at(clock_bytes.as_bytes(), &clock).unwrap();
+    let readd = replay.get("h:v1.24.0").unwrap();
+    assert!(!readd.del);
+    assert_eq!(readd.t, start + 30);
+    assert!(w
+        .fx
+        .remote_file("dev", todo_path)
+        .unwrap()
+        .contains("Stale note"));
+    pull();
+    assert_eq!(
+        g(follower, &["show", &format!("HEAD:{todo_path}")]),
+        accepted.trim()
+    );
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn owner_accepts_a_later_manual_revert_but_repairs_an_sdh_transport_copy() {
+    use crate::git_sync::{commit_files_onto_rev, FileChange, FileContent};
+    use crate::sync::autocommit::{SDH_COMMIT_EMAIL, SDH_COMMIT_NAME};
+    use crate::sync::edit_clocks::ClockLedger;
+    let mut w = World::new();
+    w.auto_activate = false;
     w.owner_shares();
     let fx = &w.fx;
     let d = &fx.main_dir;
@@ -191,74 +395,58 @@ fn owner_accepts_a_stamped_revert_but_repairs_the_same_unstamped_copy() {
     let old = todo(&["T-000001"]);
     let new = old.replace("| open |", "| review |");
     assert_ne!(old, new);
-    let mut ledger = ClockLedger::new(rel);
-    let stamp = |l: &mut ClockLedger, a: &str, b: &str, t| {
-        stamp_file_delta(SharedFileKind::Todo, a, b, l, t, "reader");
-        l.serialize().unwrap()
-    };
-    write(d, rel, &old);
-    write(d, clock, &stamp(&mut ledger, "", &old, 100));
-    write(
-        d,
-        ".sdh/protocol.json",
-        &crate::sync::edit_clocks::render_protocol(
-            "2026-11-28T00:00:00Z",
-            &g(d, &["rev-parse", "HEAD"]),
-        ),
-    );
-    g(d, &["add", "-f", rel, clock, ".sdh/protocol.json"]);
-    g(d, &["commit", "-qm", "original state"]);
-    write(d, rel, &new);
-    write(d, clock, &stamp(&mut ledger, &old, &new, 200));
-    g(d, &["commit", "-qam", "mark ready for review"]);
-    g(d, &["push", "-q", "origin", "dev"]);
-    let publish = |text: &str, log: Option<String>| {
-        let parent = fx.remote_rev("dev").unwrap();
-        g(d, &["fetch", "-q", "origin"]);
-        let mut changes = vec![FileChange {
-            rel_path: rel.into(),
-            content: Some(FileContent::Bytes(text.as_bytes().into())),
-        }];
-        if let Some(l) = log {
-            changes.push(FileChange {
-                rel_path: clock.into(),
-                content: Some(FileContent::Bytes(l.into_bytes())),
-            });
-        }
-        let oid = commit_files_onto_rev(
-            &gb(),
-            d,
-            &parent,
-            &changes,
-            "participant update",
-            "helper",
-            "helper@example.com",
-        )
-        .unwrap()
-        .unwrap();
-        g(
-            d,
-            &["push", "-q", "origin", &format!("{oid}:refs/heads/dev")],
-        );
-        oid
-    };
-    let honest = publish(&old, Some(stamp(&mut ledger, &new, &old, 300)));
-    let pass = w.sync_owner();
-    g(d, &["merge-base", "--is-ancestor", &honest, "HEAD"]);
-    assert_eq!(w.owner_file(rel).trim(), old.trim(), "{:?}", pass.errors);
-    let stale = publish(&new, None);
-    let pass = w.sync_owner();
     assert!(
-        pass.errors
-            .iter()
-            .any(|i| i.code == crate::models::SyncIssueCode::SharedRemoteFileStale),
+        crate::sync::shared::activate_chronology(&fx.main_db, &gb(), fx.main_repo)
+            .unwrap()
+            .pushed
+    );
+    let start = chrono::Utc::now().timestamp();
+    let publish_manual = |text: &str, subject: &str, offset: i64| {
+        write(d, rel, text);
+        let date = format!("--date=@{} +0000", start + offset);
+        g(d, &["commit", "-qm", subject, &date, "--", rel]);
+        g(d, &["push", "-q", "origin", "dev"]);
+        fx.remote_rev("dev").unwrap()
+    };
+    publish_manual(&new, "mark ready for review", 10);
+    let honest = publish_manual(&old, "reopen by hand", 20);
+    let pass = w.sync_owner();
+    let parent = fx.remote_rev("dev").unwrap();
+    assert_ne!(parent, honest, "{:?}", pass.errors);
+    let stamp = fx.remote_file("dev", clock).unwrap();
+    let journal = ClockLedger::parse_at(stamp.as_bytes(), clock).unwrap();
+    let status = journal.get("r:T-000001.f4").unwrap();
+    assert_eq!(status.t, start + 20);
+    g(d, &["pull", "-q", "--ff-only", "origin", "dev"]);
+    let stale = commit_files_onto_rev(
+        &gb(),
+        d,
+        &parent,
+        &[FileChange {
+            rel_path: rel.into(),
+            content: Some(FileContent::Bytes(new.as_bytes().into())),
+        }],
+        "chore(sdh-sync): sync shared files\n\nSDH-Participant: owner",
+        SDH_COMMIT_NAME,
+        SDH_COMMIT_EMAIL,
+    )
+    .unwrap()
+    .unwrap();
+    g(
+        d,
+        &["push", "-q", "origin", &format!("{stale}:refs/heads/dev")],
+    );
+    let pass = w.sync_owner();
+    assert_eq!(
+        fx.remote_file("dev", rel).unwrap().trim(),
+        old.trim(),
         "{:?}",
         pass.errors
     );
-    assert_eq!(w.owner_file(rel).trim(), old.trim());
-    assert_eq!(fx.remote_file("dev", rel).unwrap().trim(), old.trim());
     g(&fx.origin, &["merge-base", "--is-ancestor", &stale, "dev"]);
+    let repaired = fx.remote_rev("dev");
     w.sync_owner();
+    assert_eq!(fx.remote_rev("dev"), repaired);
     assert_eq!(fx.main_status(), None);
 }
 
@@ -1075,7 +1263,15 @@ impl World {
             &(task_line("T-000002", "second task", "open")
                 + &task_line("T-000003", "third task", "open")),
         );
-        self.open_owner();
+        if self.fx.remote_file("dev", ".sdh/protocol.json").is_some() {
+            assert!(
+                crate::sync::tasks::sync_tasks_for_repo(&self.fx.main_db, self.fx.main_repo)
+                    .unwrap_err()
+                    .contains("docs/todo.md")
+            );
+        } else {
+            self.open_owner();
+        }
         self.sync_owner();
         self.sync_helper();
         self.open_helper();
@@ -1099,7 +1295,6 @@ impl World {
             "docs/todo.md",
             &task_line("T-500000", "helper task", "open"),
         );
-        self.open_helper();
         let bug = World::add_bug(&self.fx.helper_db, self.fx.helper_repo, "helper bug");
         self.sync_helper();
         self.sync_owner();
@@ -1327,14 +1522,14 @@ fn v5_the_same_task_changed_on_both_sides_ends_with_the_further_status() {
 // Verification 6
 // ---------------------------------------------------------------------------
 
-/// Verification 6: the owner's local AI edits a bug description in the work
-/// tree (uncommitted): the next sync restores it and nothing of the edit is ever
-/// committed. The helper edits the description of `T-500000` in their `todo.md`
+/// Verification 6: the owner's local AI edits a protected bug description.
+/// The next sync holds the uncommitted edit, preserving both worktree and DB.
+/// The helper edits the description of `T-500000` in their `todo.md`
 /// and syncs: the owner's next sync takes the new description in, in the
 /// database and in the file.
 #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
 #[test]
-fn v6_a_local_ai_edit_of_a_bug_is_undone_and_a_committed_task_edit_is_taken() {
+fn v6_a_protected_local_bug_edit_is_held_and_a_committed_task_edit_is_taken() {
     let w = World::new();
     let fx = &w.fx;
     w.participants();
@@ -1343,12 +1538,21 @@ fn v6_a_local_ai_edit_of_a_bug_is_undone_and_a_committed_task_edit_is_taken() {
     let id = World::add_bug(&fx.main_db, fx.main_repo, "original text");
     w.sync_owner();
     let path = fx.main_dir.join("docs/bug-reports.md");
-    let edited = fs::read_to_string(&path)
-        .unwrap()
-        .replace("original text", "local AI changed it");
+    let original = fs::read_to_string(&path).unwrap();
+    let edited = original.replace("original text", "local AI changed it");
     assert!(edited.contains("local AI changed it"));
-    fs::write(&path, edited).unwrap();
-    w.sync_owner();
+    fs::write(&path, &edited).unwrap();
+    let held = w.sync_owner();
+    assert!(
+        held.errors.iter().any(|issue| {
+            issue
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("protected bug data"))
+        }),
+        "{:?}",
+        held.errors
+    );
     let got = fx
         .main_db
         .get_bug_by_display_id(fx.main_repo, &id)
@@ -1356,7 +1560,7 @@ fn v6_a_local_ai_edit_of_a_bug_is_undone_and_a_committed_task_edit_is_taken() {
         .unwrap();
     assert_eq!(got.description, "original text");
     let file = w.owner_file("docs/bug-reports.md");
-    assert!(file.contains("original text") && !file.contains("local AI changed it"));
+    assert_eq!(file, edited);
     // The edit never became history, locally or on the remote.
     for dir in [&fx.main_dir, &fx.origin] {
         assert_eq!(
@@ -1367,6 +1571,7 @@ fn v6_a_local_ai_edit_of_a_bug_is_undone_and_a_committed_task_edit_is_taken() {
             ""
         );
     }
+    fs::write(&path, original).unwrap();
     w.sync_helper();
     assert!(w
         .helper_file("docs/bug-reports.md")

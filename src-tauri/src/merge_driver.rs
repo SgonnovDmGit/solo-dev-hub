@@ -152,7 +152,10 @@ fn run(o: &str, a: &str, b: &str, p: &str, flat: bool, labels: &[String]) -> Res
         .collect();
     let active = crate::sync::shared::protocol_active_in(&git, &root, &refs)?;
     if flat && (active || !crate::sync::shared::legacy_virtual_base(&git, &root, &refs)?) {
-        return Err("recursive virtual base has no verifiable edit clocks".into());
+        return Err("recursive virtual base has no verifiable edit clocks; run SDH sync".into());
+    }
+    if !active && !flat && crate::sync::shared::canonical_chronology_v2(&git, &root, &refs)? {
+        return Err("merge inputs have no verifiable edit clocks; run SDH sync".into());
     }
     let merged = if active {
         let [oid] = remotes.as_slice() else {

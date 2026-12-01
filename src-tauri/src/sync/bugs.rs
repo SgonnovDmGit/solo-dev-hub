@@ -158,6 +158,17 @@ pub fn migrate_bugs_for_repo(db: &AppDb, repo_id: i64) -> Result<MigrationReport
         });
     };
 
+    let active = super::shared::chronology_for_mirror(db, &repo, &[BUG_REPORTS_REL])?;
+    if active {
+        let root = Path::new(local_path);
+        if let Some(ledger) = crate::sync::edit_clocks::load_worktree_ledger(
+            root,
+            BUG_REPORTS_REL,
+            bug_reports_path(local_path).exists(),
+        )? {
+            ledger.require_unfrozen(chrono::Utc::now().timestamp())?;
+        }
+    }
     let now = db::utc_now_rfc3339();
 
     // 3. Parse MD (absent file = empty import, still set marker).
@@ -204,13 +215,16 @@ pub fn migrate_bugs_for_repo(db: &AppDb, repo_id: i64) -> Result<MigrationReport
         .migrate_bugs_transactional(repo_id, &rows, &now)
         .map_err(|e| format!("Migration transaction failed: {}", e))?;
 
-    // 6. Regen MD from DB (outside transaction — self-healing on fs failure).
-    if let Err(e) = regenerate_bugs_md(db, repo_id) {
-        eprintln!(
-            "[migrate_bugs repo={}] regen after commit failed: {} \
-             — DB is consistent, next reconcile will regen",
-            repo_id, e
-        );
+    // The committed shared snapshot already carried the document. A
+    // formatting-only export here would make a clean pair dirty on open.
+    if !active {
+        if let Err(e) = regenerate_bugs_md(db, repo_id) {
+            eprintln!(
+                "[migrate_bugs repo={}] regen after commit failed: {} \
+                 — DB is consistent, next reconcile will regen",
+                repo_id, e
+            );
+        }
     }
 
     Ok(report)
@@ -229,7 +243,7 @@ pub fn migrate_bugs_for_repo(db: &AppDb, repo_id: i64) -> Result<MigrationReport
 ///     have been "deleted"; regen recreates the MD from DB state (self-heals).
 pub fn reconcile_bugs_for_repo(db: &AppDb, repo_id: i64) -> Result<(), String> {
     let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
-    let active = super::shared::chronology_for_mirror(db, &repo)?;
+    let active = super::shared::chronology_for_mirror(db, &repo, &[BUG_REPORTS_REL])?;
     reconcile_bugs_for_snapshot(db, &repo, active)
 }
 
@@ -459,6 +473,67 @@ fn same_note(a: &FileBugNote, b: &FileBugNote) -> bool {
         && a.fix_attempts == b.fix_attempts
         && a.comment.as_deref().filter(|s| !s.is_empty())
             == b.comment.as_deref().filter(|s| !s.is_empty())
+}
+
+/// Do not promote edits to app-owned bug fields into authoritative history.
+/// UI changes already have a backing DB row; local MD may only edit status
+/// and comment. Explicit Git commits are handled separately as incoming edits.
+pub(super) fn verify_local_protected_edits(
+    db: &AppDb,
+    repo_id: i64,
+    parent: &str,
+    worktree: &str,
+) -> Result<(), String> {
+    if db
+        .get_bugs_migrated_at(repo_id)
+        .map_err(|e| e.to_string())?
+        .is_none()
+    {
+        return Ok(());
+    }
+    let notes = |s| {
+        export::parse_bug_reports(s)
+            .0
+            .into_iter()
+            .filter_map(|n| parse_numeric_id(&n.id).map(|id| (id, n)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let old = notes(parent);
+    let new = notes(worktree);
+    let stored = db
+        .list_bugs_for_md(repo_id)
+        .map_err(|e| e.to_string())?
+        .iter()
+        .map(|b| (b.numeric_id, bug_to_file_note(b)))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let protected = |a: &FileBugNote, b: &FileBugNote| {
+        a.date == b.date
+            && a.description == b.description
+            && a.severity == b.severity
+            && a.category == b.category
+            && a.fix_attempts == b.fix_attempts
+    };
+    for id in old.keys().chain(new.keys()) {
+        let prev = old.get(id);
+        let next = new.get(id);
+        let authoritative = stored.get(id);
+        let valid = match (prev, next) {
+            (Some(a), Some(b)) => {
+                protected(a, b) || authoritative.is_some_and(|db| protected(db, b))
+            }
+            (None, Some(b)) => authoritative.is_some_and(|db| protected(db, b)),
+            (Some(a), None) => {
+                authoritative.is_none()
+                    || authoritative
+                        .is_some_and(|db| db.status == "confirmed" && a.status == "confirmed")
+            }
+            (None, None) => true,
+        };
+        if !valid {
+            return Err(format!("B-{id:06}: uncommitted change to protected bug data; edit in SDH or commit it explicitly"));
+        }
+    }
+    Ok(())
 }
 
 /// Events a committed change `from -> to` stands for, given how many fix

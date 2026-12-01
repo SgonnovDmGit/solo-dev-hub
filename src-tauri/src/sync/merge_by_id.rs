@@ -584,6 +584,11 @@ fn decide(
     t: Option<&Ent>,
     clocks: Option<&Clocks>,
 ) -> Option<Merged> {
+    if let (Some(c), Some(row)) = (clocks, o.or(t)) {
+        if c.ledger.tombstone(&row_key(&row.key), c.now).is_some() {
+            return None;
+        }
+    }
     match (o, t) {
         (Some(o), Some(t)) => Some(merge_both(kind, b, o, t, clocks)),
         (Some(x), None) | (None, Some(x)) => {
@@ -594,15 +599,13 @@ fn decide(
                 // the deletion legitimately resurrects). The positional
                 // "status/section-only" exception is abolished.
                 let key = row_key(&x.key);
-                let tomb = c.ledger.tombstone(&key, c.now);
                 let edit = valid_stamp(c.ledger, &key, &x.raw, c.now);
-                let keep = match (tomb, edit) {
-                    (Some(d), Some(e)) => e.t > d.t || (e.t == d.t && e.src > d.src),
+                let keep = match edit {
                     // A changed survivor with no stamps either way: genuine
                     // three-way still applies — an UNCHANGED row loses to the
                     // deletion, a changed one conservatively stays (deletion
                     // is destructive, resurrection is visible) and reports.
-                    (None, None) => {
+                    None => {
                         if b.map_or(false, |b| same(b, x)) {
                             return None;
                         }
@@ -614,8 +617,7 @@ fn decide(
                     }
                     // Only one side stamped: the stamped decision is the
                     // newer knowledge by construction of the union ledger.
-                    (Some(_), None) => false,
-                    (None, Some(_)) => true,
+                    Some(_) => true,
                 };
                 if !keep {
                     return None;
@@ -1313,7 +1315,7 @@ fn merge_with_bases(
     if ours == theirs
         && !clocks.is_some_and(|c| {
             c.ledger.entries.iter().any(|(key, _)| {
-                (key.starts_with("h:") || key.starts_with("p:"))
+                (key.starts_with("h:") || key.starts_with("p:") || key.starts_with("r:"))
                     && c.ledger.tombstone(key, c.now).is_some()
             })
         })
@@ -1588,6 +1590,38 @@ mod tests {
 
     fn lines(s: &str) -> Vec<&str> {
         s.lines().collect()
+    }
+
+    #[test]
+    fn winning_row_tombstone_applies_even_when_both_tips_carry_the_same_stale_text() {
+        let row = "- [ ] T-000001 | stale task | 1 | high | open | 2026-12-01";
+        let text = format!("# Todo\n\n{row}\n");
+        let mut ledger = ClockLedger::new("docs/todo.md");
+        ledger.stamp(
+            &row_key("T-000001"),
+            ClockEntry {
+                h: String::new(),
+                t: 20,
+                src: "delete".into(),
+                del: true,
+            },
+        );
+        let project = |ledger: &ClockLedger| {
+            merge_shared_file_clocked(Todo, &text, None, &[], &[], &[], &[], &text, &text, ledger)
+                .unwrap()
+                .0
+        };
+        assert!(!project(&ledger).contains(row));
+        ledger.stamp(
+            &row_key("T-000001"),
+            ClockEntry {
+                h: crate::sync::edit_clocks::value_hash(row.as_bytes()),
+                t: 30,
+                src: "re-add".into(),
+                del: false,
+            },
+        );
+        assert_eq!(project(&ledger), text);
     }
 
     const TODO_BASE: &str = "# Todo\n\n## v1.20.0 — contributor mode\n\n- [ ] T-000001 | first task | 2 | high | open | 2026-10-01\n- [ ] T-000002 | second task | 1 | low | open | 2026-10-02\n- [ ] T-000003 | third task | 3 | medium | open | 2026-10-03\n";

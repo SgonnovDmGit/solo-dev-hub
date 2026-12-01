@@ -76,7 +76,8 @@ struct CoreOpts<'a> {
 /// with counts of imported rows and emitted events.
 pub fn sync_tasks_for_repo(db: &AppDb, repo_id: i64) -> Result<SyncTasksReport, String> {
     let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
-    let active = super::shared::chronology_for_mirror(db, &repo)?;
+    let active =
+        super::shared::chronology_for_mirror(db, &repo, &["docs/todo.md", "docs/done.md"])?;
     sync_tasks_for_snapshot(db, &repo, active)
 }
 

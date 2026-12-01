@@ -288,6 +288,60 @@ pub fn stamp_whole_file_change(
     }
 }
 
+/// The original Git author seconds are the edit time. Commit and parent
+/// identities are deliberately omitted: rebasing elsewhere must not turn an
+/// unchanged authored decision into a new winner at the same second.
+pub(super) fn committed_edit_delta(
+    path: &str,
+    before: Option<&[u8]>,
+    after: Option<&[u8]>,
+    author: (&[u8], &[u8]),
+    author_seconds: i64,
+) -> Result<ClockLedger, String> {
+    use crate::sync::merge_by_id::kind_for_path;
+    use crate::sync::shared::normalize;
+
+    let mut delta = ClockLedger::new(path);
+    if before == after {
+        return Ok(delta);
+    }
+    if let Some(kind) = kind_for_path(path) {
+        let text = |bytes: Option<&[u8]>| {
+            String::from_utf8(normalize(bytes.unwrap_or_default().to_vec()))
+                .map_err(|e| format!("{path}: {e}"))
+        };
+        stamp_file_delta(
+            kind,
+            &text(before)?,
+            &text(after)?,
+            &mut delta,
+            author_seconds,
+            "",
+        );
+    } else {
+        stamp_whole_file_change(before, after, &mut delta, author_seconds, "");
+    }
+    let seconds = author_seconds.to_be_bytes();
+    for (key, entry) in &mut delta.entries {
+        let deleted = [u8::from(entry.del)];
+        let mut identity = b"sdh-manual-edit-v1\0".to_vec();
+        for field in [
+            author.0,
+            author.1,
+            &seconds,
+            path.as_bytes(),
+            key.as_bytes(),
+            entry.h.as_bytes(),
+            &deleted,
+        ] {
+            identity.extend_from_slice(&(field.len() as u64).to_be_bytes());
+            identity.extend_from_slice(field);
+        }
+        entry.src = format!("m:{}", value_hash(&identity));
+    }
+    Ok(delta)
+}
+
 fn header_text<'a>(d: &'a Doc, key: &str) -> Option<&'a str> {
     d.lines.iter().find_map(|l| match l {
         Line::Header { key: k, text } if k == key => Some(text.as_str()),
@@ -297,6 +351,53 @@ fn header_text<'a>(d: &'a Doc, key: &str) -> Option<&'a str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn committed_deletion_keeps_the_original_time_and_has_rebase_stable_identity() {
+        use super::committed_edit_delta;
+        use crate::sync::edit_clocks::{header_key, prose_key, value_hash};
+
+        let stale = "# Todo\n\n## v1.24.0\n\nOld note\n\n## v1.26.0\n";
+        let clean = "# Todo\n\n## v1.26.0\n";
+        let author = (
+            b"Original author".as_slice(),
+            b"author@example.org".as_slice(),
+        );
+        let path = "docs/todo.md";
+        let initial = committed_edit_delta(
+            path,
+            Some(stale.as_bytes()),
+            Some(clean.as_bytes()),
+            author,
+            300,
+        )
+        .unwrap();
+        let moved = committed_edit_delta(
+            path,
+            Some(format!("{stale}\nAnother note\n").as_bytes()),
+            Some(format!("{clean}\nAnother note\n").as_bytes()),
+            author,
+            300,
+        )
+        .unwrap();
+        for key in [header_key("v1.24.0"), prose_key(&value_hash(b"Old note"))] {
+            let deletion = initial.get(&key).unwrap();
+            assert!(deletion.del && deletion.h.is_empty());
+            assert_eq!(deletion.t, 300);
+            assert_eq!(Some(deletion), moved.get(&key));
+        }
+        let readd = committed_edit_delta(
+            path,
+            Some(clean.as_bytes()),
+            Some(stale.as_bytes()),
+            author,
+            301,
+        )
+        .unwrap();
+        let ledger = initial.merge(&readd);
+        assert_eq!(ledger.get(&header_key("v1.24.0")).unwrap().t, 301);
+        assert!(!ledger.get(&header_key("v1.24.0")).unwrap().del);
+    }
+
     #[test]
     fn consecutive_local_edits_in_the_same_second_supersede_the_committed_stamp() {
         use crate::sync::edit_clocks::FILE_KEY;
