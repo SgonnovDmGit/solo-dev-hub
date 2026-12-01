@@ -10,7 +10,11 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
-fn checkout(git: &GitBinary, root: &Path, branch: &str) -> Result<Option<PathBuf>, String> {
+pub(crate) fn checkout(
+    git: &GitBinary,
+    root: &Path,
+    branch: &str,
+) -> Result<Option<PathBuf>, String> {
     let out = run_ok(git, root, &["worktree", "list", "--porcelain", "-z"])?;
     let listing = std::str::from_utf8(&out.stdout).map_err(|e| e.to_string())?;
     let mut found = None;
@@ -61,7 +65,7 @@ fn checkout(git: &GitBinary, root: &Path, branch: &str) -> Result<Option<PathBuf
     Ok(found)
 }
 
-fn git_path(git: &GitBinary, root: &Path, flag: &str) -> Result<PathBuf, String> {
+pub(crate) fn git_path(git: &GitBinary, root: &Path, flag: &str) -> Result<PathBuf, String> {
     let out = run_ok(git, root, &["rev-parse", "--path-format=absolute", flag])?;
     let path = std::str::from_utf8(&out.stdout)
         .map_err(|e| e.to_string())?
@@ -72,7 +76,7 @@ fn git_path(git: &GitBinary, root: &Path, flag: &str) -> Result<PathBuf, String>
         .map_err(|e| format!("{path}: {e}"))
 }
 
-fn ready_for_update(git: &GitBinary, root: &Path, wt: &Path) -> Result<(), String> {
+fn verify_linked_binding(git: &GitBinary, root: &Path, wt: &Path) -> Result<(), String> {
     let path = wt.canonicalize().map_err(|e| e.to_string())?;
     if path == root.canonicalize().map_err(|e| e.to_string())?
         || git_path(git, wt, "--show-toplevel")? != path
@@ -95,6 +99,11 @@ fn ready_for_update(git: &GitBinary, root: &Path, wt: &Path) -> Result<(), Strin
             return Err(format!("operation in progress: {name}"));
         }
     }
+    Ok(())
+}
+
+fn ready_for_update(git: &GitBinary, root: &Path, wt: &Path) -> Result<(), String> {
+    verify_linked_binding(git, root, wt)?;
     let status = run_ok(
         git,
         wt,
@@ -111,6 +120,31 @@ fn ready_for_update(git: &GitBinary, root: &Path, wt: &Path) -> Result<(), Strin
         return Err("worktree or index has local changes".into());
     }
     Ok(())
+}
+
+/// Activation already isolated its verified obstructions. Run the same
+/// non-overwriting FF as the current-checkout path, bound to this checkout.
+pub(crate) fn install_activation_at(
+    git: &GitBinary,
+    root: &Path,
+    wt: &Path,
+    branch: &str,
+    old: &str,
+    new: &str,
+) -> Result<bool, String> {
+    refuse_protected(branch)?;
+    validate_branch(branch)?;
+    let Some(bound) = checkout(git, root, branch)? else {
+        return Ok(false);
+    };
+    let path = wt.canonicalize().map_err(|e| e.to_string())?;
+    if bound.canonicalize().map_err(|e| e.to_string())? != path {
+        return Ok(false);
+    }
+    if path != root.canonicalize().map_err(|e| e.to_string())? {
+        verify_linked_binding(git, root, wt)?;
+    }
+    install_current(git, wt, branch, old, new)
 }
 
 /// Both ids belong to the caller's snapshot. `new` is either the verified

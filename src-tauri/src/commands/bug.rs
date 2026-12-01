@@ -110,6 +110,24 @@ pub fn reconcile_bugs_for_repo(db: State<AppDb>, repo_id: i64) -> Result<(), Str
     sync::reconcile_bugs_for_repo(&db, repo_id)
 }
 
+fn reconcile_before_bug_action(db: &AppDb, repo_id: i64) -> Result<(), String> {
+    let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
+    let active = sync::shared::chronology_for_mirror(db, &repo, &["docs/bug-reports.md"])?;
+    if db
+        .get_bugs_migrated_at(repo_id)
+        .map_err(|e| e.to_string())?
+        .is_none()
+    {
+        return Ok(());
+    }
+    let result = sync::reconcile_bugs_for_snapshot(db, &repo, active);
+    if active {
+        result
+    } else {
+        Ok(())
+    }
+}
+
 #[derive(serde::Serialize)]
 pub struct ReconcileAllReport {
     repos_scanned: usize,
@@ -157,11 +175,15 @@ fn reconcile_portfolio(
                 continue;
             }
         };
-        let active = match sync::shared::chronology_for_mirror(db, &r) {
+        let active = match sync::shared::chronology_for_mirror(
+            db,
+            &r,
+            &["docs/todo.md", "docs/done.md", "docs/bug-reports.md"],
+        ) {
             Ok(active) => active,
             Err(e) => {
                 errors.push(
-                    SyncIssue::new(SyncIssueCode::ManagedFileFailed, r.display_name())
+                    SyncIssue::new(SyncIssueCode::SharedClockDegraded, r.display_name())
                         .target(sync::edit_clocks::PROTOCOL_PATH)
                         .detail(e),
                 );
@@ -237,7 +259,7 @@ pub fn create_bug(
     // state. "not migrated" errors are expected on first call and ignored.
     let guard = sync::shared::specs_policy_guard(repo_id);
     let _lock = guard.lock().unwrap();
-    let _ = sync::reconcile_bugs_for_repo(&db, repo_id);
+    reconcile_before_bug_action(&db, repo_id)?;
     // F-000044: in a shared repo the number comes from this install's band.
     let nid = sync::shared_structure::allocate_bug_numeric_id(&db, repo_id)?;
     let now = db::utc_now_rfc3339();
@@ -269,7 +291,7 @@ pub fn resolve_bug(db: State<AppDb>, repo_id: i64, display_id: String) -> Result
     let guard = sync::shared::specs_policy_guard(repo_id);
     let _lock = guard.lock().unwrap();
     // T-000128: reconcile LLM MD edits before reading + mutating.
-    let _ = sync::reconcile_bugs_for_repo(&db, repo_id);
+    reconcile_before_bug_action(&db, repo_id)?;
     let bug = db
         .get_bug_by_display_id(repo_id, &display_id)
         .map_err(|e| e.to_string())?
@@ -320,7 +342,7 @@ pub fn update_bug_fields(
     // status/comment edits aren't clobbered by the final regen.
     let guard = sync::shared::specs_policy_guard(repo_id);
     let _lock = guard.lock().unwrap();
-    let _ = sync::reconcile_bugs_for_repo(&db, repo_id);
+    reconcile_before_bug_action(&db, repo_id)?;
     let bug = db
         .get_bug_by_display_id(repo_id, &display_id)
         .map_err(|e| e.to_string())?
@@ -353,7 +375,7 @@ pub fn delete_bug(db: State<AppDb>, repo_id: i64, display_id: String) -> Result<
     let guard = sync::shared::specs_policy_guard(repo_id);
     let _lock = guard.lock().unwrap();
     // T-000128: reconcile LLM MD edits for OTHER bugs before deleting this one.
-    let _ = sync::reconcile_bugs_for_repo(&db, repo_id);
+    reconcile_before_bug_action(&db, repo_id)?;
     let bug = db
         .get_bug_by_display_id(repo_id, &display_id)
         .map_err(|e| e.to_string())?
@@ -372,7 +394,7 @@ pub fn reject_bug(db: State<AppDb>, repo_id: i64, display_id: String) -> Result<
     let _lock = guard.lock().unwrap();
     // T-000128: reconcile LLM MD edits before rejecting (LLM may have edited
     // comment with rejection rationale that should reach DB first).
-    let _ = sync::reconcile_bugs_for_repo(&db, repo_id);
+    reconcile_before_bug_action(&db, repo_id)?;
     let bug = db
         .get_bug_by_display_id(repo_id, &display_id)
         .map_err(|e| e.to_string())?
@@ -410,7 +432,7 @@ pub fn reopen_bug(db: State<AppDb>, repo_id: i64, display_id: String) -> Result<
     let guard = sync::shared::specs_policy_guard(repo_id);
     let _lock = guard.lock().unwrap();
     // T-000128: reconcile LLM MD edits before mutating.
-    let _ = sync::reconcile_bugs_for_repo(&db, repo_id);
+    reconcile_before_bug_action(&db, repo_id)?;
     let bug = db
         .get_bug_by_display_id(repo_id, &display_id)
         .map_err(|e| e.to_string())?

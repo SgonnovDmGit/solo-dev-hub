@@ -271,7 +271,7 @@ impl ClockEntry {
 /// arbitrary but fixed — it makes same-second/same-source union results
 /// commutative even when the two stamps bind different values. Identical
 /// entries compare equal, so returning the left side is correct there.
-fn pick_winner<'a>(a: &'a ClockEntry, b: &'a ClockEntry) -> &'a ClockEntry {
+pub(super) fn pick_winner<'a>(a: &'a ClockEntry, b: &'a ClockEntry) -> &'a ClockEntry {
     let a_key = (a.t, a.src.as_str(), a.h.as_str(), a.del);
     let b_key = (b.t, b.src.as_str(), b.h.as_str(), b.del);
     if b_key > a_key {
@@ -285,14 +285,12 @@ fn pick_winner<'a>(a: &'a ClockEntry, b: &'a ClockEntry) -> &'a ClockEntry {
 // T-000266: the activation protocol file.
 // ---------------------------------------------------------------------------
 
-/// `.sdh/protocol.json` — written once by the owner's activation click,
-/// travels the ordinary owner-only structure transport. From the moment it
-/// appears in the fetched refs the clocked semantics are unconditional and
-/// the positional fallback is abolished; an outdated snapshot of observed
-/// versions can never roll activation back, because the flag rides the refs,
-/// not the observation (spec D1a).
+/// `.sdh/protocol.json` activates clocked merges and may be upgraded by
+/// the owner together with repaired content and clocks. The original
+/// activation date and baseline are unchanged by the upgrade.
 pub const PROTOCOL_PATH: &str = ".sdh/protocol.json";
 pub const CHRONOLOGY_VERSION: u32 = 1;
+pub const RECOVERED_CHRONOLOGY_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtocolFile {
@@ -305,7 +303,10 @@ pub struct ProtocolFile {
 pub fn parse_protocol(bytes: &[u8]) -> Result<ProtocolFile, String> {
     let pf: ProtocolFile =
         serde_json::from_slice(bytes).map_err(|e| format!("parse protocol.json: {}", e))?;
-    if pf.chronology != CHRONOLOGY_VERSION {
+    if !matches!(
+        pf.chronology,
+        CHRONOLOGY_VERSION | RECOVERED_CHRONOLOGY_VERSION
+    ) {
         return Err(format!("unsupported chronology version {}", pf.chronology));
     }
     Ok(pf)
@@ -579,7 +580,13 @@ mod tests {
                 "present invalid protocol is not absence"
             );
         }
-        for version in [0, CHRONOLOGY_VERSION + 1] {
+        let mut v2 = pf.clone();
+        v2.chronology = RECOVERED_CHRONOLOGY_VERSION;
+        assert_eq!(
+            parse_protocol(&serde_json::to_vec(&v2).unwrap()).unwrap(),
+            v2
+        );
+        for version in [0, RECOVERED_CHRONOLOGY_VERSION + 1] {
             let other = text.replace("\"chronology\": 1", &format!("\"chronology\": {version}"));
             assert!(parse_protocol(other.as_bytes()).is_err());
         }

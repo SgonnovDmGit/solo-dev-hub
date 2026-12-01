@@ -119,7 +119,7 @@ impl Fork {
             ("sdhflat", "--merge-driver-flat", ""),
         ] {
             git(d,&["config",&format!("merge.{name}.driver"),&format!(
-                "cp %A .git/before && \"{exe}\" {flag} %O %A %B %P{labels}; rc=$?; if test \"$rc\" != 0 && cmp -s %A .git/before; then echo {name} > .git/refused-intact; fi; exit \"$rc\""
+                "printf '%s\\n' %Y > .git/driver-incoming-label; cp %A .git/before && \"{exe}\" {flag} %O %A %B %P{labels}; rc=$?; if test \"$rc\" != 0 && cmp -s %A .git/before; then echo {name} > .git/refused-intact; fi; exit \"$rc\""
             )]);
         }
         git(d, &["config", "merge.sdh.recursive", "sdhflat"]);
@@ -165,6 +165,10 @@ impl Fork {
 fn merge_and_sequencer_bind_clocks_or_leave_the_driver_input_intact() {
     let f = Fork::new(true);
     let d = f.dir.path();
+    assert_eq!(
+        git(d, &["check-attr", "merge", "--", PATH, LEDGER]),
+        format!("{PATH}: merge: sdh\n{LEDGER}: merge: sdhclocks"),
+    );
     git(d, &["switch", "-q", "--detach", &f.theirs]);
     // The content is identical at both tips; only the availability of its
     // ledger changes. Pick the original edit as one commit in both cases.
@@ -209,8 +213,19 @@ fn merge_and_sequencer_bind_clocks_or_leave_the_driver_input_intact() {
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr)
             );
-            assert_eq!(out.status.success(), valid, "{op}: {msg}");
-            if valid {
+            let incoming_label = fs::read_to_string(d.join(".git/driver-incoming-label")).unwrap();
+            let lacks_labels = op != "merge" && incoming_label.trim() == "%Y";
+            // Older Git releases leave the sequencer substitutions literal.
+            // Without an input OID the driver must refuse even a valid pair.
+            assert_eq!(out.status.success(), valid && !lacks_labels, "{op}: {msg}");
+            if lacks_labels {
+                assert!(
+                    msg.contains("cannot identify incoming commit"),
+                    "{op}: {msg}"
+                );
+                assert_eq!(fs::read_to_string(marker).unwrap().trim(), "sdh", "{op}");
+                git(d, &[op, "--abort"]);
+            } else if valid {
                 assert_eq!(
                     fs::read_to_string(d.join(PATH)).unwrap(),
                     doc("alpha"),
@@ -223,6 +238,90 @@ fn merge_and_sequencer_bind_clocks_or_leave_the_driver_input_intact() {
             }
         }
     }
+}
+
+#[test]
+fn raw_divergent_merge_with_unchanged_journals_requests_shared_sync() {
+    let f = Fork::new(true);
+    let d = f.dir.path();
+    let base = git(d, &["merge-base", &f.ours, &f.theirs]);
+    let unstamped = |tip: &str| {
+        git(d, &["switch", "-q", "--detach", tip]);
+        git(
+            d,
+            &[
+                "restore",
+                "--staged",
+                "--worktree",
+                "--source",
+                &base,
+                LEDGER,
+            ],
+        );
+        let tree = git(d, &["write-tree"]);
+        let candidate = git(d, &["commit-tree", &tree, "-p", &base, "-m", "manual edit"]);
+        git(
+            d,
+            &[
+                "restore",
+                "--staged",
+                "--worktree",
+                "--source",
+                "HEAD",
+                LEDGER,
+            ],
+        );
+        candidate
+    };
+    let theirs = unstamped(&f.theirs);
+    let ours = unstamped(&f.ours);
+    git(d, &["switch", "-q", "--detach", &ours]);
+    let merge = Command::new("git")
+        .args(["merge", "--no-edit", &theirs])
+        .current_dir(d)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&merge.stderr);
+    assert!(
+        !merge.status.success() && stderr.contains("run SDH sync"),
+        "{stderr}"
+    );
+    assert_eq!(git(d, &["rev-parse", "HEAD"]), ours);
+    assert_eq!(
+        fs::read_to_string(d.join(".git/refused-intact"))
+            .unwrap()
+            .trim(),
+        "sdh"
+    );
+}
+
+#[test]
+fn a_one_sided_git_merge_delivers_the_published_document_and_journal() {
+    let f = Fork::new(true);
+    let d = f.dir.path();
+    let base = git(d, &["merge-base", &f.ours, &f.theirs]);
+    git(d, &["switch", "-q", "--detach", &base]);
+    fs::write(d.join("README.md"), "unrelated work\n").unwrap();
+    git(d, &["add", "README.md"]);
+    git(d, &["commit", "-qm", "unrelated work"]);
+
+    // A successful merge must not depend on the drivers running: only the
+    // incoming branch changed these paths, so Git takes both blobs directly.
+    for driver in ["sdh", "sdhclocks"] {
+        git(d, &["config", &format!("merge.{driver}.driver"), "false"]);
+    }
+    git(d, &["merge", "--no-edit", &f.theirs]);
+    assert_eq!(git(d, &["rev-parse", "HEAD^2"]), f.theirs);
+    for path in [PATH, LEDGER] {
+        assert_eq!(
+            git(d, &["rev-parse", &format!("HEAD:{path}")]),
+            git(d, &["rev-parse", &format!("{}:{path}", f.theirs)]),
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(d.join("README.md")).unwrap(),
+        "unrelated work\n"
+    );
 }
 
 #[test]

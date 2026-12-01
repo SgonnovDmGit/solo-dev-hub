@@ -456,7 +456,11 @@ fn failure(sub: &str, out: &Output) -> String {
 }
 
 /// Local command that must succeed.
-fn run_ok<S: AsRef<OsStr>>(git: &GitBinary, repo: &Path, args: &[S]) -> Result<Output, String> {
+pub(crate) fn run_ok<S: AsRef<OsStr>>(
+    git: &GitBinary,
+    repo: &Path,
+    args: &[S],
+) -> Result<Output, String> {
     run_ok_with(git, repo, args, &RunOpts::LOCAL)
 }
 
@@ -1563,7 +1567,7 @@ pub fn push_refs(
     remote: &str,
     refs: &[(&str, &str)],
 ) -> Result<Vec<(String, PushOutcome)>, NetError> {
-    push_refspecs(git, repo, remote, refs, &[])
+    push_refspecs(git, repo, remote, refs, &[], false)
 }
 
 /// A lease is only a compare-and-swap here: we separately prove every
@@ -1573,6 +1577,25 @@ pub(crate) fn push_refs_checked(
     repo: &Path,
     remote: &str,
     refs: &[(&str, &str, Option<&str>)],
+) -> Result<Vec<(String, PushOutcome)>, NetError> {
+    push_refs_with_leases(git, repo, remote, refs, false)
+}
+
+pub(crate) fn push_refs_checked_atomic(
+    git: &GitBinary,
+    repo: &Path,
+    remote: &str,
+    refs: &[(&str, &str, Option<&str>)],
+) -> Result<Vec<(String, PushOutcome)>, NetError> {
+    push_refs_with_leases(git, repo, remote, refs, true)
+}
+
+fn push_refs_with_leases(
+    git: &GitBinary,
+    repo: &Path,
+    remote: &str,
+    refs: &[(&str, &str, Option<&str>)],
+    atomic: bool,
 ) -> Result<Vec<(String, PushOutcome)>, NetError> {
     let mut pairs = Vec::with_capacity(refs.len());
     let mut leases = Vec::with_capacity(refs.len());
@@ -1596,7 +1619,7 @@ pub(crate) fn push_refs_checked(
             expected.unwrap_or("")
         ));
     }
-    push_refspecs(git, repo, remote, &pairs, &leases)
+    push_refspecs(git, repo, remote, &pairs, &leases, atomic)
 }
 
 fn push_refspecs(
@@ -1605,6 +1628,7 @@ fn push_refspecs(
     remote: &str,
     refs: &[(&str, &str)],
     leases: &[String],
+    atomic: bool,
 ) -> Result<Vec<(String, PushOutcome)>, NetError> {
     let refuse = |m: String| NetError {
         kind: NetErrorKind::Other,
@@ -1621,6 +1645,9 @@ fn push_refspecs(
     }
     let mut args: Vec<String> = LOW_SPEED_ARGS.iter().map(|a| a.to_string()).collect();
     args.extend(["push".into(), "--porcelain".into()]);
+    if atomic {
+        args.push("--atomic".into());
+    }
     args.extend_from_slice(leases);
     args.push(remote.into());
     for (src, b) in refs {
