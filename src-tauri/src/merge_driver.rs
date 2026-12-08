@@ -42,7 +42,7 @@ pub fn run_from_args(args: &[String]) -> Option<i32> {
         return Some(1);
     };
     let result = if flag == FLAG_CLOCKS {
-        run_clocks(a, b, path)
+        run_clocks(a, b, path, labels)
     } else {
         run(o, a, b, path, flag == FLAG_FLAT, labels)
     };
@@ -65,16 +65,37 @@ pub fn run_from_args(args: &[String]) -> Option<i32> {
 /// ours ∪ theirs by per-key maximum is the unique correct result whatever
 /// the ancestor held. Both sides must parse; a corrupt ledger fails the
 /// merge into a manual conflict rather than silently dropping entries.
-fn run_clocks(a: &str, b: &str, path: &str) -> Result<(), String> {
+fn run_clocks(a: &str, b: &str, path: &str, labels: &[String]) -> Result<(), String> {
     let ours = std::fs::read(a).map_err(|e| format!("read {}: {}", a, e))?;
     let theirs = std::fs::read(b).map_err(|e| format!("read {}: {}", b, e))?;
     let lo = ClockLedger::parse_at(&ours, path)?;
     let lt = ClockLedger::parse_at(&theirs, path)?;
-    if lo.file != lt.file {
+    if lo.file != lt.file || lo.format != lt.format {
         return Err(format!(
             "incompatible ledgers for {} and {}",
             lo.file, lt.file
         ));
+    }
+    let compact = lo.format == crate::sync::edit_clocks::COMPACT_FORMAT_VERSION;
+    if compact
+        || labels.len() == 3
+        || std::env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("GITHEAD_"))
+    {
+        let git = GitBinary(PathBuf::from("git"));
+        let root = std::env::current_dir().map_err(|e| e.to_string())?;
+        match driver_inputs(&git, &root, labels, true) {
+            Ok((head, remotes, _)) => crate::sync::shared::verify_clock_driver_inputs(
+                &git,
+                &root,
+                path,
+                &lo,
+                (&head, &ours),
+                &remotes,
+                &theirs,
+            )?,
+            Err(e) if compact => return Err(e),
+            Err(_) => {} // historical standalone driver inputs had no ref contract
+        }
     }
     let merged = lo.merge(&lt).serialize()?;
     write_over(a, merged.as_bytes())
@@ -110,14 +131,13 @@ fn labelled_commit<'a>(head: &str, labels: &'a [String]) -> Option<&'a str> {
     (theirs.len() == head.len() && theirs.bytes().all(|b| b.is_ascii_hexdigit())).then_some(theirs)
 }
 
-fn run(o: &str, a: &str, b: &str, p: &str, flat: bool, labels: &[String]) -> Result<(), String> {
-    let kind = kind_for_path(p).ok_or_else(|| format!("not a shared file: {}", p))?;
-    let base = std::fs::read(o).map_err(|e| format!("read {}: {}", o, e))?;
-    let ours = std::fs::read(a).map_err(|e| format!("read {}: {}", a, e))?;
-    let theirs = std::fs::read(b).map_err(|e| format!("read {}: {}", b, e))?;
-    let git = GitBinary(PathBuf::from("git"));
-    let root = std::env::current_dir().map_err(|e| e.to_string())?;
-    let head = rev_parse(&git, &root, "HEAD")?.ok_or("cannot identify local input commit")?;
+fn driver_inputs(
+    git: &GitBinary,
+    root: &Path,
+    labels: &[String],
+    allow_labels: bool,
+) -> Result<(String, Vec<String>, bool), String> {
+    let head = rev_parse(git, root, "HEAD")?.ok_or("cannot identify local input commit")?;
     let mut remotes = Vec::new();
     for (key, _) in std::env::vars_os() {
         if let Some(id) = key.to_str().and_then(|s| s.strip_prefix("GITHEAD_")) {
@@ -130,9 +150,9 @@ fn run(o: &str, a: &str, b: &str, p: &str, flat: bool, labels: &[String]) -> Res
         }
     }
     let has_merge_env = !remotes.is_empty();
-    if !flat {
+    if allow_labels {
         if let Some(label) = labelled_commit(&head, labels) {
-            let id = unique_commit_prefix(&git, &root, label)?;
+            let id = unique_commit_prefix(git, root, label)?;
             if !remotes.is_empty() && !remotes.contains(&id) {
                 return Err("incoming label disagrees with GITHEAD".into());
             }
@@ -147,6 +167,17 @@ fn run(o: &str, a: &str, b: &str, p: &str, flat: bool, labels: &[String]) -> Res
                 .into(),
         );
     }
+    Ok((head, remotes, has_merge_env))
+}
+
+fn run(o: &str, a: &str, b: &str, p: &str, flat: bool, labels: &[String]) -> Result<(), String> {
+    let kind = kind_for_path(p).ok_or_else(|| format!("not a shared file: {}", p))?;
+    let base = std::fs::read(o).map_err(|e| format!("read {}: {}", o, e))?;
+    let ours = std::fs::read(a).map_err(|e| format!("read {}: {}", a, e))?;
+    let theirs = std::fs::read(b).map_err(|e| format!("read {}: {}", b, e))?;
+    let git = GitBinary(PathBuf::from("git"));
+    let root = std::env::current_dir().map_err(|e| e.to_string())?;
+    let (head, remotes, has_merge_env) = driver_inputs(&git, &root, labels, !flat)?;
     let refs: Vec<_> = std::iter::once(head.as_str())
         .chain(remotes.iter().map(String::as_str))
         .collect();
@@ -154,7 +185,8 @@ fn run(o: &str, a: &str, b: &str, p: &str, flat: bool, labels: &[String]) -> Res
     if flat && (active || !crate::sync::shared::legacy_virtual_base(&git, &root, &refs)?) {
         return Err("recursive virtual base has no verifiable edit clocks; run SDH sync".into());
     }
-    if !active && !flat && crate::sync::shared::canonical_chronology_v2(&git, &root, &refs)? {
+    if !active && !flat && crate::sync::shared::canonical_chronology_recovered(&git, &root, &refs)?
+    {
         return Err("merge inputs have no verifiable edit clocks; run SDH sync".into());
     }
     let merged = if active {
@@ -209,7 +241,7 @@ fn flat_driver_command(exe: &str) -> String {
 /// The `merge.sdhclocks.driver` value — the same executable with the clocks
 /// flag (T-000265).
 fn clocks_driver_command(exe: &str) -> String {
-    format!("\"{}\" {} %O %A %B %P", exe, FLAG_CLOCKS)
+    format!("\"{}\" {} %O %A %B %P %S %X %Y", exe, FLAG_CLOCKS)
 }
 
 const DRIVER_NAME: &str = "Solo Dev Hub merge by id";

@@ -6,6 +6,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 
 ### Changed
 - Shared repositories check and deliver verified UTC chronology in the background, independently of ordinary project auto-sync. The Participants tab reports the current outcome instead of offering a separate activation action (T-000295).
+- Shared repositories switch to compact edit-clock paths in one checked atomic update once every enrolled writer has declared 1.25.3 or later on its own branch. If the server blocks the atomic update, background checkout and import continue on re-verified v2 refs while the upgrade retries. Existing v2 clocks and deletions are preserved; a missing activation origin is replaced only when independent Git history proves the data (T-000294).
 
 ## [1.25.2] — 2026-12-02
 

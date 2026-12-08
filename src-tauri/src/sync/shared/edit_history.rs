@@ -3,7 +3,8 @@
 use super::{git_sync, path_in_specs, uses_whole_file_clock, FileChange, FileContent, GitBinary};
 use crate::sync::clock_stamp::committed_edit_delta;
 use crate::sync::edit_clocks::{
-    encoded_ledger_path, header_key, ledger_path, pick_winner, value_hash, ClockEntry, ClockLedger,
+    compact_ledger_path, encoded_ledger_path, header_key, ledger_locations, ledger_path,
+    pick_winner, read_compact, value_hash, ClockEntry, ClockLedger, COMPACT_FORMAT_VERSION,
     MAX_BYTES, STRUCTURE_KEY,
 };
 use crate::sync::heading_occurrences::{self, Occurrence, OccurrenceEdit};
@@ -15,6 +16,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 pub(super) const BATCH_COMMITS: usize = 200;
 pub(super) const SEED_HOLD: &str = "activation observation needs a v2 repair";
+pub(super) const COMPACT_SUBJECT: &str = "chore(sdh-sync): compact edit-clock journals";
+pub(super) const COMPACT_RECOVERY_SUBJECT: &str = "chore(sdh-sync): recover compact chronology";
 const LEGACY_CLOSURE_SOURCE: &str = "z:legacy-closure:";
 
 pub(super) fn is_recovered_entry(entry: &ClockEntry) -> bool {
@@ -81,6 +84,7 @@ pub(super) struct RecoveredPath {
     winners: BTreeMap<String, EditEvent>,
     newest_manual: BTreeMap<String, Vec<EditEvent>>,
     occurrences: BTreeMap<Occurrence, (OccurrenceEdit, EditEvent)>,
+    independent_values: BTreeSet<(String, String, bool)>,
 }
 
 #[derive(Default)]
@@ -402,7 +406,14 @@ pub(super) struct Replay {
 
 struct WriterPolicy {
     legacy: BTreeSet<String>,
+    marker: Option<String>,
+    compact: Option<CompactPolicy>,
+    independent: bool,
+}
+
+struct CompactPolicy {
     marker: String,
+    epoch: BTreeSet<String>,
 }
 
 struct LegacyClosure {
@@ -628,6 +639,13 @@ impl Replay {
                         recovered,
                     ) {
                         Ok(delta) => {
+                            if self.policy.as_ref().is_some_and(|p| p.independent) {
+                                recovered.independent_values.extend(delta.keys.iter().map(
+                                    |(key, event)| {
+                                        (key.clone(), event.entry.h.clone(), event.entry.del)
+                                    },
+                                ));
+                            }
                             if task_pair && path == super::TODO_REL {
                                 for (key, event) in &delta.keys {
                                     if !event.entry.del && is_row_key(key) {
@@ -769,6 +787,8 @@ struct ReplayKey {
     enrolled: BTreeSet<String>,
     transition: Option<String>,
     marker: Option<String>,
+    compact: Option<CompactOrigin>,
+    independent: bool,
 }
 
 type CachedReplay = Arc<Mutex<Option<(ReplayKey, Replay)>>>;
@@ -793,6 +813,15 @@ pub(super) struct ActivationOrigin {
     activated_at: i64,
     transition: Option<String>,
     marker: String,
+    compact: Option<CompactOrigin>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct CompactOrigin {
+    oid: String,
+    marker: String,
+    owner: String,
+    independent: bool,
 }
 
 impl ActivationOrigin {
@@ -823,6 +852,95 @@ impl ActivationOrigin {
                     path_in_specs(path, &super::sdh_commit_paths(super::Role::Main, "", true))
                 })
         };
+        if protocol.compact() {
+            let mut candidates = history.iter().filter(|commit| {
+                commit.parents.len() == 1
+                    && scoped(commit)
+                    && matches!(
+                        commit.subject.as_str(),
+                        COMPACT_SUBJECT | COMPACT_RECOVERY_SUBJECT
+                    )
+                    && marker_change(commit, Some(marker)).is_some()
+            });
+            let transition = candidates
+                .next()
+                .ok_or("canonical chronology 3 has no proven owner transition")?;
+            // Participant delivery may later be merged into the owner ref.
+            // Only a transition on its first-parent lineage is canonical.
+            let first_parent = git_sync::run_ok(
+                git,
+                root,
+                &["--no-replace-objects", "rev-list", "--first-parent", dev],
+            )?;
+            let lineage: BTreeSet<_> = text(&first_parent.stdout)?.lines().collect();
+            let mut transitions = std::iter::once(transition)
+                .chain(candidates)
+                .filter(|commit| lineage.contains(commit.oid.as_str()));
+            let transition = transitions
+                .next()
+                .ok_or("canonical chronology 3 transition is not on the owner lineage")?;
+            if transitions.next().is_some() {
+                return Err("canonical chronology 3 has multiple owner transitions".into());
+            }
+            let parent = &transition.parents[0];
+            let structure = git_sync::show_file_capped(
+                git,
+                root,
+                parent,
+                super::STRUCTURE_REL_PATH,
+                super::ss::MAX_STRUCTURE_BYTES,
+            )?
+            .ok_or("canonical chronology 3 transition has no owner structure")?;
+            let structure = super::ss::parse_structure(&structure)?;
+            if !super::ss::logins_equal(&structure.main.login, owner)
+                || transition.changes.contains_key(super::STRUCTURE_REL_PATH)
+            {
+                return Err("canonical chronology 3 transition changed owner authority".into());
+            }
+            let compact = CompactOrigin {
+                oid: transition.oid.clone(),
+                marker: marker.to_owned(),
+                owner: owner.to_owned(),
+                independent: transition.subject == COMPACT_RECOVERY_SUBJECT,
+            };
+            if compact.independent {
+                if &protocol.baseline_commit != parent
+                    || prior_compact(git, root, &history, transition)?
+                {
+                    return Err(
+                        "independent compact origin does not bind its canonical parent".into(),
+                    );
+                }
+                return Ok(Self {
+                    oid: transition.oid.clone(),
+                    parent: parent.clone(),
+                    activated_at,
+                    transition: None,
+                    marker: marker.to_owned(),
+                    compact: Some(compact),
+                });
+            }
+            let old = marker_change(transition, Some(marker))
+                .and_then(|change| change.before.as_ref())
+                .ok_or("canonical chronology 3 transition has no v2 parent marker")?;
+            let old_protocol =
+                crate::sync::edit_clocks::parse_protocol(&super::cat_blob(git, root, &old.oid)?)?;
+            if old_protocol.chronology != super::RECOVERED_CHRONOLOGY_VERSION
+                || old_protocol.baseline_commit != protocol.baseline_commit
+                || old_protocol.activated_at != protocol.activated_at
+            {
+                return Err("canonical chronology 3 does not preserve the v2 origin".into());
+            }
+            let mut origin = Self::find(git, root, parent, &old.oid, owner)?;
+            origin.compact = Some(compact);
+            return Ok(origin);
+        }
+        if history
+            .iter()
+            .any(|commit| scoped(commit) && is_compact_transition(commit))
+        {
+            return Err("canonical ref has reverted a compact chronology marker".into());
+        }
         let mut candidates = history.iter().filter(|commit| {
             commit.parents.as_slice() == [protocol.baseline_commit.as_str()]
                 && scoped(commit)
@@ -898,8 +1016,53 @@ impl ActivationOrigin {
             activated_at,
             transition,
             marker: marker.to_owned(),
+            compact: None,
         })
     }
+
+    pub(super) fn compact(&self) -> bool {
+        self.compact.is_some()
+    }
+
+    fn independent(&self) -> bool {
+        self.compact
+            .as_ref()
+            .is_some_and(|origin| origin.independent)
+    }
+}
+
+fn prior_compact(
+    git: &GitBinary,
+    root: &Path,
+    history: &[HistoryCommit],
+    transition: &HistoryCommit,
+) -> Result<bool, String> {
+    for commit in history
+        .iter()
+        .filter(|commit| commit.oid != transition.oid && is_compact_transition(commit))
+    {
+        if git_sync::is_ancestor(git, root, &commit.oid, &transition.parents[0])? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn is_compact_transition(commit: &HistoryCommit) -> bool {
+    matches!(
+        commit.subject.as_str(),
+        COMPACT_SUBJECT | COMPACT_RECOVERY_SUBJECT
+    ) && commit.author_name == super::SDH_COMMIT_NAME.as_bytes()
+        && commit.author_email == super::SDH_COMMIT_EMAIL.as_bytes()
+        && marker_change(commit, None).is_some()
+}
+
+fn marker_change<'a>(commit: &'a HistoryCommit, marker: Option<&str>) -> Option<&'a Change> {
+    commit.changes.get(super::PROTOCOL_PATH).filter(|change| {
+        change.after.as_ref().is_some_and(|blob| {
+            blob.mode == "100644" && marker.is_none_or(|marker| blob.oid == marker)
+        })
+    })
 }
 
 fn writer_policy(
@@ -907,14 +1070,72 @@ fn writer_policy(
     root: &Path,
     key: &ReplayKey,
 ) -> Result<Option<WriterPolicy>, String> {
-    let Some((transition, marker)) = key.transition.as_ref().zip(key.marker.as_ref()) else {
-        return Ok(None);
+    let legacy = match key.transition.as_ref() {
+        Some(transition) => {
+            let covered =
+                git_sync::run_ok(git, root, &["--no-replace-objects", "rev-list", transition])?;
+            text(&covered.stdout)?.lines().map(str::to_owned).collect()
+        }
+        None if key.independent => BTreeSet::new(),
+        None => return Ok(None),
     };
-    let covered = git_sync::run_ok(git, root, &["--no-replace-objects", "rev-list", transition])?;
-    let legacy = text(&covered.stdout)?.lines().map(str::to_owned).collect();
+    let compact = key
+        .compact
+        .as_ref()
+        .map(|compact| {
+            let history = scan(git, root, &key.tips, &[super::PROTOCOL_PATH.into()])?;
+            let delivery = history.iter().filter(|commit| {
+                commit.parents.len() == 1
+                    && commit.subject
+                        == if compact.independent {
+                            COMPACT_RECOVERY_SUBJECT
+                        } else {
+                            COMPACT_SUBJECT
+                        }
+                    && commit.author_name == super::SDH_COMMIT_NAME.as_bytes()
+                    && commit.author_email == super::SDH_COMMIT_EMAIL.as_bytes()
+                    && super::ss::logins_equal(&commit.participant, &compact.owner)
+                    && commit.changes.keys().all(|path| {
+                        path_in_specs(path, &super::sdh_commit_paths(super::Role::Main, "", true))
+                    })
+                    && marker_change(commit, Some(&compact.marker)).is_some_and(|change| {
+                        compact.independent
+                            || change.before.as_ref().map(|b| &b.oid) == key.marker.as_ref()
+                    })
+            });
+            let mut epoch = delivery
+                .map(|commit| commit.oid.clone())
+                .collect::<BTreeSet<_>>();
+            epoch.insert(compact.oid.clone());
+            // An old marker reintroduced anywhere after compact delivery never
+            // reopens the v2 writer epoch, even through a merge.
+            let mut args = vec![
+                "--no-replace-objects",
+                "rev-list",
+                "--parents",
+                "--topo-order",
+                "--reverse",
+            ];
+            args.extend(key.tips.iter().map(String::as_str));
+            let graph = git_sync::run_ok(git, root, &args)?;
+            for line in text(&graph.stdout)?.lines() {
+                let mut edge = line.split_ascii_whitespace();
+                let oid = edge.next().ok_or("invalid compact epoch graph")?;
+                if edge.any(|parent| epoch.contains(parent)) {
+                    epoch.insert(oid.into());
+                }
+            }
+            Ok::<_, String>(CompactPolicy {
+                marker: compact.marker.clone(),
+                epoch,
+            })
+        })
+        .transpose()?;
     Ok(Some(WriterPolicy {
         legacy,
-        marker: marker.clone(),
+        marker: key.marker.clone(),
+        compact,
+        independent: key.independent,
     }))
 }
 
@@ -986,6 +1207,7 @@ pub(super) fn published_recovery_plan(
         activation,
         allow_seed_suppression,
         true,
+        false,
     )
 }
 
@@ -1011,7 +1233,8 @@ pub(super) fn verify_snapshot(
             true,
             super::unix_now(),
             Some(origin),
-            origin.transition.is_some(),
+            origin.transition.is_some() || origin.independent(),
+            false,
             false,
         )?
         .require_complete()
@@ -1039,6 +1262,32 @@ pub(super) fn verify_snapshot(
     Err(error)
 }
 
+pub(super) fn compact_changes(
+    git: &GitBinary,
+    root: &Path,
+    dest: &str,
+    tips: BTreeSet<String>,
+    scope: Vec<String>,
+    enrolled: BTreeSet<String>,
+    origin: Option<&ActivationOrigin>,
+) -> Result<Vec<FileChange>, String> {
+    recovery_plan(
+        git,
+        root,
+        dest,
+        tips,
+        scope,
+        enrolled,
+        true,
+        super::unix_now(),
+        origin,
+        true,
+        true,
+        true,
+    )?
+    .require_complete()
+}
+
 fn recovery_plan(
     git: &GitBinary,
     root: &Path,
@@ -1051,6 +1300,7 @@ fn recovery_plan(
     activation: Option<&ActivationOrigin>,
     allow_seed_suppression: bool,
     write_objects: bool,
+    compact_output: bool,
 ) -> Result<HistoryPlan, String> {
     // Read-only validation must not evict progress on the published union.
     let cache = replay_cache(
@@ -1064,14 +1314,21 @@ fn recovery_plan(
         enrolled,
         transition: activation.and_then(|origin| origin.transition.clone()),
         marker: activation.map(|origin| origin.marker.clone()),
+        compact: activation.and_then(|origin| origin.compact.clone()),
+        independent: (compact_output && activation.is_none())
+            || activation.is_some_and(ActivationOrigin::independent),
     };
     match state.as_mut() {
         Some((cached, replay))
             if cached.scope == key.scope
                 && cached.enrolled == key.enrolled
-                && cached.transition == key.transition =>
+                && cached.transition == key.transition
+                && cached.marker == key.marker
+                && cached.compact == key.compact
+                && cached.independent == key.independent =>
         {
             if cached.tips != key.tips {
+                replay.policy = writer_policy(git, root, &key)?;
                 replay.repin(git, root, &key.tips)?;
                 cached.tips = key.tips;
             }
@@ -1111,6 +1368,7 @@ fn recovery_plan(
         .map(|tip| super::ls_tree_with_modes(git, root, tip, &key.scope))
         .collect::<Result<Vec<_>, _>>()?;
     let origin_trees = activation
+        .filter(|origin| !origin.independent())
         .map(|activation| {
             let dirs = [crate::sync::edit_clocks::CLOCKS_DIR.to_owned()];
             Ok::<_, String>((
@@ -1125,9 +1383,18 @@ fn recovery_plan(
         .map(|rev| super::ls_tree_with_modes(git, root, rev, &key.scope))
         .transpose()?;
     let cutover = allow_seed_suppression && checkpoint.is_none();
+    let compact = activation.is_some_and(ActivationOrigin::compact);
+    let compact_output = compact_output || compact;
+    let inventories = if compact_output && write_objects {
+        tips.iter()
+            .map(|tip| super::clock_inventory(git, root, tip))
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
+    };
     let known_ledgers: BTreeSet<_> = paths
         .keys()
-        .flat_map(|path| std::iter::once(ledger_path(path)).chain(encoded_ledger_path(path)))
+        .flat_map(|path| ledger_locations(path))
         .collect();
     let all_trees = trees
         .iter()
@@ -1136,7 +1403,8 @@ fn recovery_plan(
                 .iter()
                 .flat_map(|(parent, owner)| [parent, owner]),
         )
-        .chain(checkpoint.iter());
+        .chain(checkpoint.iter())
+        .chain(inventories.iter());
     let mut journal_ids = BTreeSet::new();
     for tree in all_trees {
         for (path, (mode, oid)) in tree {
@@ -1152,6 +1420,27 @@ fn recovery_plan(
     let journal_ids: Vec<_> = journal_ids.into_iter().collect();
     for batch in journal_ids.chunks(16) {
         journals.extend(load_blobs(git, root, batch.to_vec())?);
+    }
+    if compact_output && write_objects {
+        // A conversion covers the live namespace, including absent documents
+        // with tombstones. Don't silently erase an unknown journal owner.
+        for tree in &inventories {
+            for (location, (_, oid)) in tree {
+                let bytes = journals.get(oid).ok_or_else(|| {
+                    format!("{location}: no proven document history for this journal")
+                })?;
+                let ledger = ClockLedger::parse_at(bytes, location)?;
+                if !paths.contains_key(&ledger.file) {
+                    return Err(format!(
+                        "{location}: no proven document history for {}",
+                        ledger.file
+                    ));
+                }
+                if !compact && ledger.format == COMPACT_FORMAT_VERSION {
+                    return Err(format!("{location}: compact journal before chronology 3"));
+                }
+            }
+        }
     }
     let mut path_objects = BTreeMap::new();
     let mut path_errors = BTreeMap::new();
@@ -1194,13 +1483,18 @@ fn recovery_plan(
     for batch in unique.chunks(1024) {
         sizes.extend(blob_sizes(git, root, batch)?);
     }
-    let read_pair = |tree: &BTreeMap<String, (String, String)>, path: &str| {
-        let encoded = encoded_ledger_path(path).filter(|p| tree.contains_key(p));
-        crate::sync::edit_clocks::read_pair(path, encoded.as_deref(), |location| {
+    let read_pair = |tree: &BTreeMap<String, (String, String)>, path: &str, compact: bool| {
+        let read = |location: &str| {
             tree.get(location)
                 .map(|(_, oid)| ClockLedger::parse_at(&journals[oid], location))
                 .transpose()
-        })
+        };
+        if compact {
+            read_compact(path, read)
+        } else {
+            let encoded = encoded_ledger_path(path).filter(|p| tree.contains_key(p));
+            crate::sync::edit_clocks::read_pair(path, encoded.as_deref(), read)
+        }
     };
     let mut plan = HistoryPlan::default();
     if !migrate {
@@ -1217,18 +1511,52 @@ fn recovery_plan(
     let project = |path: &str, contents: Option<&BTreeMap<String, Vec<u8>>>| {
         let evidence = resolved(path)?;
         let mut changes = Vec::new();
-        let clock = encoded_ledger_path(path)
-            .filter(|_| migrate)
-            .unwrap_or_else(|| ledger_path(path));
+        let clock = if compact_output {
+            compact_ledger_path(path)?
+        } else {
+            encoded_ledger_path(path)
+                .filter(|_| migrate)
+                .unwrap_or_else(|| ledger_path(path))
+        };
         let mut ledgers = Vec::new();
         if let Some(checkpoint) = &checkpoint {
-            ledgers.extend(read_pair(checkpoint, path)?);
+            ledgers.extend(read_pair(checkpoint, path, false)?);
         }
         let mut oids = Vec::new();
         for tree in &trees {
             if checkpoint.is_none() && !cutover {
-                ledgers.extend(read_pair(tree, path)?);
-            } else if let Some(ledger) = read_pair(tree, path)? {
+                ledgers.extend(read_pair(tree, path, compact)?);
+            } else if key.independent && !compact {
+                // Old journal bytes are diagnostics only. A tombstone with
+                // no independent deletion evidence cannot move to v3.
+                for location in ledger_locations(path) {
+                    if let Some((_, oid)) = tree.get(&location) {
+                        let old = ClockLedger::parse_at(&journals[oid], &location)?;
+                        if old.file != path {
+                            continue;
+                        }
+                        if let Some((key, _)) = old.entries.iter().find(|(key, entry)| {
+                            entry.del
+                                && !evidence.independent_values.contains(&(
+                                    (*key).clone(),
+                                    entry.h.clone(),
+                                    true,
+                                ))
+                        }) {
+                            return Err(format!("{path}: no independent deletion proof for {key}"));
+                        }
+                    }
+                }
+            } else if let Some(ledger) = if compact && write_objects {
+                // A bypass may replay an old address, but it cannot supply
+                // evidence for repair. Still quarantine current journals.
+                tree.get(&clock)
+                    .map(|(_, oid)| ClockLedger::parse_at(&journals[oid], &clock))
+                    .transpose()?
+                    .filter(|l| l.file == path && l.format == COMPACT_FORMAT_VERSION)
+            } else {
+                read_pair(tree, path, compact)?
+            } {
                 // Preserve the existing future quarantine, but never let
                 // entries carried on a tip substitute for introduction proof.
                 ledger.require_unfrozen(now)?;
@@ -1238,8 +1566,8 @@ fn recovery_plan(
         let mut seeds = BTreeMap::new();
         if let Some((activation, (parent_tree, owner_tree))) = activation.zip(origin_trees.as_ref())
         {
-            let parent = read_pair(parent_tree, path)?;
-            if let Some(activated) = read_pair(owner_tree, path)? {
+            let parent = read_pair(parent_tree, path, false)?;
+            if let Some(activated) = read_pair(owner_tree, path, false)? {
                 let empty = ClockLedger::new(path);
                 seeds = activation_seeds(
                     parent.as_ref().unwrap_or(&empty),
@@ -1267,7 +1595,7 @@ fn recovery_plan(
             }
             return Ok(changes);
         }
-        let union = evidence.select(
+        let mut union = evidence.select(
             path,
             &ledgers,
             &seeds,
@@ -1275,13 +1603,34 @@ fn recovery_plan(
             now,
             |a, b| git_sync::is_ancestor(git, root, a, b),
         )?;
-        let current = oids[0]
-            .map(|oid| match contents {
-                Some(contents) => Ok(Cow::Borrowed(contents[oid].as_slice())),
-                None => load_blobs(git, root, vec![oid])
-                    .map(|mut batch| Cow::Owned(batch.remove(oid).unwrap())),
-            })
-            .transpose()?;
+        if compact_output {
+            union.format = COMPACT_FORMAT_VERSION;
+        }
+        let load = |oid: &str| match contents {
+            Some(contents) => Ok(Cow::Borrowed(contents[oid].as_slice())),
+            None => load_blobs(git, root, vec![oid])
+                .map(|mut batch| Cow::Owned(batch.remove(oid).unwrap())),
+        };
+        if key.independent && !compact {
+            for (tip, oid) in tips.iter().zip(&oids) {
+                let Some(oid) = oid else { continue };
+                let value = load(oid)?;
+                let observed = committed_edit_delta(path, None, Some(&value), (b"", b""), 0)?;
+                if let Some((key, _)) = observed.entries.iter().find(|(key, entry)| {
+                    key.as_str() != STRUCTURE_KEY
+                        && !evidence.independent_values.contains(&(
+                            (*key).clone(),
+                            entry.h.clone(),
+                            entry.del,
+                        ))
+                }) {
+                    return Err(format!(
+                        "{tip}:{path}: no independent value proof for {key}"
+                    ));
+                }
+            }
+        }
+        let current = oids[0].map(load).transpose()?;
         let candidates = oids
             .iter()
             .flatten()
@@ -1330,7 +1679,19 @@ fn recovery_plan(
                 ));
             }
         }
-        if allow_seed_suppression {
+        if compact_output && write_objects {
+            for old in ledger_locations(path).filter(|old| old != &clock) {
+                if trees[0].get(&old).is_some_and(|(_, oid)| {
+                    ClockLedger::parse_at(&journals[oid], &old)
+                        .is_ok_and(|ledger| ledger.file == path)
+                }) {
+                    changes.push(FileChange {
+                        rel_path: old.into(),
+                        content: None,
+                    });
+                }
+            }
+        } else if allow_seed_suppression {
             let legacy = ledger_path(path);
             if legacy != clock
                 && trees[0].get(&legacy).is_some_and(|(_, oid)| {
@@ -1371,7 +1732,8 @@ fn recovery_plan(
                 .map(|(_, oid)| journals[oid].as_slice())
                 == Some(serialized.as_slice())
         } else {
-            read_pair(&trees[0], path)?.is_some_and(|existing| existing.entries == union.entries)
+            read_pair(&trees[0], path, compact)?
+                .is_some_and(|existing| existing.entries == union.entries)
         };
         if activation.is_none() || !unchanged {
             changes.push(FileChange {
@@ -1518,6 +1880,7 @@ impl HistoryCommit {
         path: &str,
         blobs: &BTreeMap<String, Vec<u8>>,
         patched: bool,
+        compact: bool,
     ) -> Result<BTreeMap<String, ClockEntry>, String> {
         let mut stamps = BTreeMap::new();
         let Some(parent) = self.parents.first() else {
@@ -1527,7 +1890,13 @@ impl HistoryCommit {
         if patched {
             provenance.insert(1, '2');
         }
-        let locations = std::iter::once(ledger_path(path)).chain(encoded_ledger_path(path));
+        let locations: Vec<_> = if compact {
+            vec![compact_ledger_path(path)?]
+        } else {
+            std::iter::once(ledger_path(path))
+                .chain(encoded_ledger_path(path))
+                .collect()
+        };
         for location in locations {
             let Some(change) = self.changes.get(&location) else {
                 continue;
@@ -1546,7 +1915,7 @@ impl HistoryCommit {
             let Some(after) = load(&change.after)? else {
                 continue;
             };
-            if after.file != path {
+            if after.file != path || (after.format == COMPACT_FORMAT_VERSION) != compact {
                 continue;
             }
             for (key, entry) in after.entries {
@@ -1609,6 +1978,8 @@ impl HistoryCommit {
                     "chore(sdh-sync): sync shared files"
                         | super::ACTIVATION_SUBJECT
                         | super::HISTORY_REPAIR_SUBJECT
+                        | COMPACT_SUBJECT
+                        | COMPACT_RECOVERY_SUBJECT
                 )
             {
                 return Err(format!("{path}: ambiguous SDH commit {}", self.oid));
@@ -1631,13 +2002,20 @@ impl HistoryCommit {
         let delta = self.edit_delta(path, blobs)?;
         let introductions = if service {
             let patched = policy.is_some_and(|policy| !policy.legacy.contains(&self.oid));
-            let stamps = self.introduced_stamps(path, blobs, patched)?;
+            let compact = policy
+                .and_then(|p| p.compact.as_ref())
+                .filter(|p| p.epoch.contains(&self.parents[0]));
+            if compact.is_none() && policy.is_some_and(|policy| policy.independent) {
+                return Ok(PathEdits::default());
+            }
+            let stamps = self.introduced_stamps(path, blobs, patched, compact.is_some())?;
             if let Some(policy) = policy.filter(|_| patched && !stamps.is_empty()) {
-                if super::protocol_blob(git, root, &self.parents[0])?.as_deref()
-                    != Some(&policy.marker)
-                {
+                let expected = compact
+                    .map(|p| p.marker.as_str())
+                    .or(policy.marker.as_deref());
+                if super::protocol_blob(git, root, &self.parents[0])?.as_deref() != expected {
                     return Err(format!(
-                        "{path}: v2 writer {} has no verified v2 parent",
+                        "{path}: writer {} has no verified parent in its chronology epoch",
                         self.oid
                     ));
                 }
@@ -1852,8 +2230,7 @@ pub(super) fn load_batch(
         let mut include = BTreeSet::new();
         for path in commit.changes.keys().filter(|p| clocked_path(p, scope)) {
             include.insert(path.clone());
-            include.insert(ledger_path(path));
-            include.extend(encoded_ledger_path(path));
+            include.extend(ledger_locations(path));
         }
         for path in include {
             if let Some(change) = commit.changes.get(&path) {
@@ -2111,6 +2488,7 @@ mod tests {
                 None,
                 true,
                 false,
+                false,
             )
             .unwrap()
             .require_complete()
@@ -2325,6 +2703,7 @@ mod tests {
                     true,
                     400,
                     None,
+                    false,
                     false,
                     false,
                 )

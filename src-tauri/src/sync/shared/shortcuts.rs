@@ -3,7 +3,8 @@
 //! as plumbing, before moving a ref or touching a checkout.
 use super::*;
 use crate::sync::edit_clocks::{
-    encoded_ledger_path, ledger_path, read_pair, ClockLedger, FILE_KEY, MAX_BYTES,
+    compact_ledger_path, encoded_ledger_path, ledger_path, read_compact, read_pair, ClockLedger,
+    FILE_KEY, MAX_BYTES,
 };
 use crate::sync::merge_by_id::{parse, Line, SharedFileKind};
 
@@ -95,6 +96,7 @@ pub(super) fn plan(
     base: Option<&str>,
     paths: &[String],
 ) -> Result<Shortcuts, String> {
+    let mut compact = false;
     if let Some((marker, structure, origin)) = driver_recovered_origin(git, root, &[local, remote])?
     {
         let mut scope = plumb_pathspec(Role::Contributor, "", paths.iter().any(|p| p == SPECS_DIR));
@@ -114,6 +116,7 @@ pub(super) fn plan(
             return Ok(Shortcuts::default());
         }
         verify_recovered_input(git, root, local, &marker, scope, &structure, &origin)?;
+        compact = origin.compact();
     }
     let active = (
         protocol_blob(git, root, local)?.is_some(),
@@ -152,6 +155,7 @@ pub(super) fn plan(
         base,
         base == Some(local),
         active,
+        compact,
     )
 }
 
@@ -164,12 +168,17 @@ fn plan_trees(
     base: Option<&str>,
     ff: bool,
     active: (bool, bool),
+    compact: bool,
 ) -> Result<Shortcuts, String> {
     let mut plan = Shortcuts::default();
     for p in ours.keys().chain(theirs.keys()).collect::<BTreeSet<_>>() {
         let (o, t, b) = (ours.get(p), theirs.get(p), ancestor.get(p));
         let kind = kind_for_path(p);
-        let clock = ledger_path(p);
+        let clock = if compact {
+            compact_ledger_path(p)?
+        } else {
+            ledger_path(p)
+        };
         let encoded =
             encoded_ledger_path(p).filter(|e| ours.contains_key(e) || theirs.contains_key(e));
         let mut union = None;
@@ -180,11 +189,14 @@ fn plan_trees(
                     .as_ref()
                     .is_some_and(|e| ours.get(e) != theirs.get(e)))
         {
-            let side = |tree: &Tree, present, active, name| match read_pair(
-                p,
-                encoded.as_deref(),
-                |rel| read_ledger(git, root, tree.get(rel), rel),
-            )? {
+            let side = |tree: &Tree, present, active, name| match {
+                let read = |rel: &str| read_ledger(git, root, tree.get(rel), rel);
+                if compact {
+                    read_compact(p, read)
+                } else {
+                    read_pair(p, encoded.as_deref(), read)
+                }?
+            } {
                 None if active && (present || b.is_some()) => {
                     Err(format!("{clock}: missing edit clocks on {name} for {p}"))
                 }

@@ -222,6 +222,164 @@ pub(crate) fn install_current(
     old: &str,
     new: &str,
 ) -> Result<bool, String> {
+    install_current_inner(git, root, dev, old, new, false)
+}
+
+/// Used only after proof of an old-tree -> compact adoption on Windows.
+/// Never change persistent Git configuration.
+pub(crate) fn install_current_old_tree(
+    git: &GitBinary,
+    root: &Path,
+    dev: &str,
+    old: &str,
+    new: &str,
+) -> Result<bool, String> {
+    install_current_inner(git, root, dev, old, new, cfg!(windows))
+}
+
+/// Git for Windows can leave a new clone with HEAD but *no* index when
+/// checkout hits an old chunked ledger path. Prove exactly this shape using
+/// an isolated index populated from the pinned old tree. An existing index
+/// is never rebuilt here, even if it would be convenient.
+#[cfg(windows)]
+fn finish_incomplete_old_clone(
+    git: &GitBinary,
+    root: &Path,
+    branch: &str,
+    old: &str,
+    new: &str,
+) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    let out = run_ok(
+        git,
+        root,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    )?;
+    let index = PathBuf::from(stdout_text(&out));
+    if index.try_exists().map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    let confirm = || -> Result<(), String> {
+        let dir = git_path(git, root, "--absolute-git-dir")?;
+        for name in [
+            "index.lock",
+            "MERGE_HEAD",
+            "rebase-merge",
+            "rebase-apply",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "sequencer",
+            "BISECT_START",
+        ] {
+            if dir.join(name).try_exists().map_err(|e| e.to_string())? {
+                return Err(format!(
+                    "incomplete checkout has an operation in progress: {name}"
+                ));
+            }
+        }
+        if index.try_exists().map_err(|e| e.to_string())?
+            || rev_parse(git, root, "HEAD")?.as_deref() != Some(old)
+            || current_branch(git, root)?.as_deref() != Some(branch)
+        {
+            return Err("incomplete checkout changed while checking old paths".into());
+        }
+        Ok(())
+    };
+    confirm()?;
+    let scratch = super::TempIndex(super::temp_index_path(git, root)?);
+    let env = [("GIT_INDEX_FILE", scratch.0.as_os_str())];
+    let opts = RunOpts {
+        env: &env,
+        ..RunOpts::LOCAL
+    };
+    super::run_ok_with(git, root, &["read-tree", old], &opts)?;
+    let missing = || -> Result<Vec<u8>, String> {
+        let out = super::run_ok_with(
+            git,
+            root,
+            &[
+                "--no-optional-locks",
+                "-c",
+                "core.longpaths=true",
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--no-renames",
+                "--untracked-files=no",
+                "--ignore-submodules=none",
+            ],
+            &opts,
+        )?;
+        let mut paths = Vec::new();
+        for change in out.stdout.split(|b| *b == 0).filter(|b| !b.is_empty()) {
+            let path = change.strip_prefix(b" D ").ok_or(
+                "incomplete checkout contains modified tracked bytes; leave them untouched",
+            )?;
+            paths.extend_from_slice(path);
+            paths.push(0);
+        }
+        Ok(paths)
+    };
+    let paths = missing()?;
+    let removed = run_ok(
+        git,
+        root,
+        &[
+            "--literal-pathspecs",
+            "diff",
+            "--name-only",
+            "--diff-filter=D",
+            "--no-renames",
+            "-z",
+            old,
+            new,
+            "--",
+            ".sdh/edit-clocks/v2",
+        ],
+    )?;
+    let retired: std::collections::BTreeSet<_> = removed.stdout.split(|b| *b == 0).collect();
+    if !paths.split(|b| *b == 0).any(|path| {
+        retired.contains(path)
+            && std::str::from_utf8(path)
+                .is_ok_and(|path| root.join(path).as_os_str().encode_wide().count() >= 260)
+    }) {
+        return Err("missing index is not an incomplete checkout of a retired long journal".into());
+    }
+    confirm()?;
+    // Without --force, even bytes appearing between proof and checkout are
+    // never overwritten. Other untracked paths never enter this list.
+    super::run_ok_with(
+        git,
+        root,
+        &[
+            "-c",
+            "core.longpaths=true",
+            "checkout-index",
+            "-z",
+            "--stdin",
+        ],
+        &RunOpts {
+            stdin: Some(&paths),
+            ..opts
+        },
+    )?;
+    if !missing()?.is_empty() {
+        return Err("old checkout did not materialize the proved tracked paths".into());
+    }
+    confirm()?;
+    // A create-new link makes the proved index available without replacing
+    // a concurrently created index. The temporary name falls away on drop.
+    fs::hard_link(&scratch.0, &index).map_err(|e| format!("install proved old index: {e}"))
+}
+
+fn install_current_inner(
+    git: &GitBinary,
+    root: &Path,
+    dev: &str,
+    old: &str,
+    new: &str,
+    long_paths: bool,
+) -> Result<bool, String> {
     refuse_protected(dev)?;
     if super::repo_state(git, root)? != super::RepoState::Clean
         || rev_parse(git, root, "HEAD")?.as_deref() != Some(old)
@@ -229,18 +387,28 @@ pub(crate) fn install_current(
     {
         return Ok(false);
     }
-    run_ok(
-        git,
-        root,
-        &[
-            "merge",
-            "--ff-only",
-            "--no-autostash",
-            "--no-squash",
-            "--no-overwrite-ignore",
-            new,
-        ],
-    )?;
+    #[cfg(windows)]
+    if long_paths {
+        // Reconstructing an incomplete checkout writes tracked paths and its
+        // index. Refuse protected refs and prove the pinned fast-forward first.
+        if !super::is_ancestor(git, root, old, new)? {
+            return Ok(false);
+        }
+        finish_incomplete_old_clone(git, root, dev, old, new)?;
+    }
+    let mut args = Vec::new();
+    if long_paths {
+        args.extend(["-c", "core.longpaths=true"]);
+    }
+    args.extend([
+        "merge",
+        "--ff-only",
+        "--no-autostash",
+        "--no-squash",
+        "--no-overwrite-ignore",
+        new,
+    ]);
+    run_ok(git, root, &args)?;
     Ok(rev_parse(git, root, &format!("refs/heads/{dev}"))?.as_deref() == Some(new))
 }
 

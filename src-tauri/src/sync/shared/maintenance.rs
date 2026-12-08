@@ -126,6 +126,36 @@ pub(crate) fn run_chronology_attempt(db: &AppDb, git: &GitBinary, attempt: Chron
 }
 
 #[cfg(test)]
+pub(in crate::sync) fn fixture_maintain_at_version(
+    db: &AppDb,
+    git: &GitBinary,
+    id: i64,
+    version: &str,
+) {
+    let _guard = fixture_writer_version_guard(version);
+    maintain_chronology(db, git, id);
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FIXTURE_WRITER_VERSION: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(in crate::sync) fn fixture_writer_version_guard(version: &str) -> impl Drop {
+    struct Restore(Option<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FIXTURE_WRITER_VERSION.with(|v| v.replace(self.0.take()));
+        }
+    }
+    Restore(
+        FIXTURE_WRITER_VERSION
+            .with(|v| v.replace(Some(format!("{{\"app_version\":\"{version}\"}}\n")))),
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn maintain_chronology(db: &AppDb, git: &GitBinary, id: i64) {
     if let Some(attempt) = db
         .get_repository(id)
@@ -135,6 +165,18 @@ pub(crate) fn maintain_chronology(db: &AppDb, git: &GitBinary, id: i64) {
     {
         run_chronology_attempt(db, git, attempt);
     }
+}
+
+#[cfg(test)]
+pub(in crate::sync) fn fixture_maintenance_with_fetch(
+    db: &AppDb,
+    git: &GitBinary,
+    id: i64,
+    fetch_heads: &impl Fn(&GitBinary, &Path) -> Result<(), git_sync::NetError>,
+) {
+    let repo = db.get_repository(id).unwrap();
+    let attempt = ChronologyAttempt::for_repo(&repo, is_shared_repo(db, id)).unwrap();
+    attempt_with_fetch(db, git, attempt, unix_now(), fetch_heads, &|_| {});
 }
 
 #[cfg(test)]
@@ -287,7 +329,8 @@ fn run(
     let authority = |e| ChronologyStatus::blocked("enrollment", e);
     let proof = |e| ChronologyStatus::blocked("proof", e);
     let owner = state.shared_mode;
-    let fetch = || fetch_heads(git, root).map_err(|e| network(e.to_string()));
+    let refresh = || fetch_heads(git, root).map_err(|e| e.to_string());
+    let fetch = || refresh().map_err(network);
     verify_bound_origin(git, root, github).map_err(authority)?;
     fetch()?;
     let admins = ss::AdminVerified::load(db);
@@ -482,6 +525,11 @@ fn run(
         ));
     }
     let pinned = pin_enrolled(git, root, &structure).map_err(network)?;
+    if pinned.get(&dev) != Some(&tip) {
+        return Err(network(
+            "canonical ref moved before chronology proof".into(),
+        ));
+    }
     let marker = protocol_blob(git, root, &tip).map_err(proof)?;
     let minimum = marker
         .as_ref()
@@ -546,13 +594,40 @@ fn run(
             "published; verifying delivered refs",
         ));
     }
-    let (marker, origin) = committed_origin(git, root, &tip, &structure)
-        .map_err(|e| proof(format!("origin/{dev}:{PROTOCOL_PATH}: {e}")))?;
+    let (marker, origin) = match committed_origin(git, root, &tip, &structure) {
+        Ok(proved) => proved,
+        Err(e)
+            if owner
+                && minimum != COMPACT_MIN_VERSION
+                && (e.contains("no proven owner activation")
+                    || e.contains("no proven owner transition")) =>
+        {
+            check_writers(git, root, &structure, &pinned, COMPACT_MIN_VERSION)
+                .map_err(|reason| ChronologyStatus::retry("writers", format!("{e}; {reason}")))?;
+            let old = marker.as_deref().expect("published old marker");
+            match publish_compact(
+                db, git, &pass, &structure, &pinned, &tip, old, None, &refresh,
+            )
+            .map_err(proof)?
+            {
+                CompactPublication::Deferred(reason) => {
+                    return Err(proof(format!("{e}; {reason}")))
+                }
+                CompactPublication::Published => {}
+            }
+            return Err(ChronologyStatus::retry(
+                "checkout",
+                "replacement chronology published; verifying checkout",
+            ));
+        }
+        Err(e) => return Err(proof(format!("origin/{dev}:{PROTOCOL_PATH}: {e}"))),
+    };
     let mut scope = plumb_pathspec(Role::Contributor, login, pass.share_specs);
     scope.extend(IMPORT_FILES.iter().map(|p| (*p).into()));
     scope.sort();
     scope.dedup();
     let mut independent_hold = None;
+    let mut compact_hold = None;
     if owner {
         pass.recipients = pinned.keys().cloned().collect();
         match repair_published_history(db, git, &mut pass) {
@@ -565,68 +640,138 @@ fn run(
             Ok(false) => {}
             Err(e) => independent_hold = Some(e),
         }
-    }
-    let branch = current_branch(git, root)
-        .map_err(checkout)?
-        .filter(|b| pinned.contains_key(b))
-        .ok_or_else(|| checkout("checkout is not on an enrolled branch".into()))?;
-    let target = &pinned[&branch];
-    let verify =
-        |rev, paths| verify_recovered_input(git, root, rev, &marker, paths, &structure, &origin);
-    if let Err(e) = verify(target, scope) {
-        independent_hold = Some(independent_hold.unwrap_or(e));
-    }
-    let head = git_sync::rev_parse(git, root, "HEAD")
-        .map_err(checkout)?
-        .ok_or_else(|| checkout("checkout has no HEAD".into()))?;
-    if !repo_ready(git, root) {
-        return Err(checkout(format!(
-            "{branch}: checkout has an operation in progress"
-        )));
-    }
-    if &head != target {
-        if let Some(reason) = independent_hold {
-            // Do not adopt a partially proved target just to import a
-            // different path. The existing checkout may still be usable.
-            return Err(proof(reason));
-        }
-        if !git_sync::is_ancestor(git, root, &head, target).map_err(checkout)?
-            || !git_sync::transport::install_current(git, root, &branch, &head, target)
-                .map_err(checkout)?
+        if independent_hold.is_none()
+            && !origin.compact()
+            && minimum == HISTORY_REPAIR_MIN_VERSION
+            && check_writers(git, root, &structure, &pinned, COMPACT_MIN_VERSION).is_ok()
         {
+            match publish_compact(
+                db,
+                git,
+                &pass,
+                &structure,
+                &pinned,
+                &tip,
+                &marker,
+                Some(&origin),
+                &refresh,
+            )
+            .map_err(|e| ChronologyStatus::retry("proof", e))?
+            {
+                CompactPublication::Published => {
+                    return Err(ChronologyStatus::retry(
+                        "checkout",
+                        "compact chronology published; verifying checkout",
+                    ));
+                }
+                CompactPublication::Deferred(reason) => compact_hold = Some(reason),
+            }
+        }
+    }
+    let require_current_v2_pins = |pinned: &BTreeMap<String, String>| {
+        if compact_hold.is_some()
+            && pin_enrolled(git, root, &structure).map_err(network)? != *pinned
+        {
+            return Err(network(
+                "enrolled refs moved during v2 adoption or import".into(),
+            ));
+        }
+        Ok(())
+    };
+    let adopt_and_import = || {
+        let branch = current_branch(git, root)
+            .map_err(checkout)?
+            .filter(|b| pinned.contains_key(b))
+            .ok_or_else(|| checkout("checkout is not on an enrolled branch".into()))?;
+        let target = &pinned[&branch];
+        if origin.compact() {
+            for revision in pinned.values() {
+                require_compact_addresses(git, root, revision).map_err(proof)?;
+            }
+        }
+        let verify = |rev, paths| {
+            verify_recovered_input(git, root, rev, &marker, paths, &structure, &origin)
+        };
+        if let Err(e) = verify(target, scope) {
+            independent_hold = Some(independent_hold.unwrap_or(e));
+        }
+        let head = git_sync::rev_parse(git, root, "HEAD")
+            .map_err(checkout)?
+            .ok_or_else(|| checkout("checkout has no HEAD".into()))?;
+        if !repo_ready(git, root) {
             return Err(checkout(format!(
-                "{branch}: checkout cannot fast-forward without disturbing local work"
+                "{branch}: checkout has an operation in progress"
             )));
         }
+        if &head != target {
+            if let Some(reason) = independent_hold {
+                // Do not adopt a partially proved target just to import a
+                // different path. The existing checkout may still be usable.
+                return Err(proof(reason));
+            }
+            let forward = git_sync::is_ancestor(git, root, &head, target).map_err(checkout)?;
+            let old_tree = cfg!(windows)
+                && origin.compact()
+                && !compact_at(git, root, &head).map_err(checkout)?;
+            require_current_v2_pins(&pinned)?;
+            let installed = forward
+                && if old_tree {
+                    git_sync::transport::install_current_old_tree(git, root, &branch, &head, target)
+                        .map_err(checkout)?
+                } else {
+                    git_sync::transport::install_current(git, root, &branch, &head, target)
+                        .map_err(checkout)?
+                };
+            if !installed {
+                return Err(checkout(format!(
+                    "{branch}: checkout cannot fast-forward without disturbing local work"
+                )));
+            }
+        }
+        let binding = format!("{} {dev}", structure.main.login);
+        // Pending local document edits do not substitute for the Git snapshot.
+        // A changed protocol marker is different: don't display a verified
+        // checkout while its dispatch metadata disagrees with the committed one.
+        verify_clean_import_inputs(git, root, target, &[]).map_err(proof)?;
+        if git_sync::config_get(git, root, DRIVER_AUTHORITY_KEY)
+            .map_err(checkout)?
+            .as_deref()
+            != Some(&binding)
+        {
+            git_sync::config_set(git, root, DRIVER_AUTHORITY_KEY, &binding).map_err(checkout)?;
+        }
+        register_merge_driver(git, root).map_err(checkout)?;
+        require_current_v2_pins(&pinned)?;
+        import_incoming_verified(db, git, id, root, Some(target)).map_err(proof)?;
+        if let Some(reason) = independent_hold {
+            return Err(proof(reason));
+        }
+        if pin_enrolled(git, root, &structure).map_err(network)? != pinned {
+            return Err(network("enrolled refs moved during verification".into()));
+        }
+        Ok(VerifiedInput {
+            login: login.to_owned(),
+            branch,
+            head: target.clone(),
+            pinned,
+            share_specs: pass.share_specs,
+            imported: ss::read_shared_import(db, id).blobs,
+        })
+    };
+    let result = adopt_and_import();
+    if let Some(reason) = compact_hold {
+        // Keep the actual prerequisite visible, and do not cache this as a
+        // settled verification: the next worker pass must retry migration.
+        let mut status = result
+            .err()
+            .unwrap_or_else(|| ChronologyStatus::retry("proof", "v2 checkout and import verified"));
+        status.detail = Some(match status.detail {
+            Some(detail) => format!("{reason}; {detail}"),
+            None => reason,
+        });
+        return Err(status);
     }
-    let binding = format!("{} {dev}", structure.main.login);
-    // Pending local document edits do not substitute for the Git snapshot.
-    // A changed protocol marker is different: don't display a verified
-    // checkout while its dispatch metadata disagrees with the committed one.
-    verify_clean_import_inputs(git, root, target, &[]).map_err(proof)?;
-    if git_sync::config_get(git, root, DRIVER_AUTHORITY_KEY)
-        .map_err(checkout)?
-        .as_deref()
-        != Some(&binding)
-    {
-        git_sync::config_set(git, root, DRIVER_AUTHORITY_KEY, &binding).map_err(checkout)?;
-    }
-    register_merge_driver(git, root).map_err(checkout)?;
-    import_incoming_verified(db, git, id, root, Some(target)).map_err(proof)?;
-    if let Some(reason) = independent_hold {
-        return Err(proof(reason));
-    }
-    if pin_enrolled(git, root, &structure).map_err(network)? != pinned {
-        return Err(network("enrolled refs moved during verification".into()));
-    }
-    Ok(VerifiedInput {
-        login: login.to_owned(),
-        branch,
-        head: target.clone(),
-        pinned,
-        share_specs: pass.share_specs,
-        imported: ss::read_shared_import(db, id).blobs,
-    })
+    result
 }
 
 #[cfg(test)]
@@ -1017,11 +1162,17 @@ pub(super) fn require_published_at(
                 "origin/{branch}: awaiting verified chronology delivery"
             ));
         }
+        if origin.compact() {
+            require_compact_addresses(git, root, oid)?;
+        }
     }
     if protocol_blob(git, root, head)?.as_deref() != Some(&marker) {
         return Err(format!(
             "{PROTOCOL_PATH}: checkout awaits the canonical marker"
         ));
+    }
+    if origin.compact() && !pinned.values().any(|oid| oid == head) {
+        require_compact_addresses(git, root, head)?;
     }
     Ok(PublishedChronology {
         marker,
@@ -1194,11 +1345,207 @@ pub(super) fn minimum_for_marker(
     marker: &str,
 ) -> Result<&'static str, String> {
     let protocol = crate::sync::edit_clocks::parse_protocol(&cat_blob(git, root, marker)?)?;
-    Ok(if protocol.chronology == RECOVERED_CHRONOLOGY_VERSION {
-        HISTORY_REPAIR_MIN_VERSION
-    } else {
-        CHRONOLOGY_MIN_VERSION
+    Ok(match protocol.chronology {
+        COMPACT_CHRONOLOGY_VERSION => COMPACT_MIN_VERSION,
+        RECOVERED_CHRONOLOGY_VERSION => HISTORY_REPAIR_MIN_VERSION,
+        _ => CHRONOLOGY_MIN_VERSION,
     })
+}
+
+enum CompactPublication {
+    Published,
+    // Fresh fetch observed exactly the v2 inputs, not just a failed push.
+    Deferred(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_compact(
+    db: &AppDb,
+    git: &GitBinary,
+    pass: &RepoPass,
+    structure: &ProjectStructure,
+    pinned: &BTreeMap<String, String>,
+    canonical: &str,
+    marker: &str,
+    origin: Option<&edit_history::ActivationOrigin>,
+    refresh: &impl Fn() -> Result<(), String>,
+) -> Result<CompactPublication, String> {
+    let root = &pass.root;
+    let prepared = prepare_compact(db, git, pass, structure, pinned, canonical, marker, origin);
+    let push_error = match &prepared {
+        Ok(updates) => {
+            let refs = updates
+                .iter()
+                .map(|(next, branch, tip)| (next.as_str(), branch.as_str(), Some(tip.as_str())))
+                .collect::<Vec<_>>();
+            git_sync::push_refs_checked_atomic(git, root, REMOTE, &refs)
+                .map_err(|e| e.to_string())
+                .and_then(|result| check_push_results(refs.len(), &result))
+                .err()
+        }
+        Err(e) => Some(e.clone()),
+    };
+    let diagnostic = format!(
+        "compact chronology: {}",
+        push_error.as_deref().unwrap_or("publication not confirmed")
+    );
+    // Failed push (or lost response) is not proof that v2 is still current.
+    let observed = refresh()
+        .and_then(|()| pin_enrolled(git, root, structure))
+        .map_err(|e| format!("{diagnostic}; cannot re-observe enrolled refs: {e}"))?;
+    if prepared.is_ok_and(|updates| {
+        updates
+            .iter()
+            .all(|(next, branch, _)| observed.get(*branch) == Some(next))
+    }) {
+        return Ok(CompactPublication::Published);
+    }
+    if observed == *pinned {
+        return Ok(CompactPublication::Deferred(diagnostic));
+    }
+    Err(format!(
+        "{diagnostic}; enrolled refs changed; retrying from fresh inputs"
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_compact<'a>(
+    db: &AppDb,
+    git: &GitBinary,
+    pass: &RepoPass,
+    structure: &ProjectStructure,
+    pinned: &'a BTreeMap<String, String>,
+    canonical: &str,
+    marker: &str,
+    origin: Option<&edit_history::ActivationOrigin>,
+) -> Result<Vec<(String, &'a String, &'a String)>, String> {
+    let root = &pass.root;
+    check_writers(git, root, structure, pinned, COMPACT_MIN_VERSION)?;
+    let mut protocol = crate::sync::edit_clocks::parse_protocol(&cat_blob(git, root, marker)?)?;
+    let subject = if origin.is_some() {
+        edit_history::COMPACT_SUBJECT
+    } else {
+        protocol.baseline_commit = canonical.into();
+        protocol.activated_at =
+            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        edit_history::COMPACT_RECOVERY_SUBJECT
+    };
+    protocol.chronology = COMPACT_CHRONOLOGY_VERSION;
+    let protocol = serde_json::to_string_pretty(&protocol).map_err(|e| e.to_string())?;
+    let scope = plumb_pathspec(Role::Contributor, &pass.login, pass.share_specs);
+    let tips: BTreeSet<_> = pinned.values().cloned().collect();
+    let enrolled = enrolled_editors(structure);
+    let (_, body) = commit_message(&pass.login);
+    let mut updates = Vec::new();
+    let template = db
+        .get_template_file("_global", ".gitattributes.tmpl")
+        .map_err(|e| e.to_string())?
+        .map(|t| t.content)
+        .unwrap_or_default();
+    let attrs = [template.trim_end(), &SHARED_ATTRIBUTE_LINES.join("\n")].join("\n");
+    for (branch, tip) in pinned {
+        let input = protocol_at(git, root, tip)?;
+        if origin.is_some() && input.as_ref().map(|(oid, _)| oid.as_str()) != Some(marker) {
+            return Err(format!(
+                "origin/{branch}: awaiting verified v2 delivery before conversion"
+            ));
+        }
+        if input.is_some_and(|(_, protocol)| protocol.compact()) {
+            return Err(format!("origin/{branch}: won't replace a compact marker"));
+        }
+        let mut changes = edit_history::compact_changes(
+            git,
+            root,
+            tip,
+            tips.clone(),
+            scope.clone(),
+            enrolled.clone(),
+            origin,
+        )?;
+        let existing = git_sync::show_file(git, root, tip, ".gitattributes")?;
+        let existing = existing
+            .as_deref()
+            .map(std::str::from_utf8)
+            .transpose()
+            .map_err(|e| format!("{branch}:.gitattributes: {e}"))?
+            .unwrap_or_default();
+        let rendered = super::super::managed_block::render_managed_block(&attrs, existing);
+        changes.push(bytes(".gitattributes", rendered));
+        changes.push(bytes(PROTOCOL_PATH, protocol.clone()));
+        let next = git_sync::commit_files_onto_rev(
+            git,
+            root,
+            tip,
+            &changes,
+            &format!("{subject}\n\n{body}"),
+            SDH_COMMIT_NAME,
+            SDH_COMMIT_EMAIL,
+        )?
+        .ok_or("compact chronology candidate did not change its pinned ref")?;
+        updates.push((next, branch, tip));
+    }
+    let next = updates
+        .iter()
+        .find(|(_, branch, _)| *branch == &structure.main.dev_branch)
+        .ok_or("missing compact owner candidate")?;
+    let (new_marker, new_origin) = committed_origin(git, root, &next.0, structure)?;
+    let proofs = updates
+        .iter()
+        .map(|(next, _, _)| next.clone())
+        .collect::<Vec<_>>();
+    for candidate in &proofs {
+        require_compact_addresses(git, root, candidate)?;
+        verify_recovered_input_with_proofs(
+            git,
+            root,
+            candidate,
+            &new_marker,
+            scope.clone(),
+            structure,
+            &new_origin,
+            &proofs,
+        )?;
+        verify_compact_attributes(git, root, candidate)?;
+    }
+    if pin_enrolled(git, root, structure)? != *pinned
+        || pinned.get(&structure.main.dev_branch).map(String::as_str) != Some(canonical)
+    {
+        return Err("enrolled refs moved while preparing compact chronology".into());
+    }
+    Ok(updates)
+}
+
+fn verify_compact_attributes(git: &GitBinary, root: &Path, rev: &str) -> Result<(), String> {
+    use crate::sync::edit_clocks::{compact_ledger_path, CLOCKS_DIR};
+    let paths = ls_tree(git, root, rev, &[CLOCKS_DIR.into()])?;
+    let check = |paths: &[&str], driver: &str| {
+        let mut args = vec!["check-attr", "-z"];
+        let source = format!("--source={rev}");
+        args.extend([source.as_str(), "merge", "--"]);
+        args.extend(paths.iter().copied());
+        let result = git_sync::run_ok(git, root, &args)?;
+        let expected = paths
+            .iter()
+            .map(|path| format!("{path}\0merge\0{driver}\0"))
+            .collect::<String>();
+        if result.stdout != expected.as_bytes() {
+            return Err(format!(
+                "{rev}: incorrect merge attributes (expected {driver})"
+            ));
+        }
+        Ok::<_, String>(())
+    };
+    let probe = compact_ledger_path("docs/todo-notes.md")?;
+    for batch in paths
+        .keys()
+        .map(String::as_str)
+        .chain([probe.as_str()])
+        .collect::<Vec<_>>()
+        .chunks(16)
+    {
+        check(batch, "sdhclocks")?;
+    }
+    check(&IMPORT_FILES, "sdh")
 }
 
 fn ensure_reachable_history(

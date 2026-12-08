@@ -25,11 +25,14 @@ use std::time::{Duration, Instant};
 mod activation_retry;
 mod maintenance;
 #[cfg(test)]
-pub(super) use maintenance::fixture_maintenance_trace;
-#[cfg(test)]
 pub(crate) use maintenance::maintain_chronology;
 #[cfg(test)]
 pub(super) use maintenance::queue_approval as fixture_queue_chronology_approval;
+#[cfg(test)]
+pub(super) use maintenance::{
+    fixture_maintain_at_version, fixture_maintenance_trace, fixture_maintenance_with_fetch,
+    fixture_writer_version_guard,
+};
 pub(crate) use maintenance::{
     maintenance_candidates, maintenance_status, run_chronology_attempt, ChronologyAttempt,
     ChronologyStatus,
@@ -53,7 +56,9 @@ use crate::models::{
 use crate::sync::autocommit::{
     CROSS_REPO_DIRS, MANAGED_ROOT_FILES, SDH_COMMIT_EMAIL, SDH_COMMIT_NAME,
 };
-use crate::sync::edit_clocks::{PROTOCOL_PATH, RECOVERED_CHRONOLOGY_VERSION};
+use crate::sync::edit_clocks::{
+    COMPACT_CHRONOLOGY_VERSION, PROTOCOL_PATH, RECOVERED_CHRONOLOGY_VERSION,
+};
 use crate::sync::merge_by_id::{
     has_stale_remote_state, kind_for_path, merge_shared_bytes, merge_shared_file_clocked,
     merge_shared_file_with_ancestors, MergeError,
@@ -624,6 +629,7 @@ pub const SHARED_ATTRIBUTE_LINES: &[&str] = &[
     // positionally — the driver is commutative by construction.
     ".sdh/edit-clocks/*.json merge=sdhclocks",
     ".sdh/edit-clocks/v2/**/*.json merge=sdhclocks",
+    ".sdh/edit-clocks/v3/*.json merge=sdhclocks",
 ];
 
 /// The `.gitignore` template to render for a repo: unchanged when it is not
@@ -1401,8 +1407,8 @@ fn stamp_worktree_with_layout(
     diagnostics: &mut Vec<String>,
 ) -> Result<BTreeSet<String>, String> {
     use crate::sync::edit_clocks::{
-        encoded_ledger_path, ledger_path, read_pair, read_worktree_file, ClockLedger, CLOCKS_DIR,
-        MAX_BYTES,
+        compact_ledger_path, encoded_ledger_path, ledger_path, read_compact, read_pair,
+        read_worktree_file, ClockLedger, CLOCKS_DIR, COMPACT_FORMAT_VERSION, MAX_BYTES,
     };
     let reserved = held.clone();
     let mut dirty = shared_dirty_paths(git, root, pathspec)?;
@@ -1411,15 +1417,21 @@ fn stamp_worktree_with_layout(
         return Ok(held);
     }
     let head = git_sync::rev_parse(git, root, "HEAD")?.ok_or("HEAD disappeared before stamping")?;
-    let marker = protocol_blob(git, root, &head)?;
-    let active = marker.is_some();
-    if recovered_marker.is_some() && marker.as_deref() != recovered_marker {
+    let protocol = protocol_at(git, root, &head)?;
+    let active = protocol.is_some();
+    let compact = protocol
+        .as_ref()
+        .is_some_and(|(_, protocol)| protocol.compact());
+    let marker = protocol.as_ref().map(|(oid, _)| oid.as_str());
+    if recovered_marker.is_some() && marker != recovered_marker
+        || compact && recovered_marker.is_none()
+    {
         return Err(format!(
-            "{PROTOCOL_PATH}: sync the enrolled branch to canonical chronology v2 before stamping"
+            "{PROTOCOL_PATH}: sync the enrolled branch to canonical chronology before stamping"
         ));
     }
     let prefix = format!("{CLOCKS_DIR}/");
-    if !migrate && dirty.iter().any(|(p, _)| encoded_ledger_path(p).is_some()) {
+    if !compact && !migrate && dirty.iter().any(|(p, _)| encoded_ledger_path(p).is_some()) {
         let mut artifacts: BTreeSet<_> = ls_files(git, root, pathspec)?.into_iter().collect();
         artifacts.extend(ls_tree(git, root, &head, pathspec)?.into_keys());
         for (clock, owners) in legacy_clock_owners(artifacts.iter()).into_iter() {
@@ -1436,7 +1448,11 @@ fn stamp_worktree_with_layout(
         if !ledger_only && kind.is_none() && !uses_whole_file_clock(&rel) {
             continue;
         }
-        let encoded = encoded_ledger_path(&rel);
+        let encoded = if compact && !ledger_only {
+            Some(compact_ledger_path(&rel)?)
+        } else {
+            encoded_ledger_path(&rel)
+        };
         let legacy = ledger_path(&rel);
         if encoded.as_ref().is_some_and(|p| reserved.contains(p)) || reserved.contains(&legacy) {
             diagnostics.push(format!(
@@ -1453,7 +1469,7 @@ fn stamp_worktree_with_layout(
         } else {
             encoded
                 .as_ref()
-                .filter(|_| migrate)
+                .filter(|_| migrate || compact)
                 .unwrap_or(&legacy)
                 .clone()
         };
@@ -1467,6 +1483,9 @@ fn stamp_worktree_with_layout(
                 }
                 if let Some(bytes) = &wt_clock {
                     let new = ClockLedger::parse_at(bytes, &clock)?;
+                    if (new.format == COMPACT_FORMAT_VERSION) != compact {
+                        return Err("wrong chronology for journal".into());
+                    }
                     if let Some(bytes) = &head_clock {
                         let old = ClockLedger::parse_at(bytes, &clock)?;
                         if old.file != new.file {
@@ -1490,7 +1509,7 @@ fn stamp_worktree_with_layout(
             let new = read_worktree_file(root, &rel, None)?;
             let new_present = new.is_some();
             let use_encoded = encoded.as_deref().filter(|_| migrate);
-            if let Some(path) = encoded.as_deref().filter(|_| !migrate) {
+            if let Some(path) = encoded.as_deref().filter(|_| !compact && !migrate) {
                 if read_worktree_file(root, path, Some(MAX_BYTES))?.is_some()
                     || git_sync::show_file_capped(git, root, &head, path, MAX_BYTES as u64)?
                         .is_some()
@@ -1498,7 +1517,7 @@ fn stamp_worktree_with_layout(
                     return Err("encoded clock writes require compatible writers".into());
                 }
             }
-            let parent = read_pair(&rel, use_encoded, |path| {
+            let read = |path: &str| {
                 if path == clock {
                     head_clock
                         .as_deref()
@@ -1509,11 +1528,16 @@ fn stamp_worktree_with_layout(
                         .map(|b| ClockLedger::parse_at(&b, path))
                         .transpose()
                 }
-            })?;
+            };
+            let parent = if compact {
+                read_compact(&rel, read)
+            } else {
+                read_pair(&rel, use_encoded, read)
+            }?;
             if active && parent.is_none() && old.is_some() {
                 return Err(format!("missing edit clocks on HEAD for {rel}"));
             }
-            let mut ledger = match read_pair(&rel, use_encoded, |path| {
+            let read = |path: &str| {
                 if path == clock {
                     wt_clock
                         .as_deref()
@@ -1524,7 +1548,12 @@ fn stamp_worktree_with_layout(
                         .map(|b| ClockLedger::parse_at(&b, path))
                         .transpose()
                 }
-            })? {
+            };
+            let mut ledger = match if compact {
+                read_compact(&rel, read)
+            } else {
+                read_pair(&rel, use_encoded, read)
+            }? {
                 Some(ledger) if head_clock.is_some() && wt_clock.is_none() => {
                     return Err(format!(
                         "a tracked edit-clock ledger for {} cannot be deleted",
@@ -1537,6 +1566,9 @@ fn stamp_worktree_with_layout(
                 }
                 None => ClockLedger::new(&rel),
             };
+            if compact {
+                ledger.format = COMPACT_FORMAT_VERSION;
+            }
             let mut src = stamp_src_marker(&head, &rel);
             if recovered_marker.is_some() {
                 src.insert(1, '2');
@@ -2077,11 +2109,9 @@ pub(crate) fn merge_shared_with_history_clocked(
     ours_rev: &str,
     theirs_rev: &str,
 ) -> Result<(String, Vec<String>), String> {
-    use crate::sync::edit_clocks::{
-        ledger_file_name, CLOCKS_DIR, FORMAT_VERSION, MAX_ENTRIES, STRUCTURE_KEY,
-    };
+    use crate::sync::edit_clocks::{ledger_path, MAX_ENTRIES, STRUCTURE_KEY};
     let kind = kind_for_path(path).ok_or_else(|| format!("not a shared file: {}", path))?;
-    let clock_rel = format!("{}/{}", CLOCKS_DIR, ledger_file_name(path));
+    let clock_rel = ledger_path(path); // these three document addresses are fixed
     if let Some((marker, structure, origin)) =
         driver_recovered_origin(git, root, &[ours_rev, theirs_rev])?
     {
@@ -2098,7 +2128,7 @@ pub(crate) fn merge_shared_with_history_clocked(
         }
     }
     let side = |rev: &str, input: &[u8]| {
-        let tree = ls_tree_with_modes(git, root, rev, &[path.into(), clock_rel.clone()])?;
+        let tree = ls_tree_with_modes(git, root, rev, &[path.into()])?;
         let (mode, sha) = tree
             .get(path)
             .ok_or_else(|| format!("{rev}:{path}: input blob missing"))?;
@@ -2110,15 +2140,8 @@ pub(crate) fn merge_shared_with_history_clocked(
                 "{rev}:{path}: driver input differs from committed bytes"
             ));
         }
-        let ledger = shortcuts::read_ledger(git, root, tree.get(&clock_rel), &clock_rel)
-            .map_err(|e| format!("{rev}:{clock_rel}: {e}"))?
-            .ok_or_else(|| format!("{rev}:{clock_rel}: missing edit clocks for {path}"))?;
-        if ledger.file != path || ledger.format != FORMAT_VERSION {
-            return Err(format!(
-                "{rev}:{clock_rel}: wrong ledger path or unsupported format"
-            ));
-        }
-        Ok(ledger)
+        committed_ledger(git, root, rev, path, true)?
+            .ok_or_else(|| format!("{rev}:{clock_rel}: missing edit clocks for {path}"))
     };
     let left = side(ours_rev, ours)?;
     let right = side(theirs_rev, theirs)?;
@@ -2323,9 +2346,69 @@ impl SharedPlan<'_> {
     }
 }
 
+/// Unlike a path-filtered tree read, inventory the full clock namespace so a
+/// case alias or a gitlink cannot disappear from the live side of the proof.
+fn clock_inventory(
+    git: &GitBinary,
+    root: &Path,
+    rev: &str,
+) -> Result<BTreeMap<String, (String, String)>, String> {
+    use crate::sync::edit_clocks::CLOCKS_DIR;
+    let prefix = format!("{CLOCKS_DIR}/");
+    let out = git_bytes(git, root, &["ls-tree", "-r", "-z", rev], &[])?;
+    let mut clocks = BTreeMap::new();
+    for entry in out.split(|b| *b == 0).filter(|b| !b.is_empty()) {
+        let tab = entry
+            .iter()
+            .position(|&byte| byte == b'\t')
+            .ok_or("invalid Git tree entry")?;
+        let path = &entry[tab + 1..];
+        if path.eq_ignore_ascii_case(CLOCKS_DIR.as_bytes())
+            || path
+                .get(..prefix.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(prefix.as_bytes()))
+        {
+            let (meta, path) = std::str::from_utf8(entry)
+                .map_err(|_| "non-UTF-8 clock path")?
+                .split_once('\t')
+                .expect("tree record contains tab");
+            let fields: Vec<_> = meta.split_ascii_whitespace().collect();
+            let [mode @ ("100644" | "100755"), "blob", oid] = fields.as_slice() else {
+                return Err(format!("{rev}:{path}: not a regular clock journal"));
+            };
+            if !path.starts_with(&prefix) {
+                return Err(format!("{rev}:{path}: aliased clock path"));
+            }
+            clocks.insert(path.into(), (mode.to_string(), oid.to_string()));
+        }
+    }
+    Ok(clocks)
+}
+
+fn require_compact_addresses(git: &GitBinary, root: &Path, rev: &str) -> Result<(), String> {
+    let inventory = clock_inventory(git, root, rev)?;
+    if let Some(path) = inventory
+        .keys()
+        .find(|path| !crate::sync::edit_clocks::is_compact_address(path))
+    {
+        return Err(format!(
+            "{rev}:{path}: obsolete or unknown compact journal address"
+        ));
+    }
+    Ok(())
+}
+
 /// Probe a real tree, not `rev:path` (where a bad rev also looks absent).
 /// The return value is a verified, immutable blob suitable for transport.
 fn protocol_blob(git: &GitBinary, root: &Path, rev: &str) -> Result<Option<String>, String> {
+    Ok(protocol_at(git, root, rev)?.map(|(oid, _)| oid))
+}
+
+fn protocol_at(
+    git: &GitBinary,
+    root: &Path,
+    rev: &str,
+) -> Result<Option<(String, crate::sync::edit_clocks::ProtocolFile)>, String> {
     let read = || {
         let entry = git_bytes(
             git,
@@ -2347,18 +2430,20 @@ fn protocol_blob(git: &GitBinary, root: &Path, rev: &str) -> Result<Option<Strin
         if !size.parse::<usize>().is_ok_and(|n| n <= 16 * 1024) {
             return Err("protocol file exceeds 16 KiB".to_string());
         }
-        crate::sync::edit_clocks::parse_protocol(&cat_blob(git, root, sha)?)?;
-        Ok(Some(sha.to_string()))
+        let protocol = crate::sync::edit_clocks::parse_protocol(&cat_blob(git, root, sha)?)?;
+        Ok(Some((sha.to_string(), protocol)))
     };
     read().map_err(|e| format!("{rev}:{PROTOCOL_PATH}: {e}"))
 }
 
+fn compact_at(git: &GitBinary, root: &Path, rev: &str) -> Result<bool, String> {
+    Ok(protocol_at(git, root, rev)?.is_some_and(|(_, protocol)| protocol.compact()))
+}
+
 fn recovered_marker(git: &GitBinary, root: &Path, tip: &str) -> Result<Option<String>, String> {
-    let Some(marker) = protocol_blob(git, root, tip)? else {
-        return Ok(None);
-    };
-    let protocol = crate::sync::edit_clocks::parse_protocol(&cat_blob(git, root, &marker)?)?;
-    Ok((protocol.chronology == RECOVERED_CHRONOLOGY_VERSION).then_some(marker))
+    Ok(protocol_at(git, root, tip)?
+        .filter(|(_, p)| p.chronology >= RECOVERED_CHRONOLOGY_VERSION)
+        .map(|(oid, _)| oid))
 }
 
 fn enrolled_editors(structure: &ProjectStructure) -> BTreeSet<String> {
@@ -2383,7 +2468,7 @@ fn checked_recovered_origin(
     };
     let structure = trusted_owner_structure(db, git, repo, root, &dev)?;
     if !same_branch(&structure.main.dev_branch, dev_branch) {
-        return Err("canonical branch changed; cannot verify chronology v2".into());
+        return Err("canonical branch changed; cannot verify chronology".into());
     }
     let origin =
         edit_history::ActivationOrigin::find(git, root, &dev, &marker, &structure.main.login)?;
@@ -2417,12 +2502,12 @@ fn driver_recovered_origin(
                     STRUCTURE_REL_PATH,
                     ss::MAX_STRUCTURE_BYTES,
                 )?
-                .ok_or("canonical chronology v2 has no owner structure; run SDH sync")?;
+                .ok_or("canonical chronology has no owner structure; run SDH sync")?;
                 let structure = ss::parse_structure(&bytes)?;
                 if !same_branch(&structure.main.dev_branch, branch)
                     || !ss::logins_equal(&structure.main.login, login)
                 {
-                    return Err("canonical chronology v2 authority changed; run SDH sync".into());
+                    return Err("canonical chronology authority changed; run SDH sync".into());
                 }
                 let origin = edit_history::ActivationOrigin::find(
                     git,
@@ -2437,7 +2522,7 @@ fn driver_recovered_origin(
     }
     for rev in inputs {
         if recovered_marker(git, root, rev)?.is_some() {
-            return Err("no verified canonical chronology v2; run SDH sync".into());
+            return Err("no verified canonical chronology; run SDH sync".into());
         }
     }
     Ok(None)
@@ -2479,7 +2564,7 @@ fn verify_recovered_input_with_proofs(
 ) -> Result<(), String> {
     if protocol_blob(git, root, tip)?.as_deref() != Some(marker) {
         return Err(format!(
-            "{tip}: input has not received canonical chronology v2; run SDH sync"
+            "{tip}: input has not received canonical chronology; run SDH sync"
         ));
     }
     let verify = |tip: &str, scope| {
@@ -2556,6 +2641,57 @@ pub(crate) fn protocol_active_in(
     Ok(active)
 }
 
+pub(crate) fn verify_clock_driver_inputs(
+    git: &GitBinary,
+    root: &Path,
+    path: &str,
+    ledger: &crate::sync::edit_clocks::ClockLedger,
+    ours: (&str, &[u8]),
+    remotes: &[String],
+    theirs: &[u8],
+) -> Result<(), String> {
+    use crate::sync::edit_clocks::{COMPACT_FORMAT_VERSION, MAX_BYTES};
+    let compact = ledger.format == COMPACT_FORMAT_VERSION;
+    if !compact {
+        for tip in std::iter::once(ours.0).chain(remotes.iter().map(String::as_str)) {
+            if compact_at(git, root, tip)? {
+                return Err(format!("{path}: legacy journal in compact driver input"));
+            }
+        }
+        return Ok(());
+    }
+    let [theirs_tip] = remotes else {
+        return Err("cannot prove a compact journal with multiple incoming commits".into());
+    };
+    let Some((marker, structure, origin)) =
+        driver_recovered_origin(git, root, &[ours.0, theirs_tip])?
+    else {
+        return Err("no verified compact chronology for the journal inputs".into());
+    };
+    if !origin.compact() {
+        return Err("compact journal before chronology 3".into());
+    }
+    for (tip, bytes) in [ours, (theirs_tip.as_str(), theirs)] {
+        if git_sync::show_file_capped(git, root, tip, path, MAX_BYTES as u64)?.as_deref()
+            != Some(bytes)
+        {
+            return Err(format!(
+                "{tip}:{path}: driver input differs from committed journal"
+            ));
+        }
+        verify_recovered_input(
+            git,
+            root,
+            tip,
+            &marker,
+            vec![ledger.file.clone()],
+            &structure,
+            &origin,
+        )?;
+    }
+    Ok(())
+}
+
 fn committed_ledger(
     git: &GitBinary,
     root: &Path,
@@ -2563,17 +2699,26 @@ fn committed_ledger(
     rel: &str,
     required: bool,
 ) -> Result<Option<crate::sync::edit_clocks::ClockLedger>, String> {
-    use crate::sync::edit_clocks::{encoded_ledger_path, ledger_path, read_pair};
+    use crate::sync::edit_clocks::{
+        compact_ledger_path, encoded_ledger_path, ledger_locations, ledger_path, read_compact,
+        read_pair,
+    };
+    let paths: Vec<_> = ledger_locations(rel).collect();
+    let tree = ls_tree_with_modes(git, root, rev, &paths)?;
+    let read = |p: &str| shortcuts::read_ledger(git, root, tree.get(p), p);
+    if compact_at(git, root, rev)? {
+        return match read_compact(rel, read)? {
+            None if required => Err(format!(
+                "{rev}:{}: missing edit clocks for {rel}",
+                compact_ledger_path(rel)?,
+            )),
+            ledger => Ok(ledger),
+        };
+    }
     let path = ledger_path(rel);
     let encoded = encoded_ledger_path(rel);
-    let paths: Vec<_> = std::iter::once(path.clone())
-        .chain(encoded.iter().cloned())
-        .collect();
-    let tree = ls_tree_with_modes(git, root, rev, &paths)?;
     let encoded = encoded.as_deref().filter(|name| tree.contains_key(*name));
-    match read_pair(rel, encoded, |p| {
-        shortcuts::read_ledger(git, root, tree.get(p), p)
-    })? {
+    match read_pair(rel, encoded, read)? {
         None if required => Err(format!("{rev}:{path}: missing edit clocks for {rel}")),
         l => Ok(l),
     }
@@ -2595,7 +2740,7 @@ pub(crate) fn legacy_virtual_base(
     Ok(git_bytes(git, root, &args, &[PROTOCOL_PATH.into()])?.is_empty())
 }
 
-pub(crate) fn canonical_chronology_v2(
+pub(crate) fn canonical_chronology_recovered(
     git: &GitBinary,
     root: &Path,
     refs: &[&str],
@@ -2795,10 +2940,10 @@ fn pinned_mirror_file(
     head: &str,
     rel: &str,
 ) -> Result<PinnedMirrorFile, String> {
-    let mut paths = vec![rel.into(), crate::sync::edit_clocks::ledger_path(rel)];
-    paths.extend(crate::sync::edit_clocks::encoded_ledger_path(rel));
+    let mut paths = vec![rel.into()];
+    paths.extend(crate::sync::edit_clocks::ledger_locations(rel));
     let tree = ls_tree_with_modes(git, root, head, &paths)?;
-    let ledger = verify_mirror_pair(git, root, rel, &tree)?;
+    let ledger = verify_mirror_pair(git, root, rel, &tree, compact_at(git, root, head)?)?;
     let oid = match tree.get(rel) {
         None => None,
         Some((mode, oid)) if matches!(mode.as_str(), "100644" | "100755") => Some(oid.clone()),
@@ -2813,11 +2958,11 @@ fn verify_clean_import_inputs(
     head: &str,
     files: &[&str],
 ) -> Result<(), String> {
-    use crate::sync::edit_clocks::{encoded_ledger_path, ledger_path};
+    use crate::sync::edit_clocks::ledger_locations;
     let mut paths = vec![PROTOCOL_PATH.to_owned()];
     for &rel in files {
-        paths.extend([rel.to_owned(), ledger_path(rel)]);
-        paths.extend(encoded_ledger_path(rel));
+        paths.push(rel.to_owned());
+        paths.extend(ledger_locations(rel));
     }
     let dirty = git_bytes(
         git,
@@ -2840,8 +2985,9 @@ fn verify_clean_import_inputs(
         ));
     }
     let tree = ls_tree_with_modes(git, root, head, &paths)?;
+    let compact = !files.is_empty() && compact_at(git, root, head)?;
     for &rel in files {
-        verify_mirror_pair(git, root, rel, &tree)?;
+        verify_mirror_pair(git, root, rel, &tree, compact)?;
     }
     if git_sync::rev_parse(git, root, "HEAD")?.as_deref() != Some(head) {
         return Err(
@@ -2856,11 +3002,11 @@ fn verify_mirror_pair(
     root: &Path,
     rel: &str,
     tree: &BTreeMap<String, (String, String)>,
+    compact: bool,
 ) -> Result<Option<crate::sync::edit_clocks::ClockLedger>, String> {
-    use crate::sync::edit_clocks::{encoded_ledger_path, ledger_path, read_pair, MAX_BYTES};
+    use crate::sync::edit_clocks::{ledger_path, read_for_layout, MAX_BYTES};
     let ledger_path = ledger_path(rel);
-    let encoded = encoded_ledger_path(rel).filter(|p| tree.contains_key(p));
-    let ledger = read_pair(rel, encoded.as_deref(), |p| {
+    let ledger = read_for_layout(rel, compact, |p| {
         shortcuts::read_ledger(git, root, tree.get(p), p)
     })?;
     let content = tree.get(rel);
@@ -2920,7 +3066,9 @@ fn mirror_protocol(
         let head = head.ok_or("checkout has no committed history; run shared sync")?;
         require_enrolled_checkout(git, root, &structure)?;
         if protocol_blob(git, root, head)?.as_deref() != Some(marker.as_str()) {
-            return Err(format!("{PROTOCOL_PATH}: checkout has not received canonical chronology v2; run shared sync"));
+            return Err(format!(
+                "{PROTOCOL_PATH}: checkout has not received canonical chronology; run shared sync"
+            ));
         }
         verify_recovered_input(
             git,
@@ -2936,7 +3084,7 @@ fn mirror_protocol(
     if let Some(head) = head {
         if recovered_marker(git, root, head)?.is_some() {
             return Err(format!(
-                "{PROTOCOL_PATH}: no verified canonical v2 marker; run shared sync"
+                "{PROTOCOL_PATH}: no verified canonical marker; run shared sync"
             ));
         }
     }
@@ -3023,9 +3171,11 @@ fn planned_clock(
     path: &str,
     artifact: Option<&str>,
     active: (bool, bool),
+    compact: bool,
 ) -> Result<Option<(crate::sync::edit_clocks::ClockLedger, Option<FileContent>)>, String> {
     use crate::sync::edit_clocks::{
-        ledger_path, read_pair, read_worktree_file, ClockLedger, MAX_BYTES,
+        ledger_path, read_compact, read_pair, read_worktree_file, ClockLedger,
+        COMPACT_FORMAT_VERSION, MAX_BYTES,
     };
     let blob = |sha: &str| git_sync::blob_capped(git, root, sha, MAX_BYTES as u64);
     let source = |path: &str| -> Result<Option<Vec<u8>>, String> {
@@ -3059,27 +3209,39 @@ fn planned_clock(
         && artifact.is_some_and(|rel| ctx.theirs.contains_key(rel) || ctx.base.contains_key(rel));
     let parse = |bytes: Option<&[u8]>, location: &str| {
         bytes
-            .map(|b| ClockLedger::parse_at(b, location))
+            .map(|b| {
+                let ledger = ClockLedger::parse_at(b, location)?;
+                if (ledger.format == COMPACT_FORMAT_VERSION) != compact {
+                    return Err(format!("{location}: wrong chronology for journal"));
+                }
+                Ok(ledger)
+            })
             .transpose()
     };
     let (ours, theirs) = if let Some(rel) = artifact {
         let encoded = (path != ledger_path(rel)).then_some(path);
-        (
-            read_pair(rel, encoded, |p| {
-                if p == path {
-                    parse(ours_bytes.as_deref(), p)
-                } else {
-                    parse(source(p)?.as_deref(), p)
-                }
-            }),
-            read_pair(rel, encoded, |p| {
-                if p == path {
-                    parse(theirs_bytes.as_deref(), p)
-                } else {
-                    parse(dest(p)?.as_deref(), p)
-                }
-            }),
-        )
+        let left = |p: &str| {
+            if p == path {
+                parse(ours_bytes.as_deref(), p)
+            } else {
+                parse(source(p)?.as_deref(), p)
+            }
+        };
+        let right = |p: &str| {
+            if p == path {
+                parse(theirs_bytes.as_deref(), p)
+            } else {
+                parse(dest(p)?.as_deref(), p)
+            }
+        };
+        if compact {
+            (read_compact(rel, left), read_compact(rel, right))
+        } else {
+            (
+                read_pair(rel, encoded, left),
+                read_pair(rel, encoded, right),
+            )
+        }
     } else {
         (
             parse(ours_bytes.as_deref(), path),
@@ -3150,6 +3312,7 @@ fn shared_plan_changes(
 ) -> Result<Vec<FileChange>, String> {
     let mut all: BTreeSet<String> = ctx.ours.keys().cloned().collect();
     all.extend(ctx.theirs.keys().cloned());
+    let mut compact = false;
     if let Some((marker, structure, origin)) =
         driver_recovered_origin(git, root, &[ctx.ours_rev, ctx.theirs_rev])?
     {
@@ -3163,11 +3326,14 @@ fn shared_plan_changes(
             let tip = git_sync::rev_parse(git, root, rev)?.ok_or("shared plan input moved")?;
             verify_recovered_input(git, root, &tip, &marker, scope.clone(), &structure, &origin)?;
         }
+        compact = origin.compact();
     }
     // Spec D1a: the chronology flag rides the refs — once `.sdh/protocol.json`
     // is in either input tree, resolution is clocked and the positional
     // fallback is abolished. Pre-activation nothing changes below.
-    use crate::sync::edit_clocks::{encoded_ledger_path, ledger_path, ClockLedger, CLOCKS_DIR};
+    use crate::sync::edit_clocks::{
+        compact_ledger_path, encoded_ledger_path, ledger_path, ClockLedger, CLOCKS_DIR,
+    };
     let active = (
         protocol_blob(git, root, ctx.ours_rev)?.is_some(),
         protocol_blob(git, root, ctx.theirs_rev)?.is_some(),
@@ -3180,7 +3346,54 @@ fn shared_plan_changes(
     let mut locations = BTreeMap::new();
     let mut retired = BTreeSet::new();
     let mut held = BTreeSet::new();
-    for (legacy, mut owners) in legacy_clock_owners(all.iter().chain(ctx.base.keys())) {
+    if compact {
+        let mut insert = |path: &str| -> Result<(), String> {
+            let clock = compact_ledger_path(path)?;
+            if let Some(old) = clock_owners.insert(clock.clone(), path.to_owned()) {
+                if old != path {
+                    return Err(format!("{clock}: colliding compact journal owners"));
+                }
+            }
+            locations.insert(path.to_owned(), clock);
+            Ok(())
+        };
+        for path in &all {
+            if kind_for_path(path).is_some() || uses_whole_file_clock(path) {
+                insert(path)?;
+            } else if path.starts_with(&clock_prefix) {
+                let read = |sha: &str| {
+                    let bytes = git_sync::blob_capped(
+                        git,
+                        root,
+                        sha,
+                        crate::sync::edit_clocks::MAX_BYTES as u64,
+                    )?;
+                    ClockLedger::parse_at(&bytes, path)
+                };
+                // A tombstoned artifact may be found only through its ledger.
+                let left = match &ctx.ours {
+                    OursSide::Tree(tree) => {
+                        shortcuts::read_ledger(git, root, tree.get(path), path)?
+                    }
+                    OursSide::Worktree(_) => crate::sync::edit_clocks::read_worktree_file(
+                        root,
+                        path,
+                        Some(crate::sync::edit_clocks::MAX_BYTES),
+                    )?
+                    .map(|bytes| ClockLedger::parse_at(&bytes, path))
+                    .transpose()?,
+                };
+                let right = ctx.theirs.get(path).map(|sha| read(sha)).transpose()?;
+                for ledger in [left, right].into_iter().flatten() {
+                    insert(&ledger.file)?;
+                }
+            }
+        }
+    }
+    for (legacy, mut owners) in legacy_clock_owners(all.iter().chain(ctx.base.keys()))
+        .into_iter()
+        .filter(|_| !compact)
+    {
         if owners
             .iter()
             .any(|owner| encoded_ledger_path(owner).is_some())
@@ -3271,7 +3484,7 @@ fn shared_plan_changes(
         {
             continue;
         }
-        match planned_clock(git, root, ctx, &clock, artifact, active) {
+        match planned_clock(git, root, ctx, &clock, artifact, active, compact) {
             Ok(Some((ledger, change))) => {
                 unions.insert(clock.clone(), ledger);
                 if let Some(content) = change {
@@ -4016,8 +4229,7 @@ fn import_mirror_commit(
                     clock_changed.insert(rel);
                     continue;
                 }
-                let locations = std::iter::once(crate::sync::edit_clocks::ledger_path(rel))
-                    .chain(crate::sync::edit_clocks::encoded_ledger_path(rel));
+                let locations = crate::sync::edit_clocks::ledger_locations(rel);
                 for path in locations {
                     if git_sync::blob_sha_at(git, root, &prev, &path)?
                         != git_sync::blob_sha_at(git, root, head, &path)?
@@ -4207,8 +4419,7 @@ fn import_tasks(
             paths.push(p.to_owned());
         }
         if clock_changed.contains(p) {
-            paths.push(crate::sync::edit_clocks::ledger_path(p));
-            paths.extend(crate::sync::edit_clocks::encoded_ledger_path(p));
+            paths.extend(crate::sync::edit_clocks::ledger_locations(p));
         }
         for path in &paths {
             match (
@@ -4983,6 +5194,8 @@ fn classify_local_commits(
                     | DECISION_SUBJECT
                     | ACTIVATION_SUBJECT
                     | HISTORY_REPAIR_SUBJECT
+                    | edit_history::COMPACT_SUBJECT
+                    | edit_history::COMPACT_RECOVERY_SUBJECT
             ) =>
             {
                 *p
@@ -6381,7 +6594,7 @@ fn repair_published_history(
         return Ok(false);
     };
     let mut protocol = crate::sync::edit_clocks::parse_protocol(&cat_blob(git, root, &marker)?)?;
-    let v2 = protocol.chronology == RECOVERED_CHRONOLOGY_VERSION;
+    let v2 = protocol.chronology >= RECOVERED_CHRONOLOGY_VERSION;
     if !v2 && !history_replay_available(git, root, &dev, &structure.main.login)? {
         return Ok(false);
     }
@@ -6418,7 +6631,9 @@ fn repair_published_history(
     // Rule/codex content still goes through its owner/proposal authority;
     // participant ancestry does not confer canonical writer rights.
     let scope = plumb_pathspec(Role::Contributor, &pass.login, pass.share_specs);
-    let migrate = v2 || clock_migration_allowed(git, root, &dev, &trusted);
+    let compact_ready = !v2
+        && maintenance::check_writers(git, root, &trusted, &pinned, COMPACT_MIN_VERSION).is_ok();
+    let migrate = v2 || compact_ready || clock_migration_allowed(git, root, &dev, &trusted);
     let now = unix_now();
     let (_, body) = commit_message(&pass.login);
     let mut updates = Vec::new();
@@ -6436,10 +6651,11 @@ fn repair_published_history(
             false,
         )?;
         blockers.is_empty()
-            && planned
-                .holds
-                .iter()
-                .any(|e| e.contains(edit_history::SEED_HOLD))
+            && (compact_ready
+                || planned
+                    .holds
+                    .iter()
+                    .any(|e| e.contains(edit_history::SEED_HOLD)))
     } else {
         false
     };
@@ -11527,6 +11743,7 @@ pub fn accept_new_main_branch(db: &AppDb, repo_id: i64) -> Result<(), String> {
 const CHRONOLOGY_MIN_VERSION: &str = "1.25.0";
 const CLOCK_PATH_MIN_VERSION: &str = "1.25.1";
 const HISTORY_REPAIR_MIN_VERSION: &str = "1.25.2";
+const COMPACT_MIN_VERSION: &str = "1.25.3";
 
 fn clock_migration_allowed(
     git: &GitBinary,
@@ -12326,6 +12543,10 @@ fn write_own_app_version(root: &Path, login: &str) -> Result<(), String> {
 }
 
 fn own_app_version_body() -> String {
+    #[cfg(test)]
+    if let Some(version) = maintenance::FIXTURE_WRITER_VERSION.with(|v| v.borrow().clone()) {
+        return version;
+    }
     format!("{{\"app_version\":\"{}\"}}\n", env!("CARGO_PKG_VERSION"))
 }
 
