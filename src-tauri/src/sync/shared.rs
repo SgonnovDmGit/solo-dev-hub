@@ -1182,6 +1182,169 @@ fn stamp_src_marker(head_sha: &str, rel: &str) -> String {
     format!("w:{}", &hex[..16])
 }
 
+/// Publish pending epoch-bound edits directly on the fetched parent. The
+/// value and UTC stay the same; only the proved writer binding changes.
+/// Called only after the planner verifies both snapshots.
+fn rebind_parked_primaries(
+    git: &GitBinary,
+    root: &Path,
+    remote: &str,
+    marker: &str,
+    parked: &ParkedJoin,
+    proof_heads: &[String],
+    changes: &mut [FileChange],
+) -> Result<(), String> {
+    use crate::sync::edit_clocks::{ClockEntry, ClockLedger, CLOCKS_DIR};
+    // An introduction already reachable on another enrolled head is
+    // published proof. Retain its binding rather than introducing it again.
+    let other_proofs = proof_heads.iter().filter(|tip| tip.as_str() != remote);
+    let pending = if !parked.primaries.is_empty() && other_proofs.clone().next().is_some() {
+        let revs = parked
+            .primaries
+            .iter()
+            .map(|primary| primary.tip.clone())
+            .chain(other_proofs.map(|tip| format!("^{tip}")))
+            .chain(std::iter::once(format!("^{remote}")))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let out = run_with_stdin(
+            git,
+            root,
+            &["--no-replace-objects", "rev-list", "--stdin"],
+            revs.into_bytes(),
+        )?;
+        if !out.status.success() {
+            return Err(format!(
+                "cannot verify unpublished edit ancestry: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Some(
+            std::str::from_utf8(&out.stdout)
+                .map_err(|e| e.to_string())?
+                .lines()
+                .map(str::to_owned)
+                .collect::<HashSet<_>>(),
+        )
+    } else {
+        None
+    };
+    let mut verified_parents = HashMap::new();
+    let read = |rev: &str, path: &str| git_sync::show_file(git, root, rev, path);
+    let clock_prefix = format!("{CLOCKS_DIR}/");
+    for i in 0..changes.len() {
+        let Some(clock) = changes[i].rel_path.to_str() else {
+            continue;
+        };
+        if !clock.starts_with(&clock_prefix) {
+            continue;
+        }
+        let Some(FileContent::Bytes(bytes)) = &changes[i].content else {
+            continue;
+        };
+        let mut planned = ClockLedger::parse_at(bytes, clock)?;
+        let path = planned.file.clone();
+        let existing = committed_ledger(git, root, remote, &path, false)?;
+        // A retry or later merge can still hold the primary's old binding.
+        // The destination already proves the same decision in its own
+        // history. Do not replace that binding in a journal-only publish.
+        if let Some(existing) = &existing {
+            for (key, entry) in &mut planned.entries {
+                if let Some(old) = existing.get(key).filter(|old| {
+                    old.src.starts_with("w2:")
+                        && entry.src.starts_with("w2:")
+                        && (old.t, &old.h, old.del) == (entry.t, &entry.h, entry.del)
+                }) {
+                    entry.clone_from(old);
+                }
+            }
+        }
+        let doc = changes
+            .iter()
+            .find(|change| change.rel_path == Path::new(&path));
+        if let Some(doc) = doc.filter(|_| {
+            planned.entries.values().any(|e| e.src.starts_with("w2:"))
+                && parked.primaries.iter().any(|p| p.paths.contains(&path))
+        }) {
+            let content = match &doc.content {
+                Some(FileContent::Bytes(bytes)) => Some(bytes.clone()),
+                Some(FileContent::Blob { sha, .. }) => Some(cat_blob(git, root, sha)?),
+                None => None,
+            };
+            let delta = |before: Option<Vec<u8>>, after: Option<&[u8]>| {
+                crate::sync::clock_stamp::committed_edit_delta(
+                    &path,
+                    before.as_deref(),
+                    after,
+                    (b"", b""),
+                    0,
+                )
+            };
+            let delivery = delta(read(remote, &path)?, content.as_deref())?;
+            let binding = |rev: &str| {
+                let mut src = stamp_src_marker(rev, &path);
+                src.insert(1, '2');
+                src
+            };
+            let to_parent = binding(remote);
+            let binds = |delta: &ClockLedger, key: &str, entry: &ClockEntry| {
+                delta
+                    .get(key)
+                    .is_some_and(|e| e.h == entry.h && e.del == entry.del)
+            };
+            // Both deltas must prove the exact same value. A transport
+            // delta carrying a stamp from an ancestor cannot mint evidence.
+            for candidate in parked.primaries.iter().rev().filter(|candidate| {
+                candidate.paths.contains(&path)
+                    && pending
+                        .as_ref()
+                        .is_none_or(|ids| ids.contains(&candidate.tip))
+            }) {
+                let parent = candidate.parent.as_str();
+                let from_parent = binding(parent);
+                let eligible = |key: &str, entry: &ClockEntry| {
+                    from_parent != to_parent
+                        && entry.src == from_parent
+                        && existing.as_ref().and_then(|l| l.get(key)) != Some(entry)
+                        && binds(&delivery, key, entry)
+                };
+                if !planned
+                    .entries
+                    .iter()
+                    .any(|(key, entry)| eligible(key, entry))
+                {
+                    continue;
+                }
+                let verified = match verified_parents.entry(parent) {
+                    std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        *entry.insert(protocol_blob(git, root, parent)?.as_deref() == Some(marker))
+                    }
+                };
+                if !verified {
+                    continue;
+                }
+                let source = committed_ledger(git, root, &candidate.tip, &path, false)?;
+                let previous = committed_ledger(git, root, parent, &path, false)?;
+                let actual = read(&candidate.tip, &path)?;
+                let primary = delta(read(parent, &path)?, actual.as_deref())?;
+                for (key, entry) in &mut planned.entries {
+                    if eligible(key, entry)
+                        && source.as_ref().and_then(|l| l.get(key)) == Some(entry)
+                        && previous.as_ref().and_then(|l| l.get(key)) != Some(entry)
+                        && binds(&primary, key, entry)
+                    {
+                        entry.src.clone_from(&to_parent);
+                    }
+                }
+            }
+        }
+        changes[i].content = Some(FileContent::Bytes(planned.serialize()?.into_bytes()));
+    }
+    Ok(())
+}
+
 /// T-000274: the write side of the UTC chronology at the primary commit
 /// path. Before the current branch's auto-commit, diff each shared task
 /// file's work-tree content against HEAD and stamp exactly what changed —
@@ -1895,7 +2058,9 @@ pub(crate) fn merge_shared_with_history_clocked(
     ours_rev: &str,
     theirs_rev: &str,
 ) -> Result<(String, Vec<String>), String> {
-    use crate::sync::edit_clocks::{ledger_file_name, CLOCKS_DIR, FORMAT_VERSION, MAX_ENTRIES};
+    use crate::sync::edit_clocks::{
+        ledger_file_name, CLOCKS_DIR, FORMAT_VERSION, MAX_ENTRIES, STRUCTURE_KEY,
+    };
     let kind = kind_for_path(path).ok_or_else(|| format!("not a shared file: {}", path))?;
     let clock_rel = format!("{}/{}", CLOCKS_DIR, ledger_file_name(path));
     if let Some((marker, structure, origin)) =
@@ -1938,37 +2103,37 @@ pub(crate) fn merge_shared_with_history_clocked(
     };
     let left = side(ours_rev, ours)?;
     let right = side(theirs_rev, theirs)?;
-    if left.entries == right.entries && ours != theirs && ours != base && theirs != base {
-        // A divergent raw merge with unchanged clocks has no way to carry a
-        // recovered edit alongside the text. The sync worker must publish it.
-        let ours_delta = crate::sync::clock_stamp::committed_edit_delta(
+    let equal_divergent = left.entries == right.entries && ours != theirs;
+    let now = unix_now();
+    let inconsistency = || {
+        format!("{path}: divergent edits have identical journals ({clock_rel}); run SDH sync before merging")
+    };
+    let check_bound_delta = |input: &[u8]| {
+        let delta = crate::sync::clock_stamp::committed_edit_delta(
             path,
             Some(base),
-            Some(ours),
+            Some(input),
             (b"", b""),
             0,
         )?;
-        let theirs_delta = crate::sync::clock_stamp::committed_edit_delta(
-            path,
-            Some(base),
-            Some(theirs),
-            (b"", b""),
-            0,
-        )?;
-        if [&ours_delta, &theirs_delta].into_iter().any(|delta| {
-            delta.entries.iter().any(|(key, edit)| {
-                // Structure can be composed from independently edited rows.
-                key != crate::sync::edit_clocks::STRUCTURE_KEY
-                    && left
-                        .get(key)
-                        .is_none_or(|entry| entry.h != edit.h || entry.del != edit.del)
+        if delta.entries.iter().any(|(key, edit)| {
+            left.get(key).is_none_or(|entry| {
+                entry.is_quarantined(now) || entry.h != edit.h || entry.del != edit.del
             })
         }) {
-            return Err(format!(
-                "{path}: divergent edits have identical journals; run SDH sync before merging"
-            ));
+            return Err(inconsistency());
         }
-    }
+        Ok(delta.get(STRUCTURE_KEY).is_some())
+    };
+    let bound_layout_edit = if equal_divergent {
+        // Git can take the identical companion journal without invoking its
+        // driver. This driver cannot add evidence for a changed value or layout.
+        let ours_changed_layout = check_bound_delta(ours)?;
+        let theirs_changed_layout = check_bound_delta(theirs)?;
+        ours_changed_layout || theirs_changed_layout
+    } else {
+        false
+    };
     let union = left.merge(&right);
     if union.entries.len() > MAX_ENTRIES {
         return Err(format!(
@@ -1979,7 +2144,7 @@ pub(crate) fn merge_shared_with_history_clocked(
     let text = |v: &[u8]| -> Result<String, String> {
         String::from_utf8(normalize(v.to_vec())).map_err(|e| e.to_string())
     };
-    let (base, ours, theirs) = (text(base)?, text(ours)?, text(theirs)?);
+    let (base_text, ours, theirs) = (text(base)?, text(ours)?, text(theirs)?);
     let ours_hist = blobs_in_history(git, root, ours_rev, path);
     let theirs_hist = blobs_in_history(git, root, theirs_rev, path);
     let (versions, os, ts) = history_versions(git, root, &ours_hist, &theirs_hist)
@@ -1994,9 +2159,9 @@ pub(crate) fn merge_shared_with_history_clocked(
         .and_then(|mb| git_sync::blob_sha_at(git, root, mb, path).ok().flatten())
         .and_then(|sha| cat_blob(git, root, &sha).ok())
         .and_then(|v| String::from_utf8(normalize(v)).ok());
-    merge_shared_file_clocked(
+    let (result, diags) = merge_shared_file_clocked(
         kind,
-        &base,
+        &base_text,
         ancestry.as_deref(),
         &versions,
         &os,
@@ -2006,7 +2171,27 @@ pub(crate) fn merge_shared_with_history_clocked(
         &theirs,
         &union,
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    if equal_divergent {
+        // Independently clocked fields of a row can compose into a new
+        // row hash. The input deltas above establish those fields; verify
+        // the winning entries against the output instead of demanding a
+        // stamp on each newly composed row hash.
+        edit_history::RecoveredPath::verify_document(path, result.as_bytes(), &union, now, false)
+            .map_err(|e| format!("{}: {e}", inconsistency()))?;
+        use crate::sync::merge_by_id::{parse, skeleton_fingerprint};
+        let layout = skeleton_fingerprint(&parse(kind, &result));
+        if (bound_layout_edit || layout != skeleton_fingerprint(&parse(kind, &base_text)))
+            && union
+                .get(STRUCTURE_KEY)
+                .is_none_or(|winner| winner.del || winner.is_quarantined(now) || winner.h != layout)
+        {
+            return Err(format!(
+                "{path}: merged layout is not bound by the identical journals; run SDH sync"
+            ));
+        }
+    }
+    Ok((result, diags))
 }
 
 /// What to do with one file of the target branch.
@@ -2248,24 +2433,96 @@ fn verify_recovered_input(
     structure: &ProjectStructure,
     origin: &edit_history::ActivationOrigin,
 ) -> Result<(), String> {
+    let proofs = recovered_proof_heads(git, root, structure)?;
+    verify_recovered_input_with_proofs(git, root, tip, marker, scope, structure, origin, &proofs)
+}
+
+fn recovered_proof_heads(
+    git: &GitBinary,
+    root: &Path,
+    structure: &ProjectStructure,
+) -> Result<Vec<String>, String> {
+    let branches = std::iter::once(remote_ref(&structure.main.dev_branch))
+        .chain(structure.participants.iter().map(|p| remote_ref(&p.branch)))
+        .collect::<Vec<_>>();
+    existing_tips(git, root, &branches)
+}
+
+fn verify_recovered_input_with_proofs(
+    git: &GitBinary,
+    root: &Path,
+    tip: &str,
+    marker: &str,
+    scope: Vec<String>,
+    structure: &ProjectStructure,
+    origin: &edit_history::ActivationOrigin,
+    proofs: &[String],
+) -> Result<(), String> {
     if protocol_blob(git, root, tip)?.as_deref() != Some(marker) {
         return Err(format!(
             "{tip}: input has not received canonical chronology v2; run SDH sync"
         ));
     }
-    let branches = std::iter::once(remote_ref(&structure.main.dev_branch))
-        .chain(structure.participants.iter().map(|p| remote_ref(&p.branch)))
+    let verify = |tip: &str, scope| {
+        edit_history::verify_snapshot(
+            git,
+            root,
+            tip,
+            scope,
+            enrolled_editors(structure),
+            origin,
+            proofs,
+        )
+    };
+    let error = match verify(tip, scope.clone()) {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+    // A tree-identical transport join can have both bindings of the same
+    // delivered edit in its local ancestry. For that exact published tree,
+    // the enrolled second parent is the evidence, not the parked ancestry.
+    if let Some(parent) = published_transport_parent(git, root, tip, proofs)? {
+        return verify(&parent, scope);
+    }
+    Err(error)
+}
+
+fn published_transport_parent(
+    git: &GitBinary,
+    root: &Path,
+    tip: &str,
+    proofs: &[String],
+) -> Result<Option<String>, String> {
+    let meta = git_bytes(git, root, &["show", "-s", "--format=%s%n%P", tip], &[])?;
+    let meta = std::str::from_utf8(&meta).map_err(|e| e.to_string())?;
+    let mut lines = meta.lines();
+    if lines.next() != Some(TRANSPORT_MERGE_SUBJECT) {
+        return Ok(None);
+    }
+    let parents = lines
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
         .collect::<Vec<_>>();
-    let proofs = existing_tips(git, root, &branches)?;
-    edit_history::verify_snapshot(
-        git,
-        root,
-        tip,
-        scope,
-        enrolled_editors(structure),
-        origin,
-        &proofs,
-    )
+    let [_, parent] = parents.as_slice() else {
+        return Ok(None);
+    };
+    let mut published = proofs.iter().any(|p| p == parent);
+    if !published {
+        for proof in proofs {
+            if git_sync::is_ancestor(git, root, parent, proof)? {
+                published = true;
+                break;
+            }
+        }
+    }
+    if published
+        && same_commit_tree(git, root, tip, parent)?
+        && commits_are_ours(git, root, tip, Some(parent), true, true)?
+    {
+        return Ok(Some((*parent).into()));
+    }
+    Ok(None)
 }
 
 pub(crate) fn protocol_active_in(
@@ -4333,7 +4590,69 @@ fn commits_are_ours(
     allow_transport_merge: bool,
     allow_owner_protocol: bool,
 ) -> Result<bool, String> {
-    let mut args: Vec<String> = vec!["rev-list".into(), "--reverse".into()];
+    Ok(classify_local_commits(
+        git,
+        root,
+        tip,
+        remote,
+        allow_transport_merge,
+        allow_owner_protocol,
+        false,
+    )?
+    .is_ours())
+}
+
+enum LocalCommits {
+    Foreign,
+    Owned,
+    IncludesParkedJoin(ParkedJoin),
+}
+
+impl LocalCommits {
+    fn is_ours(&self) -> bool {
+        !matches!(self, Self::Foreign)
+    }
+}
+
+#[derive(Default)]
+struct ParkedJoin {
+    // Keep every possible introduction after the first parked join. A
+    // later join neither introduces a stamp nor discards earlier evidence.
+    primaries: Vec<PrimaryCandidate>,
+}
+
+struct PrimaryCandidate {
+    tip: String,
+    parent: String,
+    paths: Vec<String>,
+}
+
+fn same_commit_tree(git: &GitBinary, root: &Path, a: &str, b: &str) -> Result<bool, String> {
+    let trees = git_bytes(
+        git,
+        root,
+        &[
+            "rev-parse",
+            &format!("{a}^{{tree}}"),
+            &format!("{b}^{{tree}}"),
+        ],
+        &[],
+    )?;
+    let trees = std::str::from_utf8(&trees).map_err(|e| e.to_string())?;
+    let mut trees = trees.lines();
+    Ok(trees.next().zip(trees.next()).is_some_and(|(a, b)| a == b))
+}
+
+fn classify_local_commits(
+    git: &GitBinary,
+    root: &Path,
+    tip: &str,
+    remote: Option<&str>,
+    allow_transport_merge: bool,
+    allow_owner_protocol: bool,
+    classify_parked: bool,
+) -> Result<LocalCommits, String> {
+    let mut args: Vec<String> = vec!["rev-list".into(), "--topo-order".into(), "--reverse".into()];
     if let Some(remote) = remote {
         args.push(format!("{}..{}", remote, tip));
     } else {
@@ -4357,6 +4676,7 @@ fn commits_are_ours(
     // is still ours after the owner opts out (off stops future commits only),
     // so the specs path is always allowed here.
     let specs = sdh_commit_paths(Role::Main, "", true);
+    let mut history = LocalCommits::Owned;
     for commit in String::from_utf8_lossy(&out.stdout)
         .lines()
         .map(str::trim)
@@ -4383,7 +4703,7 @@ fn commits_are_ours(
         );
         let has_trailer = lines.any(|l| l.starts_with("SDH-Participant:"));
         if name != SDH_COMMIT_NAME || email != SDH_COMMIT_EMAIL || !has_trailer {
-            return Ok(false);
+            return Ok(LocalCommits::Foreign);
         }
         let parents = parents.split_whitespace().collect::<Vec<_>>();
         let baseline = match parents.as_slice() {
@@ -4404,14 +4724,14 @@ fn commits_are_ours(
                 // rev-list above checks every unpublished first-parent commit
                 // too; a trailer alone never authorizes private ancestry.
                 let Some(remote) = remote else {
-                    return Ok(false);
+                    return Ok(LocalCommits::Foreign);
                 };
                 if !git_sync::is_ancestor(git, root, p, remote)? {
-                    return Ok(false);
+                    return Ok(LocalCommits::Foreign);
                 }
                 *p
             }
-            _ => return Ok(false),
+            _ => return Ok(LocalCommits::Foreign),
         };
         let files = git_bytes(
             git,
@@ -4428,14 +4748,35 @@ fn commits_are_ours(
             ],
             &[],
         )?;
-        if split_nul(&files)
+        let paths = split_nul(&files);
+        if paths
             .iter()
             .any(|f| !path_in_specs(f, &specs) || (f == PROTOCOL_PATH && !allow_owner_protocol))
         {
-            return Ok(false);
+            return Ok(LocalCommits::Foreign);
+        }
+        if classify_parked
+            && matches!(history, LocalCommits::Owned)
+            && parents.len() == 2
+            && files.is_empty()
+            && protocol_blob(git, root, baseline)?.is_some()
+            && same_commit_tree(git, root, commit, baseline)?
+        {
+            // Compared against the validated second parent by oid, even if
+            // the current fetched tip is a descendant of that parent.
+            history = LocalCommits::IncludesParkedJoin(ParkedJoin::default());
+        }
+        if parents.len() == 1 && subject == "chore(sdh-sync): sync shared files" {
+            if let LocalCommits::IncludesParkedJoin(parked) = &mut history {
+                parked.primaries.push(PrimaryCandidate {
+                    tip: commit.into(),
+                    parent: baseline.into(),
+                    paths,
+                });
+            }
         }
     }
-    Ok(true)
+    Ok(history)
 }
 
 // ----- phase A ---------------------------------------------------------------------------
@@ -9095,6 +9436,7 @@ fn push_recipients(
                     &held,
                     migrate_clocks,
                     &mut clock_diags,
+                    None,
                 ) {
                     Ok(Some(sha)) => onto_remote.push((b.clone(), sha)),
                     Ok(None) if pass.owner_protocol.is_some() => {
@@ -9110,15 +9452,16 @@ fn push_recipients(
             }
             continue;
         }
-        let ours = match commits_are_ours(
+        let history = match classify_local_commits(
             git,
             &root,
             &local,
             remote.as_deref(),
             true,
             pass.role == Some(Role::Main),
+            true,
         ) {
-            Ok(ours) => ours,
+            Ok(history) => history,
             Err(e) => {
                 pass.issue(
                     repo_issue(Code::AutocommitFailed, &pass.repo)
@@ -9144,7 +9487,10 @@ fn push_recipients(
                 }
             },
         };
-        if !ours || !fast_forward || pass.detached_only.contains(&b.to_ascii_lowercase()) {
+        if !matches!(history, LocalCommits::Owned)
+            || !fast_forward
+            || pass.detached_only.contains(&b.to_ascii_lowercase())
+        {
             if let Some(remote) = remote.as_deref() {
                 // T-000256: republish the shared paths on the remote tip.
                 // `remote` absent (a never-pushed branch) defers silently —
@@ -9190,6 +9536,10 @@ fn push_recipients(
                     &held,
                     migrate_clocks,
                     &mut clock_diags,
+                    match &history {
+                        LocalCommits::IncludesParkedJoin(parked) => Some(parked),
+                        _ => None,
+                    },
                 ) {
                     Ok(Some(sha)) => onto_remote.push((b.clone(), sha)),
                     Ok(None) if pass.owner_protocol.is_some() => {
@@ -9315,6 +9665,7 @@ fn shared_commit_on_tip(
         held_skills,
         false,
         clock_diags,
+        None,
     )
 }
 
@@ -9329,6 +9680,7 @@ fn shared_commit_on_tip_with_layout(
     held_skills: &Option<BTreeSet<String>>,
     migrate_clocks: bool,
     clock_diags: &mut Vec<String>,
+    parked: Option<&ParkedJoin>,
 ) -> Result<Option<String>, String> {
     let l = ls_tree_with_modes(git, root, local, pathspec)?;
     let r = ls_tree(git, root, remote, pathspec)?;
@@ -9364,8 +9716,20 @@ fn shared_commit_on_tip_with_layout(
     if changes.is_empty() {
         return Ok(None);
     }
+    let origin = if parked.is_some() {
+        driver_recovered_origin(git, root, &[local, remote])?
+    } else {
+        None
+    };
+    let proofs = if let (Some(parked), Some((marker, structure, _))) = (parked, &origin) {
+        let proofs = recovered_proof_heads(git, root, structure)?;
+        rebind_parked_primaries(git, root, remote, marker, parked, &proofs, &mut changes)?;
+        proofs
+    } else {
+        Vec::new()
+    };
     let (subject, body) = commit_message(login);
-    git_sync::commit_files_onto_rev(
+    let commit = git_sync::commit_files_onto_rev(
         git,
         root,
         remote,
@@ -9373,7 +9737,22 @@ fn shared_commit_on_tip_with_layout(
         &format!("{}\n\n{}", subject, body),
         SDH_COMMIT_NAME,
         SDH_COMMIT_EMAIL,
-    )
+    )?;
+    if let (Some(sha), Some((marker, structure, origin))) = (&commit, origin) {
+        // Do not publish a result whose proof was only reachable from the
+        // parked branch. A hold leaves the original commit and checkout intact.
+        verify_recovered_input_with_proofs(
+            git,
+            root,
+            sha,
+            &marker,
+            pathspec.to_vec(),
+            &structure,
+            &origin,
+            &proofs,
+        )?;
+    }
+    Ok(commit)
 }
 
 /// The login a shared branch belongs to: the dev branch is the owner's, a
@@ -14201,49 +14580,213 @@ mod tests {
 
         let helper = &fx.helper_dir;
         g(helper, &["pull", "-q", "--ff-only", "origin", "helper-dev"]);
+        git_sync::fetch_shared_heads(&git, helper).unwrap();
         assert!(!helper.join(path).exists());
-        write(helper, path, "a genuinely new note\n");
-        let dev = fx.remote_rev("dev").unwrap();
-        let marker = recovered_marker(&git, root, &dev).unwrap().unwrap();
-        let mut diagnostics = Vec::new();
-        let held = stamp_worktree_with_layout(
-            &git,
-            helper,
-            &[path.into(), crate::sync::edit_clocks::CLOCKS_DIR.into()],
-            true,
-            Some(&marker),
-            BTreeSet::new(),
-            &mut diagnostics,
-        )
-        .unwrap();
-        assert!(
-            held.is_empty() && diagnostics.is_empty(),
-            "{held:?}: {diagnostics:?}"
-        );
-        let stamp = ClockLedger::parse_at(&fs::read(helper.join(&clock)).unwrap(), &clock).unwrap();
-        assert!(stamp.get(FILE_KEY).unwrap().src.starts_with("w2:"));
-        g(helper, &["add", "-f", path, &clock]);
-        g(
+        let incoming = g(helper, &["rev-parse", "HEAD"]);
+        let tree = g(helper, &["rev-parse", "HEAD^{tree}"]);
+        let service_identity = [
+            format!("user.name={SDH_COMMIT_NAME}"),
+            format!("user.email={SDH_COMMIT_EMAIL}"),
+        ];
+        let parked = g(
             helper,
             &[
                 "-c",
-                &format!("user.name={SDH_COMMIT_NAME}"),
+                &service_identity[0],
                 "-c",
-                &format!("user.email={SDH_COMMIT_EMAIL}"),
-                "commit",
-                "-qm",
+                &service_identity[1],
+                "commit-tree",
+                &tree,
+                "-p",
+                &helper_repaired,
+                "-m",
                 service,
                 "-m",
                 "SDH-Participant: helper",
             ],
         );
-        g(helper, &["push", "-q", "origin", "helper-dev"]);
+        let adopt = |tree: &str, local: &str, incoming: &str| {
+            let join = g(
+                helper,
+                &[
+                    "-c",
+                    &service_identity[0],
+                    "-c",
+                    &service_identity[1],
+                    "commit-tree",
+                    tree,
+                    "-p",
+                    local,
+                    "-p",
+                    incoming,
+                    "-m",
+                    TRANSPORT_MERGE_SUBJECT,
+                    "-m",
+                    "SDH-Participant: helper",
+                ],
+            );
+            g(helper, &["merge", "-q", "--ff-only", &join]);
+            join
+        };
+        adopt(&tree, &parked, &incoming);
+        git_sync::config_set(&git, helper, DRIVER_AUTHORITY_KEY, "owner dev").unwrap();
+        let dev = fx.remote_rev("dev").unwrap();
+        let marker = recovered_marker(&git, root, &dev).unwrap().unwrap();
+        let other = "docs/backend-requirements/REQ-012.md";
+        let scope = [
+            path.into(),
+            other.into(),
+            crate::sync::edit_clocks::CLOCKS_DIR.into(),
+        ];
+        let primary = |file: &str, text: &str| {
+            write(helper, file, text);
+            let mut diagnostics = Vec::new();
+            let held = stamp_worktree_with_layout(
+                &git,
+                helper,
+                &scope,
+                true,
+                Some(&marker),
+                BTreeSet::new(),
+                &mut diagnostics,
+            )
+            .unwrap();
+            assert!(
+                held.is_empty() && diagnostics.is_empty(),
+                "{held:?}: {diagnostics:?}"
+            );
+            let clock = ledger_path(file);
+            let stamp = ClockLedger::parse_at(&fs::read(helper.join(&clock)).unwrap(), &clock)
+                .unwrap()
+                .get(FILE_KEY)
+                .unwrap()
+                .clone();
+            assert!(stamp.src.starts_with("w2:"));
+            g(helper, &["add", "-f", file, &clock]);
+            g(
+                helper,
+                &[
+                    "-c",
+                    &service_identity[0],
+                    "-c",
+                    &service_identity[1],
+                    "commit",
+                    "-qm",
+                    service,
+                    "-m",
+                    "SDH-Participant: helper",
+                ],
+            );
+            stamp
+        };
+        // Two actual stamping passes, with publication held until both exist.
+        let edits = [
+            (path, "a genuinely new note"),
+            (other, "an independent new requirement"),
+        ];
+        let stamps = edits.map(|(file, text)| primary(file, &format!("{text}\n")));
+        let local = g(helper, &["rev-parse", "HEAD"]);
+        let plan = |stage: &str, source: &str, target: &str| {
+            let LocalCommits::IncludesParkedJoin(parked) =
+                classify_local_commits(&git, helper, source, Some(target), true, false, true)
+                    .unwrap()
+            else {
+                panic!("missing checked parked ancestor below {source}");
+            };
+            assert_eq!(parked.primaries.len(), edits.len());
+            shared_commit_on_tip_with_layout(
+                &git,
+                helper,
+                source,
+                target,
+                "helper",
+                &scope,
+                &[],
+                &None,
+                true,
+                &mut vec![],
+                Some(&parked),
+            )
+            .unwrap_or_else(|error| panic!("{stage}: {error}"))
+        };
+        assert_eq!(
+            fx.remote_rev("helper-dev").as_deref(),
+            Some(incoming.as_str())
+        );
+        let next_incoming = commit(
+            &incoming,
+            service,
+            "helper",
+            &[(&helper_version, Some(br#"{"app_version":"1.25.3"}"#))],
+        );
+        push(&next_incoming, "helper-dev");
+        git_sync::fetch_shared_heads(&git, helper).unwrap();
+        g(
+            helper,
+            &[
+                "-c",
+                &service_identity[0],
+                "-c",
+                &service_identity[1],
+                "merge",
+                "--no-ff",
+                "-qm",
+                &format!("{TRANSPORT_MERGE_SUBJECT}\n\nSDH-Participant: helper"),
+                &next_incoming,
+            ],
+        );
+        let post_merge = g(helper, &["rev-parse", "HEAD"]);
+        assert_eq!(g(helper, &["rev-parse", "HEAD^"]), local);
+        let detached = plan("first delivery", &post_merge, &next_incoming).unwrap();
+        assert_eq!(
+            g(helper, &["rev-parse", &format!("{detached}^")]),
+            next_incoming
+        );
+        for ((file, _), original) in edits.into_iter().zip(stamps) {
+            let published = committed_ledger(&git, helper, &detached, file, true)
+                .unwrap()
+                .unwrap();
+            let bound = published.get(FILE_KEY).unwrap();
+            assert_eq!(
+                (bound.t, &bound.h, bound.del),
+                (original.t, &original.h, original.del)
+            );
+            assert_ne!(bound.src, original.src);
+        }
+        g(
+            helper,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("{detached}:refs/heads/helper-dev"),
+            ],
+        );
+        assert_eq!(g(helper, &["rev-parse", "HEAD"]), post_merge);
+        assert!(!Command::new("git")
+            .args(["cat-file", "-e", &parked])
+            .current_dir(&fx.origin)
+            .status()
+            .unwrap()
+            .success());
+        git_sync::fetch_shared_heads(&git, helper).unwrap();
+        assert_eq!(plan("retry before adoption", &post_merge, &detached), None);
+        // A fully tree-identical join can retain both changed documents and
+        // journals once the incoming tree independently proves both edits.
+        // It must not drop the original introduction records, or publish
+        // their ancestry on a later pass.
+        let tree = g(helper, &["rev-parse", &format!("{detached}^{{tree}}")]);
+        let adopted = adopt(&tree, &post_merge, &detached);
+        assert_eq!(
+            plan("retry after tree-identical adoption", &adopted, &detached),
+            None
+        );
         fetch();
         assert!(repair(&mut pass).unwrap());
-        assert_eq!(
-            fx.remote_file("dev", path).unwrap().trim(),
-            "a genuinely new note"
-        );
+        for (file, text) in edits {
+            assert_eq!(fx.remote_file("dev", file).unwrap().trim(), text);
+            assert_eq!(fx.remote_file("helper-dev", file).unwrap().trim(), text);
+        }
         fetch();
         assert!(!repair(&mut pass).unwrap());
     }
@@ -18297,6 +18840,7 @@ mod tests {
                 &None,
                 migrate,
                 diags,
+                None,
             )
             .unwrap()
         };
@@ -18741,11 +19285,51 @@ mod tests {
 
     #[test]
     fn current_transport_merge_remains_publishable() {
+        use crate::sync::edit_clocks::{ledger_path, render_protocol, ClockLedger};
         let dir = stamp_fixture();
         let root = dir.path();
+        let baseline = g(root, &["rev-parse", "HEAD"]);
+        let local_path = "docs/backend-requirements/REQ-001.md";
+        let incoming_path = "docs/backend-requirements/REQ-002.md";
+        let pair = |path: &str, bytes: &[u8]| {
+            let mut ledger = ClockLedger::new(path);
+            crate::sync::clock_stamp::stamp_whole_file_change(
+                None,
+                Some(bytes),
+                &mut ledger,
+                100,
+                "fixture",
+            );
+            [
+                FileChange {
+                    rel_path: path.into(),
+                    content: Some(FileContent::Bytes(bytes.to_vec())),
+                },
+                FileChange {
+                    rel_path: ledger_path(path).into(),
+                    content: Some(FileContent::Bytes(ledger.serialize().unwrap().into_bytes())),
+                },
+            ]
+        };
+        write(
+            root,
+            PROTOCOL_PATH,
+            &render_protocol("2026-11-28T00:00:00Z", &baseline),
+        );
+        g(root, &["add", PROTOCOL_PATH]);
+        g(root, &["commit", "-qm", "protocol for transport fixture"]);
         g(root, &["checkout", "-qb", "peer"]);
-        write(root, "docs/backend-requirements/REQ-002.md", "incoming\n");
-        g(root, &["add", "docs/backend-requirements"]);
+        for file in pair(incoming_path, b"incoming\n") {
+            let Some(FileContent::Bytes(bytes)) = file.content else {
+                unreachable!()
+            };
+            write(
+                root,
+                file.rel_path.to_str().unwrap(),
+                std::str::from_utf8(&bytes).unwrap(),
+            );
+        }
+        g(root, &["add", "docs/backend-requirements", ".sdh"]);
         g(root, &["commit", "-qm", "incoming"]);
         let remote = g(root, &["rev-parse", "HEAD"]);
         g(root, &["checkout", "-q", "dev"]);
@@ -18756,10 +19340,7 @@ mod tests {
             &git,
             root,
             &parent,
-            &[FileChange {
-                rel_path: "docs/backend-requirements/REQ-001.md".into(),
-                content: Some(FileContent::Bytes(b"local transport\n".to_vec())),
-            }],
+            &pair(local_path, b"local transport\n"),
             &format!("{subject}\n\n{body}"),
             SDH_COMMIT_NAME,
             SDH_COMMIT_EMAIL,
@@ -18786,6 +19367,10 @@ mod tests {
         let merged = g(root, &["rev-parse", "HEAD"]);
         assert!(commits_are_ours(&git, root, &merged, Some(&remote), true, true).unwrap());
         assert_eq!(g(root, &["rev-parse", "HEAD^2"]), remote);
+        assert!(matches!(
+            classify_local_commits(&git, root, &merged, Some(&remote), true, true, true).unwrap(),
+            LocalCommits::Owned
+        ));
     }
 
     #[test]

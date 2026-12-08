@@ -296,6 +296,90 @@ fn raw_divergent_merge_with_unchanged_journals_requests_shared_sync() {
 }
 
 #[test]
+fn identical_journals_allow_bound_independent_rows_but_not_unbound_structure() {
+    for unbound_structure in [false, true] {
+        let f = Fork::new(true);
+        let d = f.dir.path();
+        let fork = git(d, &["merge-base", &f.ours, &f.theirs]);
+        git(d, &["switch", "-q", "--detach", &fork]);
+        let second = "- [ ] T-000002 | first | 1 | low | open | 2026-10-01\n";
+        let rows = format!("{}{}", doc("base"), second);
+        let slot2 = "\n## v2 — журнал операций\n\nСоседний текст.\n";
+        let slot3 = "\n## v3 — дизайн\n\nДругой текст.\n";
+        let base = format!("{rows}{slot2}{slot3}");
+        let left = rows.replace("| base |", "| left |");
+        let right = rows.replace("| first |", "| right |");
+        let digest = |s: &str| format!("{:x}", Sha256::digest(s.as_bytes()));
+        let left_row = left.lines().find(|l| l.starts_with("- [ ]")).unwrap();
+        let right_row = right
+            .lines()
+            .filter(|l| l.starts_with("- [ ]"))
+            .nth(1)
+            .unwrap();
+        let journal = serde_json::json!({
+            "file": PATH, "format": 1,
+            "entries": {
+                "r:T-000001": { "t":200, "h":digest(left_row), "src":"fixture", "del":false },
+                "r:T-000001.f1": { "t":200, "h":digest("left"), "src":"fixture", "del":false },
+                "r:T-000002": { "t":300, "h":digest(right_row), "src":"fixture", "del":false },
+                "r:T-000002.f1": { "t":300, "h":digest("right"), "src":"fixture", "del":false },
+            },
+        });
+        fs::write(d.join(PATH), &base).unwrap();
+        fs::write(d.join(LEDGER), journal.to_string()).unwrap();
+        git(d, &["commit", "-qam", "base rows with common journal"]);
+        let ancestor = git(d, &["rev-parse", "HEAD"]);
+        let side = |text: String, note: &str, incoming: bool| {
+            git(d, &["switch", "-q", "--detach", &ancestor]);
+            let text = match (unbound_structure, incoming) {
+                (true, true) => format!("{slot2}{text}{slot3}"),
+                (true, false) => format!("{text}{slot3}{slot2}"),
+                _ => format!("{text}{slot2}{slot3}"),
+            };
+            fs::write(d.join(PATH), text).unwrap();
+            git(d, &["commit", "-qam", note]);
+            git(d, &["rev-parse", "HEAD"])
+        };
+        let incoming = side(right, "Новая правка без часов", true);
+        let ours = side(left, "Устаревшая копия без часов", false);
+        assert_eq!(
+            git(d, &["rev-parse", &format!("{ours}:{LEDGER}")]),
+            git(d, &["rev-parse", &format!("{incoming}:{LEDGER}")])
+        );
+        let out = Command::new("git")
+            .args(["merge", "--no-edit", &incoming])
+            .current_dir(d)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if unbound_structure {
+            assert!(
+                !out.status.success() && stderr.contains("identical journals"),
+                "{out:?}"
+            );
+            assert_eq!(git(d, &["rev-parse", "HEAD"]), ours);
+            assert_eq!(
+                fs::read_to_string(d.join(".git/refused-intact"))
+                    .unwrap()
+                    .trim(),
+                "sdh"
+            );
+        } else {
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(
+                fs::read_to_string(d.join(PATH)).unwrap(),
+                base.replace("| base |", "| left |")
+                    .replace("| first |", "| right |")
+            );
+            assert_eq!(
+                git(d, &["rev-parse", &format!("HEAD:{LEDGER}")]),
+                git(d, &["rev-parse", &format!("{ours}:{LEDGER}")])
+            );
+        }
+    }
+}
+
+#[test]
 fn legacy_three_way_prose_deletion_with_independent_row_edit() {
     let f = Fork::new(false);
     let d = f.dir.path();

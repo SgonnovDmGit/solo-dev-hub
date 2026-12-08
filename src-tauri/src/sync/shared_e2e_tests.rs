@@ -571,6 +571,312 @@ fn merge_installs_the_clocked_tree_when_the_remote_bytes_equal_base() {
     assert!(g(d, &["status", "--porcelain"]).is_empty());
 }
 
+fn check_parked_todo_transport(dirty_private: bool) {
+    use crate::git_sync::{
+        commit_files_onto_rev, push_refs_checked, FileChange, FileContent, PushOutcome,
+    };
+    use crate::sync::autocommit::{SDH_COMMIT_EMAIL, SDH_COMMIT_NAME};
+    use crate::sync::edit_clocks::{ledger_path, ClockLedger, PROTOCOL_PATH};
+
+    const REL: &str = "docs/todo.md";
+    let mut w = World::new();
+    w.auto_activate = false;
+    let fx = &w.fx;
+    let owner = &fx.main_dir;
+    let writer = &fx.helper_dir;
+    w.owner_shares();
+    write(
+        owner,
+        ".sdh/requests/helper.json",
+        r#"{"login":"helper","branch":"helper-dev"}"#,
+    );
+    approve_join_request(&fx.main_db, Some(&gb()), fx.main_repo, "helper").unwrap();
+    w.sync_helper();
+    w.sync_owner();
+    g(writer, &["config", "user.name", "Participant"]);
+    let start = chrono::Utc::now().timestamp();
+    let task = task_line("T-500019", "Постоянный журнал локальных операций", "open");
+    let media = task_line("T-000013", "Локальные медиа-инструменты", "open");
+    let media_goal = "Цель к 1.0 по владельцу: локальные медиа-инструменты.\n\n";
+    let old_slot =
+        "## v0.6.0 — агентский кодинг, часть 3: терминал и оболочки (владелец 2026-11-23)\n\n";
+    let new_slot =
+        "## v0.7.0 — агент: журнал операций и фоновые процессы (владелец 2026-12-02)\n\n";
+    let goal = "## v1.0.0 — базовый AI-кодинг и генерация медиа (цель владельца 2026-11-04)\n\n";
+    let old_note = "Слот релиза перенесён.\n\n";
+    let original = format!("# Todo\n\n{old_slot}{old_note}{task}\n{new_slot}{goal}");
+    let media_edit = format!("{original}{media_goal}{media}");
+    let moved = media_edit
+        .replace(&format!("{old_slot}{old_note}{task}\n"), old_slot)
+        .replace(new_slot, &format!("{new_slot}{task}\n"));
+    let manual = |dir: &Path, text: &str, message: &str, offset| {
+        write(dir, REL, text);
+        g(dir, &["add", "-f", REL]);
+        let date = format!("--date=@{} +0000", start + offset);
+        g(dir, &["commit", "-qm", message, &date, "--", REL]);
+        g(dir, &["rev-parse", "HEAD"])
+    };
+    let join_published_helper = |dir: &Path| {
+        g(
+            dir,
+            &[
+                "merge",
+                "-q",
+                "-s",
+                "ours",
+                "--no-edit",
+                "origin/helper-dev",
+            ],
+        );
+    };
+    g(owner, &["fetch", "-q", "origin"]);
+    join_published_helper(owner);
+    manual(owner, &original, "establish original slots", 1);
+    g(owner, &["push", "-q", "origin", "dev"]);
+    assert!(
+        activate_chronology(&fx.main_db, &gb(), fx.main_repo)
+            .unwrap()
+            .pushed
+    );
+    g(owner, &["pull", "-q", "--ff-only", "origin", "dev"]);
+    let base = g(owner, &["rev-parse", "HEAD"]);
+    assert!(fx.remote_file("dev", PROTOCOL_PATH).is_some());
+    let clock = ledger_path(REL);
+    let service = |dir: &Path, parent: &str, text: &str| {
+        commit_files_onto_rev(
+            &gb(),
+            dir,
+            parent,
+            &[FileChange {
+                rel_path: REL.into(),
+                content: Some(FileContent::Bytes(text.as_bytes().into())),
+            }],
+            "chore(sdh-sync): sync shared files\n\nSDH-Participant: helper",
+            SDH_COMMIT_NAME,
+            SDH_COMMIT_EMAIL,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let parked_text = original
+        .replace(old_note, "")
+        .replace(new_slot, &format!("{new_slot}{old_note}"));
+    let parked = service(owner, &base, &parked_text);
+    let media_parent = manual(
+        owner,
+        &media_edit,
+        "add independent local media goal and task",
+        2,
+    );
+    g(owner, &["push", "-q", "origin", "dev"]);
+    let detached_text = parked_text.replace(goal, &format!("{goal}{media_goal}{media}"));
+    let detached = service(owner, &media_parent, &detached_text);
+    assert_eq!(g(owner, &["show", "-s", "--format=%P", &parked]), base);
+    assert_eq!(
+        g(owner, &["show", "-s", "--format=%P", &detached]),
+        media_parent
+    );
+    assert_eq!(
+        g(owner, &["rev-parse", &format!("{parked}:{clock}")]),
+        g(owner, &["rev-parse", &format!("{detached}:{clock}")]),
+        "the two service trees carry the exact same journal blob"
+    );
+    assert_eq!(
+        g(owner, &["diff", "--name-only", &base, &media_parent]),
+        REL
+    );
+    assert_eq!(g(owner, &["diff", "--name-only", &parked, &detached]), REL);
+    g(owner, &["switch", "-q", "-C", "dev", &parked]);
+    let push = push_refs_checked(
+        &gb(),
+        owner,
+        "origin",
+        &[(&detached, "dev", Some(&media_parent))],
+    )
+    .unwrap();
+    assert!(matches!(push.as_slice(), [(_, PushOutcome::Pushed)]));
+    assert_eq!(g(owner, &["rev-parse", "HEAD"]), parked);
+    assert_eq!(fx.remote_rev("dev").as_deref(), Some(detached.as_str()));
+    assert!(!g_may_fail(&fx.origin, &["cat-file", "-e", &parked])
+        .status
+        .success());
+    let raw = Command::new("git")
+        .current_dir(owner)
+        .args(["merge-tree", "--write-tree", "HEAD", &detached])
+        .output()
+        .unwrap();
+    assert!(
+        !raw.status.success()
+            && String::from_utf8_lossy(&raw.stderr).contains("identical journals"),
+        "{raw:?}"
+    );
+    g(writer, &["fetch", "-q", "origin"]);
+    g(writer, &["switch", "-q", "--detach", &media_parent]);
+    join_published_helper(writer);
+    g(writer, &["switch", "-q", "-C", "helper-dev"]);
+    assert_eq!(g(writer, &["show", "HEAD:docs/todo.md"]), media_edit.trim());
+    let newer = manual(writer, &moved, "move journal task into v0.7.0", 3);
+    g(writer, &["push", "-q", "origin", "helper-dev"]);
+    // The owner kept the local sync tip while only the detached result was
+    // published. Exercise both the current and the non-current recipients.
+    g(owner, &["update-ref", "refs/heads/helper-dev", &parked]);
+    let private = dirty_private.then(|| {
+        write(owner, "private.rs", "local commit\n");
+        g(owner, &["add", "private.rs"]);
+        g(owner, &["commit", "-qm", "unrelated private commit"]);
+        let tip = g(owner, &["rev-parse", "HEAD"]);
+        write(owner, "private.rs", "staged local WIP\n");
+        g(owner, &["add", "private.rs"]);
+        write(owner, "private.rs", "unstaged local WIP\n");
+        tip
+    });
+    let published = [("dev", &detached), ("helper-dev", &newer)];
+    let first = w.sync_owner();
+    for (branch, parent) in published {
+        assert_eq!(fx.remote_rev(&format!("{branch}^")).as_ref(), Some(parent));
+        let revision = format!("--source=refs/remotes/origin/{branch}");
+        assert_eq!(
+            g(
+                owner,
+                &["check-attr", &revision, "merge", "--", REL, &clock]
+            ),
+            format!("{REL}: merge: sdh\n{clock}: merge: sdhclocks"),
+        );
+        let text = fx.remote_file(branch, REL).unwrap();
+        assert!(
+            text.contains(&format!("{new_slot}{task}")),
+            "{branch}: {text}; {:?}",
+            first.errors
+        );
+        assert!(!text.contains(old_note.trim()), "{branch}: {text}");
+        assert!(
+            text.contains(media_goal) && text.contains(&media),
+            "{branch}: {text}"
+        );
+        let ledger = fx.remote_file(branch, &clock).unwrap();
+        let ledger = ClockLedger::parse_at(ledger.as_bytes(), &clock).unwrap();
+        assert_eq!(ledger.get("r:T-000013").unwrap().t, start + 2);
+        assert_eq!(ledger.get("r:T-500019.s").unwrap().t, start + 3);
+    }
+    let repaired = w.origin_refs();
+    let mut local_tips = None;
+    for _ in 0..2 {
+        let next = w.sync_owner();
+        assert!(!g_may_fail(&fx.origin, &["cat-file", "-e", &parked])
+            .status
+            .success());
+        for branch in ["dev", "helper-dev"] {
+            let name = format!("refs/heads/{branch}");
+            let after = fx.remote_rev(branch).unwrap();
+            let before = &repaired[&name];
+            assert_eq!(
+                &after,
+                before,
+                "{branch}: {:?}; commits: {}; changed: {}",
+                next.errors,
+                g(
+                    &fx.origin,
+                    &["log", "--format=%s %p", &format!("{before}..{after}")]
+                ),
+                g(&fx.origin, &["diff", "--name-status", before, &after])
+            );
+            let check = |p: &str| {
+                assert_eq!(
+                    g(owner, &["rev-parse", &format!("{branch}:{p}")]),
+                    g(&fx.origin, &["rev-parse", &format!("{branch}:{p}")]),
+                    "local {branch}:{p} must converge: {:?}",
+                    next.errors
+                );
+            };
+            if branch == "dev" && dirty_private {
+                let private = private.as_deref().unwrap();
+                assert_eq!(g(owner, &["rev-parse", "HEAD"]), private);
+                assert_eq!(g(owner, &["show", ":private.rs"]), "staged local WIP");
+                assert_eq!(
+                    fs::read_to_string(owner.join("private.rs")).unwrap(),
+                    "unstaged local WIP\n"
+                );
+                assert!(!g_may_fail(&fx.origin, &["cat-file", "-e", private])
+                    .status
+                    .success());
+            } else {
+                check(REL);
+                check(&clock);
+                assert_eq!(g(owner, &["rev-parse", &format!("{branch}^2")]), after);
+            }
+        }
+        let refs = g(owner, &["show-ref", "--heads"]);
+        if let Some(before) = &local_tips {
+            assert_eq!(&refs, before, "repeated sync changed an adopted local ref");
+        }
+        local_tips = Some(refs);
+        g(writer, &["pull", "-q", "--ff-only", "origin", "helper-dev"]);
+        assert_eq!(
+            g(writer, &["rev-parse", "HEAD"]),
+            repaired["refs/heads/helper-dev"]
+        );
+    }
+    g(
+        &fx.origin,
+        &["merge-base", "--is-ancestor", &newer, "helper-dev"],
+    );
+    if !dirty_private {
+        let local_join = g(owner, &["rev-parse", "HEAD"]);
+        let text = fs::read_to_string(owner.join(REL)).unwrap();
+        let edited = text.replace(
+            "Локальные медиа-инструменты |",
+            "Локальные медиа-инструменты: монтаж |",
+        );
+        assert_ne!(edited, text);
+        write(owner, REL, &edited);
+        let pass = w.sync_owner();
+        let local_edit = g(owner, &["rev-parse", "HEAD"]);
+        let published = fx.remote_rev("dev").unwrap();
+        assert_eq!(
+            g(owner, &["rev-parse", "HEAD^"]),
+            local_join,
+            "{:?}",
+            pass.errors
+        );
+        assert_ne!(local_edit, published);
+        assert!(fx
+            .remote_file("dev", REL)
+            .unwrap()
+            .contains("инструменты: монтаж"));
+        assert!(
+            !g_may_fail(&fx.origin, &["cat-file", "-e", &parked])
+                .status
+                .success(),
+            "publishing fresh SDH edit {local_edit} leaked parked ancestor {parked} at {published}"
+        );
+        assert_eq!(fx.remote_rev("dev^").unwrap(), repaired["refs/heads/dev"]);
+        assert_eq!(
+            fx.remote_file("dev", &clock).unwrap(),
+            g(owner, &["show", &format!("{local_edit}:{clock}")])
+        );
+        let live = w.origin_refs();
+        w.sync_owner();
+        assert_eq!(w.origin_refs(), live);
+        g(owner, &["merge-base", "--is-ancestor", &local_edit, "HEAD"]);
+        let local_tips = g(owner, &["show-ref", "--heads"]);
+        w.sync_owner();
+        assert_eq!(w.origin_refs(), live);
+        assert_eq!(g(owner, &["show-ref", "--heads"]), local_tips);
+    }
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn parked_todo_transport_does_not_undo_a_newer_release_slot() {
+    check_parked_todo_transport(false);
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn parked_todo_transport_keeps_dirty_index_and_private_history_local() {
+    check_parked_todo_transport(true);
+}
+
 struct World {
     fx: TwoInstalls,
     auto_activate: bool,
