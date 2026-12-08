@@ -56,6 +56,7 @@ use crate::models::{
 use crate::sync::autocommit::{
     CROSS_REPO_DIRS, MANAGED_ROOT_FILES, SDH_COMMIT_EMAIL, SDH_COMMIT_NAME,
 };
+use crate::sync::edit_clocks;
 use crate::sync::edit_clocks::{
     COMPACT_CHRONOLOGY_VERSION, PROTOCOL_PATH, RECOVERED_CHRONOLOGY_VERSION,
 };
@@ -1394,6 +1395,7 @@ fn stamp_worktree(
         false,
         None,
         BTreeSet::new(),
+        &super::local_req_closure::DeletionFences::default(),
         diagnostics,
     )
 }
@@ -1405,6 +1407,7 @@ fn stamp_worktree_with_layout(
     migrate: bool,
     recovered_marker: Option<&str>,
     mut held: BTreeSet<String>,
+    req_fences: &super::local_req_closure::DeletionFences,
     diagnostics: &mut Vec<String>,
 ) -> Result<BTreeSet<String>, String> {
     use crate::sync::edit_clocks::{
@@ -1412,6 +1415,32 @@ fn stamp_worktree_with_layout(
         read_worktree_file, ClockLedger, CLOCKS_DIR, COMPACT_FORMAT_VERSION, MAX_BYTES,
     };
     let reserved = held.clone();
+    let mut req_paths = BTreeSet::new();
+    for path in req_fences.paths() {
+        for bound in
+            std::iter::once(path.clone()).chain(super::local_req_closure::body_for_copy(path))
+        {
+            req_paths.extend(edit_clocks::ledger_locations(&bound));
+            req_paths.insert(bound);
+        }
+    }
+    let req_paths: Vec<_> = req_paths.into_iter().collect();
+    let staged = super::local_req_closure::staged(git, root, &req_paths)?;
+    let staged_change = |p: &str| {
+        staged.contains(p) || edit_clocks::ledger_locations(p).any(|l| staged.contains(&l))
+    };
+    for path in req_fences.paths() {
+        let locations: Vec<_> = crate::sync::edit_clocks::ledger_locations(path).collect();
+        if staged_change(path)
+            || super::local_req_closure::body_for_copy(path)
+                .as_deref()
+                .is_some_and(staged_change)
+        {
+            diagnostics.push(format!("{path}: preserve staged REQ content and clocks"));
+            held.insert(path.clone());
+            held.extend(locations);
+        }
+    }
     let mut dirty = shared_dirty_paths(git, root, pathspec)?;
     dirty.retain(|(path, _)| !held.contains(path));
     if dirty.is_empty() {
@@ -1597,11 +1626,31 @@ fn stamp_worktree_with_layout(
                 let new = std::str::from_utf8(&new).map_err(|e| format!("{rel}: {e}"))?;
                 crate::sync::clock_stamp::stamp_file_delta(kind, old, new, &mut edits, now, &src);
             } else {
+                let edit_time = if new.is_none() && old.is_some() && req_fences.contains(&rel) {
+                    let prior = parent.as_ref().and_then(|l| l.get(edit_clocks::FILE_KEY));
+                    let body = super::local_req_closure::body_for_copy(&rel)
+                        .ok_or("invalid pending REQ path")?;
+                    let body_ledger = if body == rel {
+                        None
+                    } else {
+                        pinned_mirror_file(git, root, &head, &body)?.1
+                    };
+                    let body_clock = if body == rel {
+                        prior
+                    } else {
+                        body_ledger
+                            .as_ref()
+                            .and_then(|l| l.get(edit_clocks::FILE_KEY))
+                    };
+                    req_fences.for_path(&rel, prior, body_clock)?.unwrap_or(now)
+                } else {
+                    now
+                };
                 crate::sync::clock_stamp::stamp_whole_file_change(
                     old.as_deref(),
                     new.as_deref(),
                     &mut edits,
-                    now,
+                    edit_time,
                     &src,
                 );
             }
@@ -2951,6 +3000,136 @@ fn pinned_mirror_file(
         Some(_) => return Err(format!("{rel}: not a regular shared document")),
     };
     Ok((oid, ledger))
+}
+
+/// Read the REQ closure fence from the same verified chronology as ordinary
+/// shared sync. A worktree or an arbitrary ref is not enrollment evidence.
+pub(super) struct ReqClosureSnapshot {
+    pub git: GitBinary,
+    pub root: PathBuf,
+    pub head: String,
+    pub tips: BTreeMap<String, String>,
+    pub own_checkout: bool,
+}
+
+impl ReqClosureSnapshot {
+    pub(super) fn file_clock(
+        &self,
+        tip: &str,
+        path: &str,
+    ) -> Result<Option<crate::sync::edit_clocks::ClockEntry>, String> {
+        let (_, ledger) = pinned_mirror_file(&self.git, &self.root, tip, path)?;
+        Ok(ledger.and_then(|ledger| ledger.get(edit_clocks::FILE_KEY).cloned()))
+    }
+}
+
+pub(super) fn req_closure_snapshot(
+    db: &AppDb,
+    repo: &Repository,
+    root: &Path,
+    files: &[String],
+) -> Result<ReqClosureSnapshot, String> {
+    let git = crate::git_ops::cached_git().ok_or("cannot check REQ closure: git unavailable")?;
+    if !repo_ready(&git, root) {
+        return Err("Git operation in progress; REQ closure deferred".into());
+    }
+    let head = git_sync::rev_parse(&git, root, "HEAD")?.ok_or("missing HEAD")?;
+    let published = maintenance::require_published_at(db, &git, repo, root, &head)?;
+    let tips = maintenance::pin_enrolled(&git, root, &published.structure)?;
+    if !tips.values().eq(published.heads.iter()) {
+        return Err("enrolled refs moved during REQ closure proof".into());
+    }
+    require_enrolled_checkout(&git, root, &published.structure)?;
+    verify_recovered_input_with_proofs(
+        &git,
+        root,
+        &head,
+        &published.marker,
+        files.to_vec(),
+        &published.structure,
+        &published.origin,
+        &published.heads,
+    )?;
+    for tip in published.heads.iter().collect::<BTreeSet<_>>() {
+        if tip != &head {
+            verify_recovered_input_with_proofs(
+                &git,
+                root,
+                tip,
+                &published.marker,
+                files.to_vec(),
+                &published.structure,
+                &published.origin,
+                &published.heads,
+            )?;
+        }
+    }
+    let branch = current_branch(&git, root)?.ok_or("checkout is detached")?;
+    let own_checkout = db.github_login().is_some_and(|login| {
+        (ss::logins_equal(&login, &published.structure.main.login)
+            && same_branch(&branch, &published.structure.main.dev_branch))
+            || published
+                .structure
+                .participants
+                .iter()
+                .any(|p| ss::logins_equal(&login, &p.login) && same_branch(&branch, &p.branch))
+    });
+    Ok(ReqClosureSnapshot {
+        git,
+        root: root.to_path_buf(),
+        head,
+        tips,
+        own_checkout,
+    })
+}
+
+pub(super) fn verify_req_sender_checkout(
+    git: &GitBinary,
+    root: &Path,
+    repo: &Repository,
+) -> Result<(), String> {
+    if let Some(slug) = repo.github_name.as_deref() {
+        maintenance::verify_bound_origin(git, root, slug)?;
+    }
+    if !repo_ready(git, root) || current_branch(git, root)?.is_none() {
+        return Err("sender checkout is detached or has an operation in progress".into());
+    }
+    Ok(())
+}
+
+/// A committed marker must be a direct, manual addition in the sender tree.
+/// A merge result, a service-authored copy, a marker across an intervening
+/// body edit, or an index/worktree-only marker does not constitute intent.
+pub(super) fn authored_req_marker(
+    git: &GitBinary,
+    root: &Path,
+    head: &str,
+    body: &str,
+    marker: &str,
+) -> Result<Option<(i64, String)>, String> {
+    let body_revision = git_sync::blob_sha_at(git, root, head, body)?;
+    let marker_revision = git_sync::blob_sha_at(git, root, head, marker)?;
+    if body_revision.is_none() || marker_revision.is_none() {
+        return Ok(None);
+    }
+    let history = edit_history::scan_first_parent(git, root, head, &[body.into(), marker.into()])?;
+    for c in history.into_iter().rev() {
+        if let Some(change) = c.changes.get(marker) {
+            return Ok((!c.is_service_author()
+                && c.parents.len() <= 1
+                && change.before.is_none()
+                && change.after.as_ref().is_some_and(|b| {
+                    matches!(b.mode.as_str(), "100644" | "100755")
+                        && marker_revision.as_ref() == Some(&b.oid)
+                })
+                && git_sync::blob_sha_at(git, root, &c.oid, body)? == body_revision)
+                .then_some((c.author_time, c.oid)));
+        }
+        if c.changes.contains_key(body) {
+            return Ok(None);
+        }
+    }
+    Ok(None)
 }
 
 fn verify_clean_import_inputs(
@@ -9569,6 +9748,13 @@ fn phase_b_repo(db: &AppDb, git: &GitBinary, pass: &mut RepoPass) {
                 crate::sync::edit_clocks::ledger_path(BUGS_REL),
             ]);
         }
+        let req_fences = match super::local_req_closure::deletion_fences(db, &pass.repo) {
+            Ok(fences) => fences,
+            Err(e) => {
+                report_clock_diags(pass, vec![e]);
+                return;
+            }
+        };
         match stamp_worktree_with_layout(
             git,
             &root,
@@ -9576,6 +9762,7 @@ fn phase_b_repo(db: &AppDb, git: &GitBinary, pass: &mut RepoPass) {
             migrate_clocks,
             marker,
             held_clocks,
+            &req_fences,
             &mut diags,
         ) {
             Ok(held) => held_clocks = held,
@@ -10006,6 +10193,13 @@ fn push_recipients(
     migrate_clocks: bool,
 ) {
     let root = pass.root.clone();
+    let req_fences = match super::local_req_closure::deletion_fences(db, &pass.repo) {
+        Ok(fences) => fences,
+        Err(e) => {
+            report_clock_diags(pass, vec![e]);
+            return;
+        }
+    };
     let mut onto_remote: Vec<(String, String)> = Vec::new();
     let mut fetched_tips = HashMap::new();
     let authority = if pass.role == Some(Role::Main) && pass.owner_protocol.is_some() {
@@ -10088,7 +10282,9 @@ fn push_recipients(
                     None,
                 ) {
                     Ok(Some(sha)) => onto_remote.push((b.clone(), sha)),
-                    Ok(None) if pass.owner_protocol.is_some() => {
+                    Ok(None)
+                        if pass.owner_protocol.is_some() || req_fences.paths().next().is_some() =>
+                    {
                         onto_remote.push((b.clone(), remote.to_owned()))
                     }
                     Ok(None) => {}
@@ -10274,6 +10470,20 @@ fn push_recipients(
             });
         }
     }
+    if req_fences.paths().next().is_some() {
+        for (branch, tip) in &mut onto_remote {
+            match project_pending_req_deletions(db, git, pass, tip, &req_fences, held_clocks) {
+                Ok(Some(candidate)) => *tip = candidate,
+                Ok(None) => {}
+                Err(e) => {
+                    let issue = repo_issue(Code::SharedClockDegraded, &pass.repo)
+                        .target(branch.as_str())
+                        .detail(e);
+                    pass.issue(issue);
+                }
+            }
+        }
+    }
     if onto_remote.is_empty() {
         return;
     }
@@ -10311,6 +10521,138 @@ fn push_recipients(
             }
         }
     }
+}
+
+/// A legacy/unified copy can exist only on another branch. Absence in
+/// the checkout is not intent and produces no ordinary worktree delta.
+/// Project the persisted close onto an *already checked* push candidate,
+/// only against the old, bound value. A direct paired delta uses that
+/// candidate as its stamp parent so it remains verifiable after restart.
+fn project_pending_req_deletions(
+    db: &AppDb,
+    git: &GitBinary,
+    pass: &RepoPass,
+    candidate: &str,
+    fences: &super::local_req_closure::DeletionFences,
+    held: &BTreeSet<String>,
+) -> Result<Option<String>, String> {
+    use crate::sync::edit_clocks::{compact_ledger_path, encoded_ledger_path, ledger_path};
+    let mut files = BTreeSet::new();
+    for path in fences.paths() {
+        let Some(body) = super::local_req_closure::body_for_copy(path) else {
+            continue;
+        };
+        if held.contains(path) || held.contains(&body) {
+            continue;
+        }
+        // Never use this detached path to bypass a dirty/staged checkout
+        // fence or to overwrite a local reopening of the same exchange.
+        edit_clocks::check_clock_parents(&pass.root, path)?;
+        if edit_clocks::read_worktree_file(&pass.root, path, Some(edit_clocks::MAX_BYTES))?
+            .is_some()
+            || edit_clocks::read_worktree_file(&pass.root, &body, Some(edit_clocks::MAX_BYTES))?
+                .is_some()
+        {
+            continue;
+        }
+        if git_sync::blob_sha_at(git, &pass.root, candidate, path)?.is_some() {
+            files.insert(path.clone());
+        }
+    }
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let published = maintenance::require_published_at(db, git, &pass.repo, &pass.root, candidate)?;
+    let scope = files
+        .iter()
+        .cloned()
+        .chain(
+            files
+                .iter()
+                .filter_map(|p| super::local_req_closure::body_for_copy(p)),
+        )
+        .collect::<BTreeSet<_>>();
+    verify_recovered_input_with_proofs(
+        git,
+        &pass.root,
+        candidate,
+        &published.marker,
+        scope.into_iter().collect(),
+        &published.structure,
+        &published.origin,
+        &published.heads,
+    )?;
+    let compact = published.origin.compact();
+    let mut changes = Vec::new();
+    for path in files {
+        let (blob, ledger) = pinned_mirror_file(git, &pass.root, candidate, &path)?;
+        let (Some(_), Some(mut ledger)) = (blob, ledger) else {
+            continue;
+        };
+        let body = super::local_req_closure::body_for_copy(&path).expect("validated REQ path");
+        let body_ledger = if body == path {
+            None
+        } else {
+            pinned_mirror_file(git, &pass.root, candidate, &body)?.1
+        };
+        let prior = ledger.get(edit_clocks::FILE_KEY);
+        let body_clock = if body == path {
+            prior
+        } else {
+            body_ledger
+                .as_ref()
+                .and_then(|l| l.get(edit_clocks::FILE_KEY))
+        };
+        let Ok(Some(t)) = fences.for_path(&path, prior, body_clock) else {
+            continue;
+        };
+        let mut src = stamp_src_marker(candidate, &path);
+        src.insert(1, '2');
+        ledger.stamp(
+            edit_clocks::FILE_KEY,
+            edit_clocks::ClockEntry {
+                t,
+                src,
+                h: String::new(),
+                del: true,
+            },
+        );
+        let clock = if compact {
+            compact_ledger_path(&path)?
+        } else if let Some(encoded) = encoded_ledger_path(&path).filter(|p| {
+            git_sync::blob_sha_at(git, &pass.root, candidate, p)
+                .ok()
+                .flatten()
+                .is_some()
+        }) {
+            encoded
+        } else {
+            ledger_path(&path)
+        };
+        changes.push(FileChange {
+            rel_path: path.into(),
+            content: None,
+        });
+        changes.push(FileChange {
+            rel_path: clock.into(),
+            content: Some(edit_history::committed_bytes(
+                git,
+                &pass.root,
+                ledger.serialize()?.into_bytes(),
+                "100644",
+            )?),
+        });
+    }
+    let (subject, body) = commit_message(&pass.login);
+    git_sync::commit_files_onto_rev(
+        git,
+        &pass.root,
+        candidate,
+        &changes,
+        &format!("{subject}\n\n{body}"),
+        SDH_COMMIT_NAME,
+        SDH_COMMIT_EMAIL,
+    )
 }
 
 /// T-000256/T-000257: the shared paths of `local` republished as a sync
@@ -15351,6 +15693,7 @@ mod tests {
                 true,
                 Some(&marker),
                 BTreeSet::new(),
+                &super::super::local_req_closure::DeletionFences::default(),
                 &mut diagnostics,
             )
             .unwrap();

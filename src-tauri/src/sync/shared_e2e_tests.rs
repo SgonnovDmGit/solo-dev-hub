@@ -1381,6 +1381,238 @@ fn automatic_activation_retries_verified_residue_without_publishing_it() {
 
 #[test]
 #[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn req_close_survives_a_rejected_shared_publication_and_keeps_other_lanes() {
+    use crate::sync::edit_clocks::{ledger_locations, ClockEntry, ClockLedger, FILE_KEY};
+
+    let mut w = World::new();
+    w.auto_activate = false;
+    let fx = &w.fx;
+    let root = &fx.main_dir;
+    let sender_root = tempfile::tempdir().unwrap();
+    let sender = sender_root.path();
+    let body = "REQ-141_exact.md";
+    let response = "REQ-141_exact.response.md";
+    let marker = "REQ-141_exact.impl.md";
+    let unified = "docs/InOutBox/inbox/client";
+    let legacy = "docs/client-requirements/client";
+    let sender_out = "docs/InOutBox/outbox/api";
+    let sender_legacy = "docs/backend-requirements";
+    let copies: Vec<_> = [unified, legacy]
+        .into_iter()
+        .flat_map(|dir| [body, response, marker].map(move |f| format!("{dir}/{f}")))
+        .collect();
+    let act = |dir: &Path, name: &str, bytes: &str| write(dir, name, bytes);
+    for (index, path) in copies.iter().enumerate() {
+        act(
+            root,
+            path,
+            ["original sender revision\n", "approved\n", ""][index % 3],
+        );
+    }
+    let neighbors = [
+        (
+            "docs/InOutBox/inbox/unrelated/REQ-141_exact.md",
+            "different sender\n",
+        ),
+        (
+            "docs/InOutBox/inbox/unrelated/REQ-141_exact.response.md",
+            "other reply\n",
+        ),
+        (
+            "docs/InOutBox/inbox/unrelated/REQ-141_exact.impl.md",
+            "other marker\n",
+        ),
+        ("docs/InOutBox/inbox/client/NOTE-142_keep.md", "note\n"),
+        (
+            "docs/InOutBox/inbox/client/HANDOFF-143_keep.md",
+            "handoff\n",
+        ),
+        ("docs/InOutBox/pact/client/PACT-144_keep.md", "pact\n"),
+        (
+            "docs/InOutBox/inbox/client/ANNOUNCE-145_keep.md",
+            "announce\n",
+        ),
+        ("docs/InOutBox/registry/client.md", "registry\n"),
+        (
+            "docs/client-requirements/client/registry.md",
+            "legacy registry\n",
+        ),
+    ];
+    for (path, data) in neighbors {
+        act(root, path, data);
+    }
+    g(root, &["add", "-f", unified, legacy, "docs/InOutBox"]);
+    g(root, &["commit", "-qm", "receipts and stale mirrors"]);
+    g(root, &["push", "-q", "origin", "dev"]);
+    w.join();
+    assert!(
+        fixture_activate_chronology(&fx.main_db, &gb(), fx.main_repo)
+            .unwrap()
+            .pushed
+    );
+    w.sync_owner();
+    let independent = [
+        (format!("{unified}/{body}"), "independent revision\n"),
+        (format!("{unified}/{response}"), "independent answer\n"),
+        (format!("{unified}/{marker}"), "independent marker\n"),
+    ];
+    let helper = &fx.helper_dir;
+    g(helper, &["pull", "-q", "--ff-only", "origin", "helper-dev"]);
+    for (path, data) in &independent {
+        act(helper, path, data);
+    }
+    let independent_paths: Vec<_> = independent.iter().map(|(path, _)| path.as_str()).collect();
+    let mut commit = vec!["commit", "-qm", "author independent REQ revision", "--"];
+    commit.extend(&independent_paths);
+    g(helper, &commit);
+    g(helper, &["push", "-q", "origin", "helper-dev"]);
+    w.sync_owner(); // let ordinary chronology prove the independent author delta
+    let clock_at = |branch: &str, path: &str| -> Option<ClockEntry> {
+        ledger_locations(path)
+            .filter_map(|p| {
+                fx.remote_file(branch, &p)
+                    .map(|content| ClockLedger::parse_at(content.as_bytes(), &p).unwrap())
+            })
+            .reduce(|a, b| a.merge(&b))
+            .and_then(|l| l.get(FILE_KEY).cloned())
+    };
+    let independent_clock = clock_at("helper-dev", &independent[0].0).unwrap();
+    assert!(!independent_clock.del);
+    g(sender, &["init", "-qb", "own"]);
+    configure(sender);
+    act(
+        sender,
+        &format!("{sender_out}/{body}"),
+        "original sender revision\n",
+    );
+    act(sender, &format!("{sender_out}/{response}"), "approved\n");
+    act(sender, &format!("{sender_out}/{marker}"), "");
+    act(
+        sender,
+        &format!("{sender_legacy}/{body}"),
+        "original sender revision\n",
+    );
+    act(sender, &format!("{sender_legacy}/{response}"), "approved\n");
+    g(sender, &["add", "-f", "."]);
+    g(
+        sender,
+        &[
+            "commit",
+            "-qm",
+            "sender explicitly closes its exact request",
+        ],
+    );
+    let sender_time = g(sender, &["show", "-s", "--format=%at", "HEAD"])
+        .parse::<i64>()
+        .unwrap();
+    assert!(
+        independent_clock.t <= sender_time,
+        "the other revision must predate the effective close stamp"
+    );
+    let client = fx
+        .main_db
+        .upsert_repository("Owner/client", None, None, None, None, None)
+        .map(|r| fx.main_db.bump_repo_id(r.id))
+        .unwrap();
+    fx.main_db
+        .set_repo_local_path(client, sender.to_str())
+        .unwrap();
+    fx.main_db
+        .assign_repository(client, Some(fx.project_id), Some("client"))
+        .unwrap();
+    act(root, "staged-unrelated.txt", "keep\n");
+    g(root, &["add", "staged-unrelated.txt"]);
+
+    let deny = fx.origin.join("hooks/pre-receive");
+    fs::write(&deny, "#!/bin/sh\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&deny, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let before = fx.remote_rev("dev");
+    let closed = w.sync_owner();
+    assert!(
+        closed.auto_closed.iter().any(|n| n == body),
+        "{:?}",
+        closed.errors
+    );
+    assert!(!sender.join(sender_out).join(marker).exists());
+    for dir in [sender_out, sender_legacy] {
+        for file in [body, response] {
+            assert!(
+                !sender.join(dir).join(file).exists(),
+                "{dir}/{file} must be pruned as an exact duplicate"
+            );
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(root.join(unified).join(body))
+            .ok()
+            .as_deref(),
+        Some(independent[0].1),
+        "closing the original revision must not touch the genuine branch edit"
+    );
+    assert_eq!(
+        fx.remote_rev("dev"),
+        before,
+        "receive hook rejected publication"
+    );
+    assert_eq!(
+        g(root, &["diff", "--cached", "--name-only"]),
+        "staged-unrelated.txt"
+    );
+
+    fs::remove_file(&deny).unwrap();
+    for _ in 0..2 {
+        w.sync_owner();
+        w.sync_helper();
+    }
+    let receipt_key = format!("req-close/v1/{client}/{}", fx.main_repo);
+    assert_eq!(
+        fx.main_db.get_setting(&receipt_key).unwrap(),
+        None,
+        "the independent revision must not hold the original receipt open"
+    );
+    for branch in ["dev", "helper-dev"] {
+        for path in &copies {
+            if let Some((_, data)) = independent.iter().find(|(p, _)| p == path) {
+                assert_eq!(
+                    fx.remote_file(branch, path).as_deref().map(str::trim),
+                    Some(data.trim()),
+                    "{branch}:{path} is a separate body revision or its companion",
+                );
+                continue;
+            }
+            assert_eq!(fx.remote_file(branch, path), None, "{branch}:{path}");
+            assert!(
+                clock_at(branch, path).is_some_and(|e| e.del),
+                "{branch}:{path} needs a tombstone"
+            );
+        }
+        for (path, data) in neighbors {
+            assert_eq!(
+                fx.remote_file(branch, path).as_deref().map(str::trim),
+                Some(data.trim()),
+                "{branch}:{path}"
+            );
+        }
+    }
+    let settled = ["dev", "helper-dev"].map(|branch| fx.remote_rev(branch));
+    assert_eq!(
+        clock_at("helper-dev", &independent[0].0),
+        Some(independent_clock)
+    );
+    w.sync_owner();
+    assert_eq!(
+        ["dev", "helper-dev"].map(|branch| fx.remote_rev(branch)),
+        settled,
+        "settled close must not publish repairs on either branch"
+    );
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
 fn owner_accepts_a_later_manual_revert_but_repairs_an_sdh_transport_copy() {
     use crate::git_sync::{commit_files_onto_rev, FileChange, FileContent};
     use crate::sync::autocommit::{SDH_COMMIT_EMAIL, SDH_COMMIT_NAME};

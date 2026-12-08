@@ -2098,6 +2098,27 @@ pub(super) fn scan(
     tips: &BTreeSet<String>,
     paths: &[String],
 ) -> Result<Vec<HistoryCommit>, String> {
+    scan_with_lineage(git, root, tips, paths, false)
+}
+
+/// For attribution of a sender's marker, merge changes themselves can
+/// invalidate the previous body even though merges never author markers.
+pub(super) fn scan_first_parent(
+    git: &GitBinary,
+    root: &Path,
+    tip: &str,
+    paths: &[String],
+) -> Result<Vec<HistoryCommit>, String> {
+    scan_with_lineage(git, root, &BTreeSet::from([tip.to_owned()]), paths, true)
+}
+
+fn scan_with_lineage(
+    git: &GitBinary,
+    root: &Path,
+    tips: &BTreeSet<String>,
+    paths: &[String],
+    first_parent: bool,
+) -> Result<Vec<HistoryCommit>, String> {
     if tips.is_empty() || paths.is_empty() {
         return Ok(Vec::new());
     }
@@ -2117,11 +2138,14 @@ pub(super) fn scan(
         "--no-renames",
         "--no-abbrev",
         "--raw",
-        "--diff-merges=off",
+        if first_parent { "--diff-merges=first-parent" } else { "--diff-merges=off" },
         "-z",
         "--encoding=none",
         "--format=format:%x00%H%x00%P%x00%at%x00%an%x00%ae%x00%s%x00%(trailers:key=SDH-Participant,valueonly,separator=%x2C)%x00",
     ];
+    if first_parent {
+        args.push("--first-parent");
+    }
     if !tips.iter().all(|oid| is_oid(oid)) {
         return Err("shared edit history requires pinned commit IDs".into());
     }

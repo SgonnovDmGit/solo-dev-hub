@@ -166,10 +166,6 @@ fn renames_lookup(what: &str, e: impl std::fmt::Display) -> SyncIssue {
     SyncIssue::lookup(lookup::RENAMES, what).detail(e)
 }
 
-fn auto_close_failed(counterpart: &str, e: impl std::fmt::Display) -> SyncIssue {
-    SyncIssue::new(Code::ReqAutoCloseFailed, counterpart).detail(e)
-}
-
 /// A Case B / Case C migration that failed; `detail` is the path + raw OS error.
 fn migration_issue(subject: &str, detail: impl std::fmt::Display) -> SyncIssue {
     SyncIssue::new(Code::MigrationFailed, subject).detail(detail)
@@ -414,20 +410,20 @@ fn fold_channel(o: sync::PeerChannelOutcome, c: &mut SyncCounters) {
 }
 
 /// The pre-T-000190 REQ copy on the legacy role-named dirs — the fallback a
-/// rolled-back pair migration leaves running for one more pass. Same contract
-/// as before: `.impl.md` auto-close, REQ bodies sender→recipient, responses back.
+/// rolled-back pair migration leaves running for one more pass. Close
+/// authorization already ran before either layout could mirror.
 fn sync_req_pair_legacy(
     sender_dir: &Path,
     recipient_dir: &Path,
     sender_label: &str,
     recipient_label: &str,
+    held: &std::collections::BTreeSet<String>,
     c: &mut SyncCounters,
 ) {
-    match sync::auto_close_impl_pairs(sender_dir, recipient_dir) {
-        Ok(closed) => c.auto_closed.extend(closed),
-        Err(e) => c.push(auto_close_failed(sender_label, e)),
-    }
     for req_file in sync::scan_requirements(sender_dir) {
+        if held.contains(&req_file) {
+            continue;
+        }
         let src = sender_dir.join(&req_file);
         let dst = recipient_dir.join(&req_file);
         match sync::copy_file_if_changed(&src, &dst) {
@@ -437,6 +433,9 @@ fn sync_req_pair_legacy(
         }
     }
     for resp_file in sync::scan_responses(recipient_dir) {
+        if held.contains(&resp_file) {
+            continue;
+        }
         let src = recipient_dir.join(&resp_file);
         let dst = sender_dir.join(&resp_file);
         match sync::copy_file_if_changed(&src, &dst) {
@@ -445,6 +444,19 @@ fn sync_req_pair_legacy(
             Err(e) => c.push(copy_failed(&resp_file, sender_label, e)),
         }
     }
+}
+
+fn close_before_req_migration(
+    db: &AppDb,
+    sender: &Repository,
+    recipient: &Repository,
+    sides: &[(&Path, &Path)],
+    c: &mut SyncCounters,
+) -> std::collections::BTreeSet<String> {
+    let mut out = sync::PeerChannelOutcome::default();
+    let held = sync::local_req_closure::before_mirror(Some(db), sender, recipient, sides, &mut out);
+    fold_channel(out, c);
+    held
 }
 
 /// Forward-slash repo-relative path for git calls (`git log -- <path>`).
@@ -696,11 +708,15 @@ fn sync_client_to_server(
                 sides.push((dir.as_path(), srv_in.as_path()));
             }
             let mut mig_warnings = Vec::new();
-            match sync::migrate_req_pair(&sides, &mut mig_warnings) {
+            let held = close_before_req_migration(db, client, srv, &sides, c);
+            match sync::migrate_local_req_pair(&sides, &mut mig_warnings, &held, true) {
                 Ok(o) => {
                     c.migrated += o.migrated;
                     if o.channel_ready {
-                        fold_channel(sync::sync_peer_pair_ctx(Some(db), client, srv), c);
+                        fold_channel(
+                            sync::sync_peer_pair_after_req_check(Some(db), client, srv, &held),
+                            c,
+                        );
                     } else {
                         // Migration rolled back — the legacy dirs are intact;
                         // keep the REQ channel alive on the old layout this pass.
@@ -709,6 +725,7 @@ fn sync_client_to_server(
                             &srv_client_dir,
                             &client_label,
                             &srv_name,
+                            &held,
                             c,
                         );
                     }
@@ -1022,14 +1039,18 @@ fn sync_server_to_microservice(
             sides.push((dir.as_path(), ms_in.as_path()));
         }
         let mut mig_warnings = Vec::new();
-        match sync::migrate_req_pair(&sides, &mut mig_warnings) {
+        let held = close_before_req_migration(db, srv, &ms_server_repo, &sides, c);
+        match sync::migrate_local_req_pair(&sides, &mut mig_warnings, &held, true) {
             Ok(o) => {
                 c.migrated += o.migrated;
                 if o.channel_ready {
-                    fold_channel(sync::sync_peer_pair_ctx(Some(db), srv, &ms_server_repo), c);
+                    fold_channel(
+                        sync::sync_peer_pair_after_req_check(Some(db), srv, &ms_server_repo, &held),
+                        c,
+                    );
                 } else {
                     let srv_label = srv.display_name();
-                    sync_req_pair_legacy(&srv_ms_dir, &ms_srv_dir, &srv_label, &ms_label, c);
+                    sync_req_pair_legacy(&srv_ms_dir, &ms_srv_dir, &srv_label, &ms_label, &held, c);
                 }
             }
             Err(e) => c.push(migration_issue(&ms_label, e)),
@@ -1249,18 +1270,22 @@ fn sync_microservice_to_parents(
                 let parent_out = sync::outbox_dir(parent_base, &ms_canonical);
                 let ms_in = sync::inbox_dir(ms_base, &parent_canonical);
                 let mut mig_warnings = Vec::new();
-                match sync::migrate_req_pair(
-                    &[
-                        (parent_ms_dir.as_path(), parent_out.as_path()),
-                        (ms_parent_dir.as_path(), ms_in.as_path()),
-                    ],
-                    &mut mig_warnings,
-                ) {
+                let sides = [
+                    (parent_ms_dir.as_path(), parent_out.as_path()),
+                    (ms_parent_dir.as_path(), ms_in.as_path()),
+                ];
+                let held = close_before_req_migration(db, parent_server, ms_server, &sides, c);
+                match sync::migrate_local_req_pair(&sides, &mut mig_warnings, &held, true) {
                     Ok(o) => {
                         c.migrated += o.migrated;
                         if o.channel_ready {
                             fold_channel(
-                                sync::sync_peer_pair_ctx(Some(db), parent_server, ms_server),
+                                sync::sync_peer_pair_after_req_check(
+                                    Some(db),
+                                    parent_server,
+                                    ms_server,
+                                    &held,
+                                ),
                                 c,
                             );
                         } else {
@@ -1270,6 +1295,7 @@ fn sync_microservice_to_parents(
                                 &ms_parent_dir,
                                 &parent_label,
                                 &ms_label,
+                                &held,
                                 c,
                             );
                         }
@@ -1521,11 +1547,15 @@ fn sync_req_pair(db: &AppDb, sender: &Repository, recipient: &Repository, c: &mu
         sides.push((dir.as_path(), recipient_in.as_path()));
     }
     let mut mig_warnings = Vec::new();
-    match sync::migrate_req_pair(&sides, &mut mig_warnings) {
+    let held = close_before_req_migration(db, sender, recipient, &sides, c);
+    match sync::migrate_local_req_pair(&sides, &mut mig_warnings, &held, true) {
         Ok(o) => {
             c.migrated += o.migrated;
             if o.channel_ready {
-                fold_channel(sync::sync_peer_pair_ctx(Some(db), sender, recipient), c);
+                fold_channel(
+                    sync::sync_peer_pair_after_req_check(Some(db), sender, recipient, &held),
+                    c,
+                );
             } else {
                 let sender_label = sender.display_name();
                 let recipient_label = recipient.display_name();
@@ -1534,6 +1564,7 @@ fn sync_req_pair(db: &AppDb, sender: &Repository, recipient: &Repository, c: &mu
                     &recipient_dir,
                     &sender_label,
                     &recipient_label,
+                    &held,
                     c,
                 );
             }
