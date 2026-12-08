@@ -1,0 +1,635 @@
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) const MANIFEST: &str = "binding.json";
+pub(super) const MAX_MANIFEST: u64 = 256 * 1024;
+pub(super) const MAX_MARKDOWN: u64 = 256 * 1024;
+pub(super) const MAX_FILES: usize = 256;
+const MAX_LANE_BYTES: usize = 4 * 1024 * 1024;
+const FORMAT: u32 = 1;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Offer {
+    binding: Binding,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Acknowledgement {
+    binding: Binding,
+    // Opaque consent generation so an already queued acknowledgement cannot
+    // restore a revoked grant. No account metadata or project contents.
+    consent: uuid::Uuid,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    format: u32,
+    state: Wire,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Wire {
+    Sender {
+        offer: Offer,
+        requests: Vec<Sent>,
+    },
+    Recipient {
+        acknowledgement: Acknowledgement,
+        revoked_consents: Vec<uuid::Uuid>,
+        requests: Vec<Received>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sent {
+    name: ReqName,
+    active: Option<Revision>,
+    retired: Vec<Retired>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Retired {
+    body: Revision,
+    // None = superseded, not authorized for REQ teardown.
+    closed_via: Option<CloseVia>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Received {
+    name: ReqName,
+    response: Option<Receipt>,
+    absent: Vec<Revision>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Receipt {
+    body: Revision,
+    markdown: Revision,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub(super) struct Lane {
+    wire: Wire,
+    markdown: BTreeMap<String, String>,
+}
+
+impl Lane {
+    pub(super) fn new(approval: &Approval) -> Self {
+        let binding = &approval.binding;
+        let wire = match approval.side {
+            Side::Sender => Wire::Sender {
+                offer: Offer {
+                    binding: binding.clone(),
+                },
+                requests: Vec::new(),
+            },
+            Side::Recipient => Wire::Recipient {
+                acknowledgement: Acknowledgement {
+                    binding: binding.clone(),
+                    consent: approval.consent,
+                },
+                revoked_consents: Vec::new(),
+                requests: Vec::new(),
+            },
+        };
+        Self {
+            wire,
+            markdown: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn decode(
+        binding: &Binding,
+        side: Side,
+        key: &str,
+        mut files: BTreeMap<String, Vec<u8>>,
+    ) -> Result<Self> {
+        if files.len() > MAX_FILES || files.values().map(Vec::len).sum::<usize>() > MAX_LANE_BYTES {
+            return Err(Error::Invalid("REQ lane exceeds its byte or file budget"));
+        }
+        let manifest = files
+            .remove(MANIFEST)
+            .ok_or(Error::Invalid("REQ binding is absent"))?;
+        if manifest.len() as u64 > MAX_MANIFEST {
+            return Err(Error::Invalid("REQ binding exceeds its byte budget"));
+        }
+        let Manifest { format, state } = serde_json::from_slice(&manifest)
+            .map_err(|_| Error::Invalid("invalid typed REQ binding"))?;
+        if format != FORMAT
+            || state.side() != side
+            || state.binding().key()? != key
+            || state.binding() != binding
+        {
+            return Err(Error::Invalid(
+                "REQ wire does not match the exact canonical binding and writer",
+            ));
+        }
+        let markdown = files
+            .into_iter()
+            .map(|(name, bytes)| {
+                markdown_len(bytes.len())?;
+                let value = String::from_utf8(bytes)
+                    .map_err(|_| Error::Invalid("REQ Markdown is not UTF-8"))?;
+                if value.contains('\0') {
+                    return Err(Error::Invalid("REQ Markdown contains NUL"));
+                }
+                Ok((name, value))
+            })
+            .collect::<Result<_>>()?;
+        let lane = Self {
+            wire: state,
+            markdown,
+        };
+        lane.validate()?;
+        Ok(lane)
+    }
+
+    pub(super) fn encode(&self) -> Result<BTreeMap<String, Vec<u8>>> {
+        self.validate()?;
+        let manifest = serde_json::to_vec(&Manifest {
+            format: FORMAT,
+            state: self.wire.clone(),
+        })
+        .map_err(|_| Error::Invalid("cannot encode REQ binding"))?;
+        if manifest.len() as u64 > MAX_MANIFEST
+            || manifest.len() + self.markdown.values().map(String::len).sum::<usize>()
+                > MAX_LANE_BYTES
+        {
+            return Err(Error::Invalid("REQ lane exceeds its byte budget"));
+        }
+        let mut files = self
+            .markdown
+            .iter()
+            .map(|(name, markdown)| (name.clone(), markdown.as_bytes().to_vec()))
+            .collect::<BTreeMap<_, _>>();
+        files.insert(MANIFEST.into(), manifest);
+        Ok(files)
+    }
+
+    fn validate(&self) -> Result<()> {
+        self.wire.binding().validate()?;
+        let mut names = BTreeSet::new();
+        let mut files = BTreeSet::new();
+        let mut prior: Option<&ReqName> = None;
+        match &self.wire {
+            Wire::Sender { requests, .. } => {
+                for row in requests {
+                    check_name(&mut names, prior, &row.name)?;
+                    prior = Some(&row.name);
+                    if (row.active.is_none() && row.retired.is_empty())
+                        || row.retired.windows(2).any(|w| w[0].body >= w[1].body)
+                        || row
+                            .retired
+                            .iter()
+                            .any(|old| Some(&old.body) == row.active.as_ref())
+                    {
+                        return Err(Error::Invalid("invalid REQ sender revision history"));
+                    }
+                    if let Some(active) = &row.active {
+                        self.check_markdown(row.name.as_str(), active)?;
+                        files.insert(row.name.as_str().to_owned());
+                    }
+                }
+            }
+            Wire::Recipient {
+                acknowledgement,
+                revoked_consents,
+                requests,
+            } => {
+                if acknowledgement.consent.is_nil()
+                    || revoked_consents.iter().any(uuid::Uuid::is_nil)
+                    || revoked_consents.windows(2).any(|pair| pair[0] >= pair[1])
+                {
+                    return Err(Error::Invalid(
+                        "invalid REQ acknowledgement consent history",
+                    ));
+                }
+                for row in requests {
+                    check_name(&mut names, prior, &row.name)?;
+                    prior = Some(&row.name);
+                    if (row.response.is_none() && row.absent.is_empty())
+                        || row.absent.windows(2).any(|w| w[0] >= w[1])
+                        || row
+                            .response
+                            .as_ref()
+                            .is_some_and(|r| row.absent.contains(&r.body))
+                    {
+                        return Err(Error::Invalid("invalid REQ recipient revision history"));
+                    }
+                    if let Some(receipt) = &row.response {
+                        let file = row.name.response_name();
+                        self.check_markdown(&file, &receipt.markdown)?;
+                        files.insert(file);
+                    }
+                }
+            }
+        }
+        if files.len() + 1 > MAX_FILES || files.len() != self.markdown.len() {
+            return Err(Error::Invalid("unbound or excessive REQ lane contents"));
+        }
+        Ok(())
+    }
+
+    fn check_markdown(&self, file: &str, hash: &Revision) -> Result<()> {
+        let text = self
+            .markdown
+            .get(file)
+            .ok_or(Error::Invalid("REQ binding references absent Markdown"))?;
+        markdown_len(text.len())?;
+        if text.contains('\0') || &Revision::of(text.as_bytes()) != hash {
+            return Err(Error::Invalid(
+                "REQ Markdown does not match its bound revision",
+            ));
+        }
+        Ok(())
+    }
+
+    fn sent(&self, name: &ReqName) -> Option<&Sent> {
+        match &self.wire {
+            Wire::Sender { requests, .. } => {
+                find(requests, name, |r| &r.name).ok().map(|i| &requests[i])
+            }
+            _ => None,
+        }
+    }
+
+    fn received(&self, name: &ReqName) -> Option<&Received> {
+        match &self.wire {
+            Wire::Recipient { requests, .. } => {
+                find(requests, name, |r| &r.name).ok().map(|i| &requests[i])
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn names(&self) -> impl Iterator<Item = &ReqName> {
+        let (sent, received): (&[Sent], &[Received]) = match &self.wire {
+            Wire::Sender { requests, .. } => (requests, &[]),
+            Wire::Recipient { requests, .. } => (&[], requests),
+        };
+        sent.iter()
+            .map(|r| &r.name)
+            .chain(received.iter().map(|r| &r.name))
+    }
+
+    fn active_consent(&self) -> Option<uuid::Uuid> {
+        match &self.wire {
+            Wire::Recipient {
+                acknowledgement,
+                revoked_consents,
+                ..
+            } if revoked_consents
+                .binary_search(&acknowledgement.consent)
+                .is_err() =>
+            {
+                Some(acknowledgement.consent)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn approved_recipient(&self, approval: &Approval) -> bool {
+        self.active_consent() == Some(approval.consent)
+    }
+}
+
+fn check_name(names: &mut BTreeSet<String>, prior: Option<&ReqName>, name: &ReqName) -> Result<()> {
+    if prior.is_some_and(|p| p >= name) || !names.insert(name.as_str().to_lowercase()) {
+        return Err(Error::Invalid("duplicate or unordered REQ filename"));
+    }
+    Ok(())
+}
+
+impl Wire {
+    fn binding(&self) -> &Binding {
+        match self {
+            Self::Sender { offer, .. } => &offer.binding,
+            Self::Recipient {
+                acknowledgement, ..
+            } => &acknowledgement.binding,
+        }
+    }
+
+    fn side(&self) -> Side {
+        match self {
+            Self::Sender { .. } => Side::Sender,
+            Self::Recipient { .. } => Side::Recipient,
+        }
+    }
+}
+
+pub(super) fn progress(
+    sender: Option<&Lane>,
+    recipient: Option<&Lane>,
+    name: &ReqName,
+) -> Progress {
+    let acknowledged = sender.is_some() && recipient.and_then(Lane::active_consent).is_some();
+    let Some((sender, sent)) = sender.and_then(|lane| Some((lane, lane.sent(name)?))) else {
+        return Progress {
+            acknowledged,
+            ..Progress::default()
+        };
+    };
+    let received = recipient.and_then(|r| r.received(name));
+    let request = |body: &Revision| RequestRevision {
+        binding: sender.wire.binding().clone(),
+        name: name.clone(),
+        body: body.clone(),
+    };
+    let open = sent.active.as_ref().filter(|_| acknowledged).map(|body| {
+        let response = received.and_then(|row| row.response.as_ref());
+        OpenRequest {
+            request: request(body),
+            markdown: sender.markdown[name.as_str()].clone(),
+            response: response.filter(|r| &r.body == body).map(|r| Document {
+                revision: r.markdown.clone(),
+                markdown: recipient.expect("received lane exists").markdown[&name.response_name()]
+                    .clone(),
+            }),
+            stale_response: response
+                .filter(|r| &r.body != body)
+                .map(|r| r.markdown.clone()),
+        }
+    });
+    let closed = sent
+        .retired
+        .iter()
+        .filter_map(|r| {
+            Some(ClosedRequest {
+                closure: Closure {
+                    request: request(&r.body),
+                    via: r.closed_via?,
+                },
+                recipient_absent: received.is_some_and(|row| row.absent.contains(&r.body)),
+            })
+        })
+        .collect();
+    Progress {
+        acknowledged,
+        open,
+        closed,
+    }
+}
+
+pub(super) fn apply(
+    approval: &Approval,
+    own: Option<&Lane>,
+    peer: Option<&Lane>,
+    action: Action<'_>,
+) -> Result<Lane> {
+    let side = approval.side;
+    let binding = &approval.binding;
+    let mut next = own.cloned().unwrap_or_else(|| Lane::new(approval));
+    if matches!(action, Action::Offer) && side == Side::Sender {
+        return Ok(next);
+    }
+    if matches!(action, Action::Acknowledge) && side == Side::Recipient && peer.is_some() {
+        if let Wire::Recipient {
+            acknowledgement,
+            revoked_consents,
+            ..
+        } = &mut next.wire
+        {
+            if revoked_consents.binary_search(&approval.consent).is_ok() {
+                return Err(Error::Invalid(
+                    "revoked REQ acknowledgement requires renewed local consent",
+                ));
+            }
+            if acknowledgement.consent != approval.consent
+                && revoked_consents
+                    .binary_search(&acknowledgement.consent)
+                    .is_err()
+            {
+                return Err(Error::Invalid(
+                    "REQ route already has a different active recipient consent",
+                ));
+            }
+            acknowledgement.consent = approval.consent;
+        }
+        return Ok(next);
+    }
+    if matches!(action, Action::RevokeAcknowledgement) && side == Side::Recipient && own.is_some() {
+        if let Wire::Recipient {
+            acknowledgement,
+            revoked_consents,
+            ..
+        } = &mut next.wire
+        {
+            if acknowledgement.consent != approval.consent {
+                return Err(Error::Invalid(
+                    "cannot revoke a different REQ recipient consent",
+                ));
+            }
+            if let Err(i) = revoked_consents.binary_search(&approval.consent) {
+                revoked_consents.insert(i, approval.consent);
+            }
+        }
+        return Ok(next);
+    }
+    if own.is_none() || peer.is_none() {
+        return Err(Error::Invalid(
+            "REQ route awaits an exact offer and acknowledgement",
+        ));
+    }
+    let (sender, recipient) = match side {
+        Side::Sender => (own, peer),
+        Side::Recipient => (peer, own),
+    };
+    if recipient.and_then(Lane::active_consent).is_none()
+        || (side == Side::Recipient && !recipient.is_some_and(|r| r.approved_recipient(approval)))
+    {
+        return Err(Error::Invalid("REQ route acknowledgement was revoked"));
+    }
+    match (&mut next.wire, action) {
+        (
+            Wire::Sender { requests, .. },
+            Action::Send {
+                name,
+                expected_active,
+                markdown,
+                disclosure,
+            },
+        ) => {
+            permit_markdown(approval, markdown, disclosure)?;
+            let revision = Revision::of(markdown.as_bytes());
+            let row = match find(requests, name, |r| &r.name) {
+                Ok(i) => &mut requests[i],
+                Err(i) => {
+                    requests.insert(
+                        i,
+                        Sent {
+                            name: name.clone(),
+                            active: None,
+                            retired: Vec::new(),
+                        },
+                    );
+                    &mut requests[i]
+                }
+            };
+            if row.active.as_ref() == Some(&revision)
+                || row.retired.iter().any(|r| r.body == revision)
+            {
+                return Ok(next);
+            }
+            if row.active.as_ref() != expected_active {
+                return Err(Error::Invalid("REQ body changed before publication"));
+            }
+            if let Some(body) = row.active.replace(revision) {
+                retire(row, body, None);
+            }
+            next.markdown.insert(name.as_str().into(), markdown.into());
+        }
+        (
+            Wire::Recipient { requests, .. },
+            Action::Respond {
+                request,
+                expected_response,
+                markdown,
+                disclosure,
+            },
+        ) => {
+            permit_markdown(approval, markdown, disclosure)?;
+            let current = progress(sender, recipient, &request.name);
+            let open = current
+                .open
+                .filter(|r| &r.request == request)
+                .ok_or(Error::Invalid(
+                    "REQ response targets a stale or different body",
+                ))?;
+            let hash = Revision::of(markdown.as_bytes());
+            if open.response.as_ref().is_some_and(|r| r.revision == hash) {
+                return Ok(next);
+            }
+            if open
+                .response
+                .as_ref()
+                .map(|r| &r.revision)
+                .or(open.stale_response.as_ref())
+                != expected_response
+            {
+                return Err(Error::Invalid("REQ receipt changed before publication"));
+            }
+            let row = received_mut(requests, &request.name);
+            if row.absent.contains(&request.body) {
+                return Err(Error::Invalid("REQ response targets a pruned body"));
+            }
+            row.response = Some(Receipt {
+                body: request.body.clone(),
+                markdown: hash,
+            });
+            next.markdown
+                .insert(request.name.response_name(), markdown.into());
+        }
+        (Wire::Sender { requests, .. }, Action::Close(intent)) => {
+            let request = &intent.request;
+            let row = (request.binding == *binding)
+                .then(|| find(requests, &request.name, |r| &r.name).ok())
+                .flatten()
+                .map(|i| &mut requests[i])
+                .ok_or(Error::Invalid(
+                    "REQ close targets a different route or filename",
+                ))?;
+            if row
+                .retired
+                .iter()
+                .any(|r| r.body == request.body && r.closed_via == Some(intent.via))
+            {
+                return Ok(next);
+            }
+            if row.active.as_ref() != Some(&request.body) {
+                return Err(Error::Invalid("REQ close targets a stale body"));
+            }
+            row.active = None;
+            retire(row, request.body.clone(), Some(intent.via));
+            next.markdown.remove(request.name.as_str());
+        }
+        (Wire::Recipient { requests, .. }, Action::RecordAbsence(closure)) => {
+            let request = &closure.request;
+            if !progress(sender, recipient, &request.name)
+                .closed
+                .iter()
+                .any(|r| &r.closure == closure)
+            {
+                return Err(Error::Invalid(
+                    "REQ absence requires exact sender close evidence",
+                ));
+            }
+            let row = received_mut(requests, &request.name);
+            if let Err(i) = row.absent.binary_search(&request.body) {
+                row.absent.insert(i, request.body.clone());
+            }
+            if row
+                .response
+                .as_ref()
+                .is_some_and(|r| r.body == request.body)
+            {
+                row.response = None;
+                next.markdown.remove(&request.name.response_name());
+            }
+        }
+        _ => {
+            return Err(Error::Invalid(
+                "REQ operation is not authorized for this writer side",
+            ))
+        }
+    }
+    next.validate()?;
+    Ok(next)
+}
+
+fn permit_markdown(approval: &Approval, markdown: &str, disclosure: Disclosure) -> Result<()> {
+    if approval.audience == Audience::ApprovedPublic && disclosure != Disclosure::ExplicitlyPublic {
+        return Err(Error::Invalid(
+            "REQ Markdown is not approved for public disclosure",
+        ));
+    }
+    markdown_len(markdown.len())
+}
+
+fn markdown_len(len: usize) -> Result<()> {
+    if len as u64 > MAX_MARKDOWN {
+        return Err(Error::Invalid("REQ Markdown exceeds its byte budget"));
+    }
+    Ok(())
+}
+
+fn find<T>(
+    rows: &[T],
+    name: &ReqName,
+    key: impl Fn(&T) -> &ReqName,
+) -> std::result::Result<usize, usize> {
+    rows.binary_search_by(|row| key(row).cmp(name))
+}
+
+fn received_mut<'a>(rows: &'a mut Vec<Received>, name: &ReqName) -> &'a mut Received {
+    match find(rows, name, |r| &r.name) {
+        Ok(i) => &mut rows[i],
+        Err(i) => {
+            rows.insert(
+                i,
+                Received {
+                    name: name.clone(),
+                    response: None,
+                    absent: Vec::new(),
+                },
+            );
+            &mut rows[i]
+        }
+    }
+}
+
+fn retire(row: &mut Sent, body: Revision, closed_via: Option<CloseVia>) {
+    let i = row
+        .retired
+        .binary_search_by(|r| r.body.cmp(&body))
+        .expect_err("active is not retired");
+    row.retired.insert(i, Retired { body, closed_via });
+}

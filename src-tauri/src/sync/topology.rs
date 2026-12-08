@@ -12,6 +12,9 @@ use std::{
 };
 use uuid::Uuid;
 
+// Standalone exchange core; no sync/UI consumer until route registration is wired.
+#[allow(dead_code, unused_imports)]
+pub(crate) mod exchange;
 mod privacy;
 pub(crate) use privacy::{Evidence, EvidenceRequest, Privacy, PublicationStatus};
 use privacy::{RepoIdentity, Scope};

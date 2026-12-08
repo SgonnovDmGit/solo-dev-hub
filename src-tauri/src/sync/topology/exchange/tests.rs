@@ -1,0 +1,911 @@
+use super::*;
+use crate::sync::topology::privacy::Account;
+use std::{collections::BTreeMap, path::PathBuf};
+use tempfile::TempDir;
+
+const SENDER: &str = "owner/server";
+const RECIPIENT: &str = "another/server"; // Same basename, different full identities.
+
+fn discovery() -> Discovery {
+    let project_uuid = uuid::Uuid::new_v4();
+    let route = Route {
+        sender: SENDER.into(),
+        recipient: RECIPIENT.into(),
+    };
+    Discovery::from_anchor(
+        VerifiedAnchor {
+            identity: Identity {
+                owner: "owner".into(),
+                pointer: super::super::Pointer {
+                    format: 1,
+                    project_uuid,
+                    anchor: SENDER.into(),
+                    dev_ref: "dev".into(),
+                },
+            },
+            payload: super::super::Payload {
+                format: 1,
+                project_uuid,
+                name: "not-for-the-wire".into(),
+                project_type: "standard".into(),
+                parts: Vec::new(),
+                routes: vec![route.clone()],
+                connections: Vec::new(),
+                handover: None,
+            },
+            revision: "pinned-fixture-anchor".into(),
+        },
+        &route,
+    )
+    .unwrap()
+}
+
+fn git() -> GitBinary {
+    GitBinary(PathBuf::from("git"))
+}
+
+fn g(path: &Path, args: &[&str]) -> String {
+    let out = git_sync::run_ok(&git(), path, args).unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+fn api_facts(login: &str, ids: [i64; 2], audience: Audience) -> Evidence {
+    let visibility = match audience {
+        Audience::Private => Visibility::Private,
+        Audience::ApprovedPublic => Visibility::Public,
+    };
+    Evidence {
+        account: Some(Account {
+            login: login.into(),
+            id: 41,
+        }),
+        repos: [SENDER, RECIPIENT]
+            .into_iter()
+            .zip(ids)
+            .map(|(repo, github_id)| RepoFact {
+                full_name: repo.into(),
+                github_id,
+                visibility,
+                can_administer: repo.split_once('/').unwrap().0 == login,
+            })
+            .collect(),
+    }
+}
+
+fn evidence(login: &str, ids: [i64; 2], audience: Audience) -> EndpointEvidence {
+    EndpointEvidence::from_authenticated(&api_facts(login, ids, audience), Instant::now()).unwrap()
+}
+
+struct Fixture {
+    git: GitBinary,
+    origin: [TempDir; 2],
+    discovery: Discovery,
+    writers: [LocalWriter; 2],
+    facts: [EndpointEvidence; 2],
+    approvals: [Approval; 2],
+}
+
+impl Fixture {
+    fn new(audience: Audience) -> Self {
+        let origin = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        for remote in &origin {
+            g(remote.path(), &["init", "--bare", "-b", "dev"]);
+            let tree = g(remote.path(), &["write-tree"]);
+            let source = g(
+                remote.path(),
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit-tree",
+                    &tree,
+                    "-m",
+                    "unrelated source",
+                ],
+            );
+            for branch in ["refs/heads/dev", "refs/heads/main"] {
+                g(remote.path(), &["update-ref", branch, &source]);
+            }
+        }
+        let discovery = discovery();
+        let writers =
+            [(SENDER, "owner", 7), (RECIPIENT, "another", 8)].map(|(repo, login, github_id)| {
+                LocalWriter {
+                    repo: repo.into(),
+                    login: login.into(),
+                    github_id,
+                    checked: Instant::now(),
+                }
+            });
+        let facts = writers
+            .each_ref()
+            .map(|writer| evidence(&writer.login, [7, 8], audience));
+        let approvals = [Side::Sender, Side::Recipient].map(|side| {
+            let i = index(side);
+            Approval::approve_metadata(&discovery, &writers[i], &facts[i], side, audience).unwrap()
+        });
+        Self {
+            git: git(),
+            origin,
+            discovery,
+            writers,
+            facts,
+            approvals,
+        }
+    }
+
+    fn storage(&self, side: Side) -> ExchangeStorage<'_> {
+        let i = index(side);
+        ExchangeStorage::new(
+            &self.git,
+            &self.discovery,
+            &self.writers[i],
+            &self.facts[i],
+            &self.approvals[i],
+        )
+        .unwrap()
+        .fixture_urls(self.origin[0].path(), self.origin[1].path())
+    }
+
+    fn binding(&self) -> &Binding {
+        self.approvals[0].binding()
+    }
+
+    fn publish(&self, side: Side, action: Action<'_>) -> Result<Outcome> {
+        self.storage(side).snapshot()?.publish(action)
+    }
+
+    fn recorded(&self, side: Side, name: &ReqName) -> Progress {
+        self.storage(side)
+            .snapshot()
+            .unwrap()
+            .progress(name)
+            .unwrap()
+    }
+
+    fn establish(&self) {
+        assert_eq!(
+            self.publish(Side::Sender, Action::Offer),
+            Ok(Outcome::Published)
+        );
+        assert_eq!(
+            self.publish(Side::Recipient, Action::Acknowledge),
+            Ok(Outcome::Published)
+        );
+    }
+}
+
+fn index(side: Side) -> usize {
+    if side == Side::Sender {
+        0
+    } else {
+        1
+    }
+}
+
+fn send<'a>(
+    name: &'a ReqName,
+    expected_active: Option<&'a Revision>,
+    markdown: &'a str,
+) -> Action<'a> {
+    Action::Send {
+        name,
+        expected_active,
+        markdown,
+        disclosure: Disclosure::Private,
+    }
+}
+
+#[test]
+fn reused_recipient_slug_cannot_adopt_old_exchange() {
+    let mut x = Fixture::new(Audience::Private);
+    let name = ReqName::new("REQ-072.md").unwrap();
+    x.establish();
+    x.publish(
+        Side::Sender,
+        send(&name, None, "for the original repository"),
+    )
+    .unwrap();
+    assert_eq!(
+        x.recorded(Side::Recipient, &name).open.unwrap().markdown,
+        "for the original repository"
+    );
+    let heads = x
+        .origin
+        .each_ref()
+        .map(|repo| g(repo.path(), &["rev-parse", REF]));
+    let mut checkpoint = Checkpoint::new(x.binding(), &name);
+    let replacement_facts = x
+        .writers
+        .each_ref()
+        .map(|writer| evidence(&writer.login, [7, 108], Audience::Private));
+    // Keep the address and old Git objects (e.g. a mirrored fork) but replace
+    // the repository identity reported out of band for that address.
+    assert!(
+        Approval::approve_metadata(
+            &x.discovery,
+            &x.writers[1],
+            &replacement_facts[1],
+            Side::Recipient,
+            Audience::Private,
+        )
+        .is_err(),
+        "the local registration still identifies the old recipient"
+    );
+    x.writers[1].github_id = 108;
+    let replacement = x.discovery.bind(&replacement_facts[0]).unwrap();
+    assert_eq!(x.binding().key().unwrap(), replacement.key().unwrap());
+    assert_eq!(x.binding().writer_id(Side::Recipient), 8);
+    assert_eq!(replacement.writer_id(Side::Recipient), 108);
+    for side in [Side::Sender, Side::Recipient] {
+        let i = index(side);
+        assert!(
+            ExchangeStorage::new(
+                &x.git,
+                &x.discovery,
+                &x.writers[i],
+                &replacement_facts[i],
+                &x.approvals[i],
+            )
+            .is_err(),
+            "the old approval cannot open a session with the replacement ({side:?})"
+        );
+
+        let new_approval = Approval::approve_metadata(
+            &x.discovery,
+            &x.writers[i],
+            &replacement_facts[i],
+            side,
+            Audience::Private,
+        )
+        .unwrap();
+        let storage = ExchangeStorage::new(
+            &x.git,
+            &x.discovery,
+            &x.writers[i],
+            &replacement_facts[i],
+            &new_approval,
+        )
+        .unwrap()
+        .fixture_urls(x.origin[0].path(), x.origin[1].path());
+        let result = storage.snapshot().and_then(|session| {
+            session.publish(match side {
+                Side::Sender => send(&name, None, "not for the replacement"),
+                Side::Recipient => Action::Acknowledge,
+            })
+        });
+        assert_eq!(
+            result,
+            Err(Error::Invalid(
+                "REQ wire does not match the exact canonical binding and writer"
+            ))
+        );
+    }
+    let empty = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    for remote in &empty {
+        g(remote.path(), &["init", "--bare"]);
+    }
+    let replace_approval = Approval::approve_metadata(
+        &x.discovery,
+        &x.writers[0],
+        &replacement_facts[0],
+        Side::Sender,
+        Audience::Private,
+    )
+    .unwrap();
+    assert_eq!(replace_approval.binding(), &replacement);
+    let new_storage = ExchangeStorage::new(
+        &x.git,
+        &x.discovery,
+        &x.writers[0],
+        &replacement_facts[0],
+        &replace_approval,
+    )
+    .unwrap()
+    .fixture_urls(empty[0].path(), empty[1].path());
+    assert!(new_storage
+        .snapshot()
+        .unwrap()
+        .settle(&mut checkpoint, 0)
+        .is_err());
+    assert_eq!(checkpoint.generation(), 0);
+    assert_eq!(
+        x.origin
+            .each_ref()
+            .map(|repo| g(repo.path(), &["rev-parse", REF])),
+        heads
+    );
+}
+
+#[test]
+fn endpoint_evidence_requires_fresh_authenticated_exact_distinct_repository_ids() {
+    use std::time::Duration;
+
+    let discovery = discovery();
+    let original = api_facts("owner", [7, 8], Audience::Private);
+    let checked = Instant::now();
+    let mut reversed = original.clone();
+    reversed.repos.reverse();
+    let bind = |facts: &Evidence| {
+        EndpointEvidence::from_authenticated(facts, checked)
+            .and_then(|proof| discovery.bind(&proof))
+    };
+    let binding = bind(&original).unwrap();
+    assert_eq!(binding, bind(&reversed).unwrap());
+    assert_eq!(binding.writer_id(Side::Sender), 7);
+    let mut missing = original.clone();
+    missing.repos.pop();
+    assert!(bind(&missing).is_err());
+    let mut anonymous = original.clone();
+    anonymous.account = None;
+    assert!(bind(&anonymous).is_err());
+    let mut alias = original.clone();
+    alias.repos[1].full_name = "different/server".into();
+    assert!(bind(&alias).is_err());
+    let mut duplicate_id = original.clone();
+    duplicate_id.repos[1].github_id = 7;
+    assert!(bind(&duplicate_id).is_err());
+    assert!(EndpointEvidence::from_authenticated(
+        &original,
+        checked - Duration::from_secs(FRESH_SECONDS)
+    )
+    .is_err());
+}
+
+#[test]
+fn remote_req_round_trip_leaves_response_open_and_retains_exact_close_after_prune() {
+    let x = Fixture::new(Audience::Private);
+    let name = ReqName::new("REQ-023_full-name.md").unwrap();
+    let source_refs = x
+        .origin
+        .each_ref()
+        .map(|r| g(r.path(), &["show-ref", "refs/heads/main", "refs/heads/dev"]));
+    assert!(x.publish(Side::Recipient, Action::Acknowledge).is_err());
+    assert!(x
+        .publish(Side::Sender, send(&name, None, "private body\n"))
+        .is_err());
+    assert_eq!(
+        x.publish(Side::Sender, Action::Offer),
+        Ok(Outcome::Published)
+    );
+    assert!(x
+        .publish(Side::Sender, send(&name, None, "private body\n"))
+        .is_err());
+    assert_eq!(
+        x.publish(Side::Recipient, Action::Acknowledge),
+        Ok(Outcome::Published)
+    );
+    assert_eq!(
+        x.publish(Side::Sender, send(&name, None, "private body\n")),
+        Ok(Outcome::Published)
+    );
+    assert_eq!(
+        x.publish(Side::Sender, send(&name, None, "private body\n")),
+        Ok(Outcome::AlreadyCurrent)
+    );
+    let recipient = x.storage(Side::Recipient);
+    let snapshot = recipient.snapshot().unwrap();
+    assert_eq!(snapshot.requests(), [name.clone()]);
+    let open = snapshot.progress(&name).unwrap().open.unwrap();
+    assert_eq!(open.markdown, "private body\n");
+    assert!(snapshot
+        .close_intent(&open.request, CloseVia::SenderImplementation)
+        .is_err());
+    assert_eq!(
+        snapshot.publish(Action::Respond {
+            request: &open.request,
+            expected_response: None,
+            markdown: "answer\n",
+            disclosure: Disclosure::Private,
+        }),
+        Ok(Outcome::Published)
+    );
+    let sender = x.storage(Side::Sender);
+    let snapshot = sender.snapshot().unwrap();
+    let progress = snapshot.progress(&name).unwrap();
+    assert!(progress.closed.is_empty());
+    assert_eq!(
+        progress.open.unwrap().response.unwrap().markdown,
+        "answer\n"
+    );
+    let pending = snapshot
+        .close_intent(&open.request, CloseVia::SenderConfirmation)
+        .unwrap();
+    let saved = serde_json::to_vec(&pending).unwrap();
+    drop(snapshot);
+
+    let resumed: CloseIntent = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(
+        x.publish(Side::Sender, Action::Close(&resumed)),
+        Ok(Outcome::Published)
+    );
+    assert_eq!(
+        x.publish(Side::Sender, Action::Close(&resumed)),
+        Ok(Outcome::AlreadyCurrent)
+    );
+    let before_prune = x.recorded(Side::Recipient, &name);
+    assert!(before_prune.open.is_none());
+    assert!(!before_prune.closed[0].recipient_absent);
+    let closure = &before_prune.closed[0].closure;
+    assert!(closure.allows_prune(&open.request));
+    assert!(!closure.allows_prune(&RequestRevision::new(x.binding(), &name, b"new")));
+    assert_eq!(
+        x.publish(Side::Recipient, Action::RecordAbsence(closure)),
+        Ok(Outcome::Published)
+    );
+    assert_eq!(
+        x.publish(Side::Recipient, Action::RecordAbsence(closure)),
+        Ok(Outcome::AlreadyCurrent)
+    );
+    assert_eq!(
+        x.publish(Side::Sender, send(&name, None, "private body\n")),
+        Ok(Outcome::AlreadyCurrent)
+    );
+    assert!(x.recorded(Side::Sender, &name).closed[0].recipient_absent);
+    for (i, remote) in x.origin.iter().enumerate() {
+        let root = g(remote.path(), &["rev-list", "--max-parents=0", REF]);
+        assert!(g(remote.path(), &["ls-tree", "-r", &root]).is_empty());
+        assert_eq!(
+            g(
+                remote.path(),
+                &["show-ref", "refs/heads/main", "refs/heads/dev"]
+            ),
+            source_refs[i]
+        );
+        let files = g(remote.path(), &["ls-tree", "-r", "--name-only", REF]);
+        assert_eq!(
+            files,
+            format!(
+                "docs/InOutBox/req-exchange/{}/binding.json",
+                x.binding().key().unwrap()
+            )
+        );
+        let manifest = g(remote.path(), &["show", &format!("{REF}:{files}")]);
+        assert!(!manifest.contains("not-for-the-wire"));
+        assert!(!manifest.contains("private body"));
+        assert!(!manifest.contains("answer"));
+    }
+}
+
+#[test]
+fn remote_req_ref_race_stale_response_close_and_callback_cannot_regress() {
+    let x = Fixture::new(Audience::Private);
+    let name = ReqName::new("REQ-021.md").unwrap();
+    x.establish();
+    let sender = x.storage(Side::Sender);
+    let laggard = sender.snapshot().unwrap();
+    x.publish(Side::Sender, send(&name, None, "v1")).unwrap();
+    assert_eq!(
+        laggard.publish(send(&name, None, "race")),
+        Err(Error::RefMoved)
+    );
+    let v1 = x.recorded(Side::Sender, &name).open.unwrap().request;
+    let old_close = sender
+        .snapshot()
+        .unwrap()
+        .close_intent(&v1, CloseVia::SenderImplementation)
+        .unwrap();
+    x.publish(
+        Side::Recipient,
+        Action::Respond {
+            request: &v1,
+            expected_response: None,
+            markdown: "old answer",
+            disclosure: Disclosure::Private,
+        },
+    )
+    .unwrap();
+    x.publish(Side::Sender, send(&name, Some(&v1.body), "v2"))
+        .unwrap();
+    let open = x.recorded(Side::Sender, &name).open.unwrap();
+    assert!(open.response.is_none());
+    assert_eq!(open.stale_response, Some(Revision::of(b"old answer")));
+    assert!(x.publish(Side::Sender, Action::Close(&old_close)).is_err());
+    assert!(x
+        .publish(
+            Side::Recipient,
+            Action::Respond {
+                request: &v1,
+                expected_response: None,
+                markdown: "late",
+                disclosure: Disclosure::Private,
+            }
+        )
+        .is_err());
+    let late = sender.snapshot().unwrap();
+    let current_close = late
+        .close_intent(&open.request, CloseVia::SenderImplementation)
+        .unwrap();
+    x.publish(Side::Sender, Action::Close(&current_close))
+        .unwrap();
+    let mut checkpoint = Checkpoint::new(x.binding(), &name);
+    let current = sender
+        .snapshot()
+        .unwrap()
+        .settle(&mut checkpoint, 0)
+        .unwrap();
+    assert_eq!(current.closed.len(), 1);
+    let mut restarted: Checkpoint =
+        serde_json::from_slice(&serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+    assert!(late.settle(&mut restarted, 0).is_err()); // B won before A returned.
+    assert!(late.settle(&mut restarted, 1).unwrap().open.is_none()); // Also suppress replay by digest.
+    assert_eq!(
+        x.publish(Side::Sender, send(&name, None, "v2")),
+        Ok(Outcome::AlreadyCurrent)
+    );
+    assert_eq!(
+        x.publish(Side::Sender, send(&name, None, "v3")),
+        Ok(Outcome::Published)
+    );
+    let progress = x.recorded(Side::Sender, &name);
+    assert_eq!(progress.open.unwrap().markdown, "v3");
+    assert_eq!(progress.closed.len(), 1);
+}
+
+#[test]
+fn mismatched_scope_public_payload_or_revoked_ack_does_not_authorize_send() {
+    let mut x = Fixture::new(Audience::ApprovedPublic);
+    let name = ReqName::new("REQ-001.md").unwrap();
+    assert!(ExchangeStorage::new(
+        &x.git,
+        &x.discovery,
+        &x.writers[1],
+        &x.facts[1],
+        &x.approvals[0]
+    )
+    .is_err());
+    let wrong_project = discovery();
+    let wrong_binding = wrong_project.bind(&x.facts[0]).unwrap();
+    assert_eq!(x.binding().key(), wrong_binding.key());
+    assert_ne!(x.binding(), &wrong_binding);
+    assert!(ExchangeStorage::new(
+        &x.git,
+        &wrong_project,
+        &x.writers[0],
+        &x.facts[0],
+        &x.approvals[0]
+    )
+    .is_err());
+    x.establish();
+    let public_send = || Action::Send {
+        name: &name,
+        expected_active: None,
+        markdown: "reviewed public body",
+        disclosure: Disclosure::ExplicitlyPublic,
+    };
+    assert!(x
+        .publish(Side::Sender, send(&name, None, "private"))
+        .is_err());
+    let sender = x.storage(Side::Sender);
+    let already_read_ack = sender.snapshot().unwrap();
+    x.publish(Side::Recipient, Action::RevokeAcknowledgement)
+        .unwrap();
+    assert!(!x.recorded(Side::Sender, &name).acknowledged);
+    assert_eq!(
+        already_read_ack.publish(public_send()),
+        Err(Error::RefMoved)
+    );
+    assert!(x.publish(Side::Sender, public_send()).is_err());
+    assert!(x.publish(Side::Recipient, Action::Acknowledge).is_err());
+    x.approvals[1] = Approval::approve_metadata(
+        &x.discovery,
+        &x.writers[1],
+        &x.facts[1],
+        Side::Recipient,
+        Audience::ApprovedPublic,
+    )
+    .unwrap();
+    x.publish(Side::Recipient, Action::Acknowledge).unwrap();
+    assert_eq!(
+        x.publish(Side::Sender, public_send()),
+        Ok(Outcome::Published)
+    );
+    let reapproved = Approval::approve_metadata(
+        &wrong_project,
+        &x.writers[0],
+        &x.facts[0],
+        Side::Sender,
+        Audience::ApprovedPublic,
+    )
+    .unwrap();
+    let drift = ExchangeStorage::new(
+        &x.git,
+        &wrong_project,
+        &x.writers[0],
+        &x.facts[0],
+        &reapproved,
+    )
+    .unwrap()
+    .fixture_urls(x.origin[0].path(), x.origin[1].path());
+    assert!(drift.snapshot().is_err());
+}
+
+#[test]
+fn rejects_unbound_wrong_writer_and_over_budget_wire() {
+    let fixture = Fixture::new(Audience::Private);
+    let b = fixture.binding();
+    let key = b.key().unwrap();
+    let original = wire::Lane::new(&fixture.approvals[0]).encode().unwrap();
+    for side in [Side::Sender, Side::Recipient] {
+        assert_eq!(
+            wire::Lane::decode(b, side, &key, original.clone()).is_ok(),
+            side == Side::Sender
+        );
+    }
+    let check = |files: BTreeMap<String, Vec<u8>>| {
+        assert!(wire::Lane::decode(b, Side::Sender, &key, files).is_err());
+    };
+    let mut extra = original.clone();
+    extra.insert(
+        "REQ-001.impl.md".into(),
+        b"recipient forged implementation".to_vec(),
+    );
+    check(extra);
+    let mut legacy = original.clone();
+    let mut manifest: serde_json::Value = serde_json::from_slice(&legacy[wire::MANIFEST]).unwrap();
+    manifest["state"]["offer"]["binding"]["sender_writer"]
+        .as_object_mut()
+        .unwrap()
+        .remove("github_id")
+        .unwrap();
+    legacy.insert(
+        wire::MANIFEST.into(),
+        serde_json::to_vec(&manifest).unwrap(),
+    );
+    check(legacy);
+    let mut oversized = original.clone();
+    oversized.insert(
+        wire::MANIFEST.into(),
+        vec![b' '; wire::MAX_MANIFEST as usize + 1],
+    );
+    check(oversized);
+    let mut unknown = original.clone();
+    let manifest = unknown.get_mut(wire::MANIFEST).unwrap();
+    manifest.pop();
+    manifest.extend_from_slice(b",\"untyped\":true}");
+    check(unknown);
+    for bad in [
+        "../REQ-001.md",
+        "REQ-001.RESPONSE.md",
+        "REQ-001.impl.md",
+        "NOTE-001.md",
+    ] {
+        assert!(ReqName::new(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn foreign_tree_and_peer_read_failure_do_not_create_writer_ref() {
+    let x = Fixture::new(Audience::Private);
+    let d = tempfile::tempdir().unwrap();
+    g(d.path(), &["init", "-b", "dev"]);
+    std::fs::write(d.path().join("private-code.txt"), b"do not move").unwrap();
+    g(d.path(), &["add", "private-code.txt"]);
+    g(
+        d.path(),
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "foreign content",
+        ],
+    );
+    g(
+        d.path(),
+        &[
+            "push",
+            x.origin[1].path().to_str().unwrap(),
+            &format!("HEAD:{REF}"),
+        ],
+    );
+    assert!(
+        matches!(x.publish(Side::Sender, Action::Offer), Err(Error::Read { repo, .. }) if repo == RECIPIENT)
+    );
+    assert!(git_sync::rev_parse(&x.git, x.origin[0].path(), REF)
+        .unwrap()
+        .is_none());
+    assert!(std::fs::remove_dir_all(x.origin[1].path()).is_ok());
+    // Keep the test-only URL an existing local directory, but remove the
+    // repository behind that URL so the adapter must report a read failure.
+    std::fs::create_dir(x.origin[1].path()).unwrap();
+    assert!(
+        matches!(x.publish(Side::Sender, Action::Offer), Err(Error::Read { repo, .. }) if repo == RECIPIENT)
+    );
+    assert!(git_sync::rev_parse(&x.git, x.origin[0].path(), REF)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn permitted_bare_read_does_not_mean_permitted_own_write() {
+    let x = Fixture::new(Audience::Private);
+    let name = ReqName::new("REQ-042.md").unwrap();
+    x.establish();
+    x.publish(Side::Sender, send(&name, None, "body")).unwrap();
+    let remote = x.origin[1].path();
+    let old = g(remote, &["rev-parse", REF]);
+    // Ref is still advertised by receive-pack, but the push is denied by
+    // policy; a hidden ref would be reported by Git as a stale lease instead.
+    let hooks = remote.join("hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    g(
+        remote,
+        &["config", "core.hooksPath", hooks.to_str().unwrap()],
+    );
+    let hook = hooks.join("pre-receive");
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let storage = x.storage(Side::Recipient);
+    let session = storage.snapshot().unwrap();
+    let open = session.progress(&name).unwrap().open.unwrap();
+    assert!(matches!(session.publish(Action::Respond {
+        request: &open.request, expected_response: None, markdown: "answer", disclosure: Disclosure::Private,
+    }), Err(Error::Write { repo, .. }) if repo == RECIPIENT));
+    assert_eq!(g(remote, &["rev-parse", REF]), old);
+    assert!(x
+        .recorded(Side::Sender, &name)
+        .open
+        .unwrap()
+        .response
+        .is_none());
+}
+
+#[test]
+fn discovers_from_canonical_bare_objects_and_verifies_non_shared_writer_checkout_separately() {
+    use crate::sync::topology;
+    let mut fixture = Fixture::new(Audience::Private);
+    let remote = fixture.origin[0].path();
+    let anchor_work = tempfile::tempdir().unwrap();
+    g(anchor_work.path(), &["init", "-b", "dev"]);
+    let structure = ss::ProjectStructure {
+        format: ss::STRUCTURE_FORMAT,
+        project: ss::StructProject {
+            name: "Private project".into(),
+            project_type: "standard".into(),
+        },
+        main: ss::StructMain {
+            login: "owner".into(),
+            dev_branch: "dev".into(),
+        },
+        repos: vec![ss::StructRepo {
+            github: SENDER.into(),
+            role: "server".into(),
+            share_specs: None,
+        }],
+        microservices: vec!["Mail".into()],
+        participants: Vec::new(),
+        topology: Some(fixture.discovery.anchor.pointer.clone()),
+    };
+    let parts = topology::part_list(&structure);
+    let connections = vec![topology::Connection {
+        server: SENDER.into(),
+        microservice_server: RECIPIENT.into(),
+        name: "Mail".into(),
+    }];
+    let payload = topology::Payload {
+        format: 1,
+        project_uuid: fixture.discovery.anchor.pointer.project_uuid,
+        name: structure.project.name.clone(),
+        project_type: structure.project.project_type.clone(),
+        routes: topology::routes(&parts, &connections).unwrap(),
+        parts,
+        connections,
+        handover: None,
+    };
+    std::fs::create_dir_all(anchor_work.path().join(".sdh")).unwrap();
+    std::fs::write(
+        anchor_work.path().join(ss::STRUCTURE_REL_PATH),
+        ss::serialize_structure(&structure),
+    )
+    .unwrap();
+    std::fs::write(
+        anchor_work.path().join(topology::PATH),
+        serde_json::to_vec(&payload).unwrap(),
+    )
+    .unwrap();
+    g(anchor_work.path(), &["add", ".sdh"]);
+    g(
+        anchor_work.path(),
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "canonical structure",
+        ],
+    );
+    g(
+        anchor_work.path(),
+        &[
+            "push",
+            "--force",
+            remote.to_str().unwrap(),
+            "HEAD:refs/heads/dev",
+        ],
+    );
+    drop(anchor_work);
+
+    let db = AppDb::new(":memory:".into()).unwrap();
+    db.set_setting("github_login", "another").unwrap();
+    topology::TEST_ORIGINS.with(|origins| {
+        origins
+            .borrow_mut()
+            .insert(SENDER.into(), remote.to_str().unwrap().into())
+    });
+    let discovery = Discovery::fetch(
+        &db,
+        &fixture.git,
+        &fixture.discovery.anchor,
+        &fixture.discovery.endpoints,
+    );
+    topology::TEST_ORIGINS.with(|origins| origins.borrow_mut().remove(SENDER));
+    let discovery = discovery.unwrap();
+    assert_eq!(
+        &discovery.bind(&fixture.facts[1]).unwrap(),
+        fixture.binding()
+    );
+    assert_eq!(
+        discovery.anchor_revision(),
+        g(remote, &["rev-parse", "refs/heads/dev"])
+    );
+
+    let writer_root = tempfile::tempdir().unwrap();
+    g(writer_root.path(), &["init", "-b", "local-only"]);
+    let writer_url = git_sync::github_clone_url(RECIPIENT);
+    g(
+        writer_root.path(),
+        &["remote", "add", "origin", &writer_url],
+    );
+    let row = db
+        .force_insert_github_repo(RECIPIENT, None, None, None, None, Some(8))
+        .unwrap();
+    db.set_repo_local_path(row.id, writer_root.path().to_str())
+        .unwrap();
+    assert!(!db.get_shared_state(row.id).unwrap().shared_mode);
+    let writer = LocalWriter::verify(&db, &fixture.git, row.id).unwrap();
+    assert_eq!(writer.repo, RECIPIENT);
+    db.set_setting("github_login", "owner").unwrap();
+    assert!(LocalWriter::verify(&db, &fixture.git, row.id).is_err());
+    db.set_setting("github_login", "another").unwrap();
+    g(
+        writer_root.path(),
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &git_sync::github_clone_url(SENDER),
+        ],
+    );
+    assert!(LocalWriter::verify(&db, &fixture.git, row.id).is_err());
+    g(
+        writer_root.path(),
+        &["remote", "set-url", "origin", &writer_url],
+    );
+
+    fixture.discovery = discovery;
+    fixture.writers[1] = LocalWriter::verify(&db, &fixture.git, row.id).unwrap();
+    assert_eq!(
+        fixture.publish(Side::Sender, Action::Offer),
+        Ok(Outcome::Published)
+    );
+    assert_eq!(
+        fixture.publish(Side::Recipient, Action::Acknowledge),
+        Ok(Outcome::Published)
+    );
+}
