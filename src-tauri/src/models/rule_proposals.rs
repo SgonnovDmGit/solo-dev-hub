@@ -205,3 +205,40 @@ pub struct RuleAcceptance {
     pub created_at: String,
     pub updated_at: String,
 }
+
+/// Read-only index backing both the titlebar badges and their Rules destinations.
+#[derive(Debug, Default, Serialize)]
+pub struct RuleProposalsSummary {
+    pub pending: Vec<PendingRuleProposal>,
+    pub decisions: Vec<RuleProposalDecisionNotice>,
+    pub scan_errors: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PendingRuleProposal {
+    pub repo_id: i64,
+    pub rule: String,
+    pub login: String,
+    pub rev: String,
+    pub held_reason: Option<RuleProposalHold>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleProposalHold {
+    NoCanon,
+    NoProvableBase,
+    CompetingProposals,
+    CanonDiverged,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RuleProposalDecisionNotice {
+    pub repo_id: i64,
+    pub rule: String,
+    pub login: String,
+    pub rev: String,
+    pub recent_auto: bool,
+    pub blocked: bool,
+    pub apply_conflict: bool,
+}

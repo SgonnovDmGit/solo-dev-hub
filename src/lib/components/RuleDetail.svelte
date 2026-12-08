@@ -3,6 +3,7 @@
   import type { RuleEvent, RuleInfo } from '$lib/types';
   import { buildRuleDiff } from '$lib/utils/rule-diff';
   import { GLOBAL_SECTION_FILE, formatRuleDate } from '$lib/utils/rules';
+  import type { ProposalFocus } from '$lib/utils/proposal-badges';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import RuleConflict from './RuleConflict.svelte';
   import RuleDiff from './RuleDiff.svelte';
@@ -18,6 +19,8 @@
     dirty,
     busy,
     conflictGeneration,
+    proposalFocus,
+    proposalVisit,
     onSave,
     onReset,
     onResolve,
@@ -33,6 +36,8 @@
     dirty: boolean;
     busy: boolean;
     conflictGeneration: number;
+    proposalFocus: ProposalFocus | null;
+    proposalVisit: number;
     onSave: () => void;
     onReset: () => void;
     onResolve: (accept: string | null) => void;
@@ -42,6 +47,10 @@
 
   type Tab = 'text' | 'diff' | 'history' | 'proposals';
   let tab = $state<Tab>('text');
+  $effect(() => {
+    void proposalVisit;
+    if (proposalFocus) tab = 'proposals';
+  });
   let showResetConfirm = $state(false);
 
   const isGlobal = $derived(rule.file_name === GLOBAL_SECTION_FILE);
@@ -101,10 +110,12 @@
     </div>
   {/if}
 
-  {#if rule.conflict}
-    <RuleConflict {rule} {busy} generation={conflictGeneration} {onResolve} />
-  {:else}
-    <div class="tabs" role="tablist">
+  <div class="tabs" role="tablist">
+    {#if rule.conflict}
+      <button type="button" role="tab" aria-selected={tab !== 'proposals'} class:active={tab !== 'proposals'} onclick={() => (tab = 'text')}>
+        {$tStore('rules.proposals.textConflict')}
+      </button>
+    {:else}
       <button type="button" role="tab" aria-selected={tab === 'text'} class:active={tab === 'text'} onclick={() => (tab = 'text')}>
         {$tStore('rules.tabText')}
       </button>
@@ -115,11 +126,19 @@
       <button type="button" role="tab" aria-selected={tab === 'history'} class:active={tab === 'history'} onclick={() => (tab = 'history')}>
         {$tStore('rules.tabHistory')} · {events.length}
       </button>
-      <button type="button" role="tab" aria-selected={tab === 'proposals'} class:active={tab === 'proposals'} onclick={() => (tab = 'proposals')}>
-        {$tStore('rules.proposals.title')}
-      </button>
-    </div>
+    {/if}
+    <button type="button" role="tab" aria-selected={tab === 'proposals'} class:active={tab === 'proposals'} onclick={() => (tab = 'proposals')}>
+      {$tStore('rules.proposals.title')}
+    </button>
+  </div>
 
+  {#if tab === 'proposals'}
+    <div class="pane">
+      <RuleProposals {rule} generation={conflictGeneration} focus={proposalFocus} {onChanged} />
+    </div>
+  {:else if rule.conflict}
+    <RuleConflict {rule} {busy} generation={conflictGeneration} {onResolve} />
+  {:else}
     {#if tab === 'text'}
       <textarea class="editor" bind:value={edited} spellcheck="false" readonly={followed}></textarea>
       {#if followed}
@@ -145,10 +164,6 @@
     {:else if tab === 'history'}
       <div class="pane">
         <RuleHistory {events} />
-      </div>
-    {:else}
-      <div class="pane">
-        <RuleProposals {rule} generation={conflictGeneration} {onChanged} />
       </div>
     {/if}
   {/if}

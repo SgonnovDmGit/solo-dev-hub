@@ -15,8 +15,9 @@ use crate::db::AppDb;
 use crate::git_ops::{commit_paths, current_branch, GitBinary};
 use crate::git_sync::{self, FileChange, FileContent};
 use crate::models::{
-    acceptance_pub_state, acceptance_status, decision_action, proposal_status, RuleAcceptance,
-    RuleDecisionFile, RuleProposalFile, RuleProposalView,
+    acceptance_pub_state, acceptance_status, decision_action, proposal_status, PendingRuleProposal,
+    RuleAcceptance, RuleDecisionFile, RuleProposalFile, RuleProposalHold, RuleProposalView,
+    RuleProposalsSummary,
 };
 use crate::sync::rule_proposals as rp;
 use crate::sync::shared_structure::{self as ss, ProjectStructure};
@@ -446,17 +447,20 @@ pub(crate) fn list_owner_proposals(
     Ok(out)
 }
 
-/// The proposals of one shared repo — the owner's read comes off the local
-/// dev tip, the contributor's off its own rows; either way the sweeps ran
-/// first so the answer is the freshest the machine could reach.
+/// The proposals of one shared repo — read from the owner's dev union or
+/// from the contributor's own rows. Normal pane reads run sweeps first;
+/// badge drill-down observes the states as indexed, without resuming work.
 #[tauri::command(async)]
 pub fn list_rule_proposals(
     db: State<AppDb>,
     repo_id: i64,
+    read_only: Option<bool>,
 ) -> Result<Vec<RuleProposalView>, String> {
     let git = crate::git_ops::cached_git();
-    let claude = dirs::home_dir().map(|h| h.join(".claude"));
-    sweep_repo_rule_channel(&db, git.as_ref(), repo_id, claude.as_deref());
+    if !read_only.unwrap_or(false) {
+        let claude = dirs::home_dir().map(|h| h.join(".claude"));
+        sweep_repo_rule_channel(&db, git.as_ref(), repo_id, claude.as_deref());
+    }
     let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
     let state = db.get_shared_state(repo_id).map_err(|e| e.to_string())?;
     if state.shared_mode && state.shared_role.as_deref() == Some("main") {
@@ -465,16 +469,19 @@ pub fn list_rule_proposals(
     list_contributor_proposals(&db, git.as_ref(), &repo)
 }
 
-/// Owner: the decision pipeline rows for the repo — the sweeps run first
-/// so unfinished rows resume before they are shown.
+/// Owner: decision pipeline rows, with the same read-only option as the
+/// proposal list so opening a blocked notice does not retry publication.
 #[tauri::command(async)]
 pub fn list_rule_acceptances(
     db: State<AppDb>,
     repo_id: i64,
+    read_only: Option<bool>,
 ) -> Result<Vec<RuleAcceptance>, String> {
-    let git = crate::git_ops::cached_git();
-    let claude = dirs::home_dir().map(|h| h.join(".claude"));
-    sweep_repo_rule_channel(&db, git.as_ref(), repo_id, claude.as_deref());
+    if !read_only.unwrap_or(false) {
+        let git = crate::git_ops::cached_git();
+        let claude = dirs::home_dir().map(|h| h.join(".claude"));
+        sweep_repo_rule_channel(&db, git.as_ref(), repo_id, claude.as_deref());
+    }
     db.list_rule_acceptances(repo_id).map_err(|e| e.to_string())
 }
 
@@ -1027,10 +1034,7 @@ pub(crate) fn scan_open_candidates(db: &AppDb) -> OpenScan {
         catalogs: Default::default(),
         scan_errors: Vec::new(),
     };
-    let Some(git) = crate::git_ops::cached_git() else {
-        out.scan_errors.push("git: not available".to_string());
-        return out;
-    };
+    let mut git = None;
     let repos = match db.list_all_repos() {
         Ok(repos) => repos,
         Err(e) => {
@@ -1063,12 +1067,17 @@ pub(crate) fn scan_open_candidates(db: &AppDb) -> OpenScan {
                 continue;
             }
         };
+        let Some(git) = git.get_or_insert_with(crate::git_ops::cached_git).as_ref() else {
+            out.scan_errors
+                .push(format!("{}: git not available", label));
+            continue;
+        };
         let Some(dev_branch) = dev_branch_for(db, repo.id, &root) else {
             out.scan_errors
                 .push(format!("{}: shared dev branch unknown", label));
             continue;
         };
-        let (cats, catalog_issues) = catalogs_with_issues(Some(&git), &root, &dev_branch, db);
+        let (cats, catalog_issues) = catalogs_with_issues(Some(git), &root, &dev_branch, db);
         out.catalogs.insert(
             repo.id,
             CatalogRevision {
@@ -1323,60 +1332,68 @@ fn prepare_auto_group(
     Ok((intents.len() as u32, held))
 }
 
-/// What the header chip shows. All three numbers derive from live state —
-/// nothing here is a stored counter that could drift from the truth.
-#[derive(serde::Serialize, Clone)]
-pub struct RuleProposalsSummary {
-    /// Proposals waiting for the owner's click: every open one of a manual
-    /// repo, plus the machine-held ones of auto repos (a clean auto
-    /// proposal is the machine's business, not the owner's).
-    pub open_manual: u32,
-    /// Held-by-conflict proposals exist, a receipt's publication is blocked,
-    /// or the portfolio scan itself is incomplete — the chip goes red even
-    /// with nothing to click.
-    pub attention: bool,
-    /// Machine decisions of the last 72 hours — the persisted
-    /// "auto-decided: N" surface.
-    pub auto_decided_recent: u32,
-}
-
 #[tauri::command(async)]
 pub fn rule_proposals_summary(db: State<AppDb>) -> Result<RuleProposalsSummary, String> {
-    let scan = scan_open_candidates(&db);
-    let candidates = &scan.candidates;
-    let mut open_manual = 0u32;
-    let mut held = false;
-    for c in candidates {
-        if !c.auto {
-            open_manual += 1;
-            continue;
+    Ok(summarize_proposals(&db, scan_open_candidates(&db)))
+}
+
+fn summarize_proposals(db: &AppDb, scan: OpenScan) -> RuleProposalsSummary {
+    let mut summary = RuleProposalsSummary {
+        scan_errors: scan.scan_errors,
+        ..Default::default()
+    };
+    let mut groups = std::collections::BTreeMap::<&str, Vec<&AutoCandidate>>::new();
+    for candidate in &scan.candidates {
+        groups.entry(&candidate.rule).or_default().push(candidate);
+    }
+    for (rule, group) in groups {
+        let texts: Vec<_> = group.iter().map(|c| c.text.as_str()).collect();
+        let canon_hash = group.iter().any(|c| c.auto).then(|| {
+            db.get_template_file("_global", &format!("skill.{rule}.md.tmpl"))
+                .map(|template| template.map(|t| rp::sha256_hex(t.content.as_bytes())))
+        });
+        if let Some(Err(err)) = &canon_hash {
+            summary
+                .scan_errors
+                .push(format!("{rule}: canon read failed: {err}"));
         }
-        let texts: Vec<&str> = candidates
-            .iter()
-            .filter(|o| o.rule == c.rule)
-            .map(|o| o.text.as_str())
-            .collect();
-        let canon = db
-            .get_template_file("_global", &format!("skill.{}.md.tmpl", c.rule))
-            .ok()
-            .flatten()
-            .map(|t| t.content)
-            .unwrap_or_default();
-        let canon_hash = rp::sha256_hex(canon.as_bytes());
-        if rp::auto_verdict(c.base_canon_hash.as_deref(), &canon_hash, &texts)
-            != rp::AutoVerdict::Clean
-        {
-            open_manual += 1;
-            held = true;
+        for c in group {
+            let held_reason = if c.auto {
+                let Some(Ok(hash)) = &canon_hash else {
+                    continue;
+                };
+                Some(match hash {
+                    None => RuleProposalHold::NoCanon,
+                    Some(hash) => {
+                        match rp::auto_verdict(c.base_canon_hash.as_deref(), hash, &texts) {
+                            rp::AutoVerdict::Clean => continue,
+                            rp::AutoVerdict::NoProvableBase => RuleProposalHold::NoProvableBase,
+                            rp::AutoVerdict::CompetingProposals => {
+                                RuleProposalHold::CompetingProposals
+                            }
+                            rp::AutoVerdict::CanonDiverged => RuleProposalHold::CanonDiverged,
+                        }
+                    }
+                })
+            } else {
+                None
+            };
+            summary.pending.push(PendingRuleProposal {
+                repo_id: c.repo_id,
+                rule: c.rule.clone(),
+                login: c.login.clone(),
+                rev: c.rev.clone(),
+                held_reason,
+            });
         }
     }
-    let blocked = db.count_blocked_rule_receipts().unwrap_or(0);
-    let auto_decided_recent = db.count_recent_auto_decided().unwrap_or(0);
-    Ok(RuleProposalsSummary {
-        open_manual,
-        attention: held || blocked > 0 || !scan.scan_errors.is_empty(),
-        auto_decided_recent,
-    })
+    match db.rule_proposal_decision_notices() {
+        Ok(notices) => summary.decisions = notices,
+        Err(err) => summary
+            .scan_errors
+            .push(format!("decisions: read failed: {err}")),
+    }
+    summary
 }
 
 /// The owner decision command.
@@ -1504,6 +1521,109 @@ mod tests {
             base_canon_hash: None,
             updated_at: String::new(),
         }
+    }
+
+    #[test]
+    fn proposal_badge_indexes_exact_pending_versions_and_explains_holds() {
+        let db = db();
+        let base = rp::sha256_hex(b"CANON");
+        let candidate =
+            |repo_id, rule: &str, rev: &str, text: &str, auto, hash: Option<&str>| AutoCandidate {
+                repo_id,
+                rule: rule.into(),
+                login: "helper".into(),
+                text: text.into(),
+                base_canon_hash: hash.map(str::to_owned),
+                rev: rev.into(),
+                seq: 1,
+                auto,
+            };
+        let scan = |candidates| OpenScan {
+            candidates,
+            catalogs: Default::default(),
+            scan_errors: Vec::new(),
+        };
+        let ready = summarize_proposals(
+            &db,
+            scan(vec![candidate(
+                1,
+                "sdh-alpha",
+                "clean",
+                "A",
+                true,
+                Some(&base),
+            )]),
+        );
+        assert!(ready.pending.is_empty());
+        assert!(ready.decisions.is_empty());
+        assert!(ready.scan_errors.is_empty());
+
+        let mixed = summarize_proposals(
+            &db,
+            scan(vec![
+                candidate(1, "sdh-alpha", "competing", "A", true, Some(&base)),
+                candidate(2, "sdh-alpha", "manual", "B", false, Some(&base)),
+                candidate(3, "sdh-alpha", "legacy", "A", true, None),
+                candidate(4, "sdh-no-canon", "missing", "A", true, Some(&base)),
+            ]),
+        );
+        let labels: Vec<_> = mixed
+            .pending
+            .iter()
+            .map(|p| (p.repo_id, p.rev.as_str(), p.held_reason.as_ref()))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                (1, "competing", Some(&RuleProposalHold::CompetingProposals)),
+                (2, "manual", None),
+                (3, "legacy", Some(&RuleProposalHold::NoProvableBase)),
+                (4, "missing", Some(&RuleProposalHold::NoCanon)),
+            ]
+        );
+        let diverged = summarize_proposals(
+            &db,
+            scan(vec![candidate(
+                1,
+                "sdh-alpha",
+                "moved",
+                "A",
+                true,
+                Some("old"),
+            )]),
+        );
+        assert_eq!(
+            diverged.pending[0].held_reason,
+            Some(RuleProposalHold::CanonDiverged)
+        );
+    }
+
+    #[test]
+    fn proposal_badge_distinguishes_empty_portfolio_scan_failure_and_db_read_failure() {
+        let db = db();
+        let empty = summarize_proposals(&db, scan_open_candidates(&db));
+        assert!(
+            empty.pending.is_empty() && empty.decisions.is_empty() && empty.scan_errors.is_empty()
+        );
+
+        db.set_shared_role(1, Some("main")).unwrap();
+        let missing_checkout = summarize_proposals(&db, scan_open_candidates(&db));
+        assert!(missing_checkout.pending.is_empty() && missing_checkout.decisions.is_empty());
+        assert!(missing_checkout
+            .scan_errors
+            .iter()
+            .any(|e| e.contains("Owner/api: no local checkout")));
+
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("DROP TABLE rule_acceptances", [])
+            .unwrap();
+        let unreadable = summarize_proposals(&db, scan_open_candidates(&db));
+        assert!(unreadable
+            .scan_errors
+            .iter()
+            .any(|e| e.contains("decisions: read failed")));
     }
 
     // The fail-closed scan regression lives in `db::rule_proposals::tests` so

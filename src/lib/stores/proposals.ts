@@ -1,17 +1,14 @@
-// T-000264: the header chip's store. The summary is derived on the backend
-// from live state (scan + acceptance rows), so polling never lies about
-// persistence — after a restart the same numbers reappear, which is what
-// makes the "auto-decided: N" surface a persisted notification without a
-// notification store.
+// Proposal badge and drill-down share the last read-only scan + decision index.
 import { writable } from 'svelte/store';
 import { ruleProposalsSummary } from '$lib/api/tauri-commands/templates';
 import type { RuleProposalsSummary } from '$lib/types';
 
 export const proposalsSummary = writable<RuleProposalsSummary>({
-  open_manual: 0,
-  attention: false,
-  auto_decided_recent: 0,
+  pending: [],
+  decisions: [],
+  scan_errors: [],
 });
+export const proposalsSummaryError = writable<string | null>(null);
 
 let timer: ReturnType<typeof setInterval> | null = null;
 let inflight = false;
@@ -23,10 +20,13 @@ export async function refreshProposalsSummary(force = true): Promise<void> {
   inflight = true;
   try {
     const summary = await ruleProposalsSummary();
-    if (request === generation) proposalsSummary.set(summary);
-  } catch {
-    // A failed read keeps the last numbers — a chip that flickers to empty
-    // on every transient error would cry wolf.
+    if (request === generation) {
+      proposalsSummary.set(summary);
+      proposalsSummaryError.set(null);
+    }
+  } catch (error) {
+    // Keep known entries but surface the read failure separately from the counts.
+    if (request === generation) proposalsSummaryError.set(String(error) || '—');
   } finally {
     if (request === generation) inflight = false;
   }

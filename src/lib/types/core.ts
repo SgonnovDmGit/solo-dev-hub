@@ -58,15 +58,31 @@ export interface RepoSharedState {
   rule_proposals_mode: string;
 }
 
-/** T-000264: the header chip's numbers — all derived from live state. */
+export type RuleProposalHold = 'no_canon' | 'no_provable_base' | 'competing_proposals' | 'canon_diverged';
+
+interface RuleProposalRef {
+  repo_id: number;
+  rule: string;
+  login: string;
+  rev: string;
+}
+
+export interface PendingRuleProposal extends RuleProposalRef {
+  held_reason: RuleProposalHold | null;
+}
+
+export interface RuleProposalDecisionNotice extends RuleProposalRef {
+  recent_auto: boolean;
+  blocked: boolean;
+  apply_conflict: boolean;
+}
+
+/** Read-only index shared by the titlebar badges and their Rules destinations. */
 export interface RuleProposalsSummary {
-  /** Open proposals waiting for the owner's click (manual repos: all;
-   *  auto repos: the machine-held ones). */
-  open_manual: number;
-  /** Held-by-conflict proposals or a blocked receipt publication exist. */
-  attention: boolean;
-  /** Machine decisions of the last 72 hours. */
-  auto_decided_recent: number;
+  /** Manual proposals and auto proposals that need a decision by the owner. */
+  pending: PendingRuleProposal[];
+  decisions: RuleProposalDecisionNotice[];
+  scan_errors: string[];
 }
 
 export interface RenderedFile {
