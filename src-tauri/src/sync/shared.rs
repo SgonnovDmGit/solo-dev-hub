@@ -45,7 +45,7 @@ use crate::sync::autocommit::{
 use crate::sync::edit_clocks::{PROTOCOL_PATH, RECOVERED_CHRONOLOGY_VERSION};
 use crate::sync::merge_by_id::{
     has_stale_remote_state, kind_for_path, merge_shared_bytes, merge_shared_file_clocked,
-    merge_shared_file_with_ancestors,
+    merge_shared_file_with_ancestors, MergeError,
 };
 use crate::sync::shared_structure::{
     self as ss, ApproveJoinResult, DiscoverOutcome, JoinRequest, ProjectStructure, Role,
@@ -3016,7 +3016,7 @@ fn shared_plan_changes(
                         Ok(m) if m.as_bytes() == theirs.as_slice() => Plan::Skip,
                         // Merged bytes are NEW content, not an existing blob.
                         Ok(m) => Plan::Write(FileContent::Bytes(m.into_bytes())),
-                        Err(e) if chronology => {
+                        Err(e) if chronology || e == MergeError::UnprovenStructure => {
                             clock_diags.push(format!("{path}: {e}; content and ledger held"));
                             changes.retain(|c| c.rel_path != Path::new(&clock));
                             continue;
@@ -8797,6 +8797,7 @@ fn activation_delivery(
     tip: &str,
     login: &str,
     content_scope: &[String],
+    authority: (&str, &ProjectStructure),
 ) -> Result<String, String> {
     use crate::sync::edit_clocks::{encoded_ledger_path, ledger_path, CLOCKS_DIR};
     if protocol_blob(git, root, tip)?.as_deref() == Some(marker) {
@@ -8871,6 +8872,63 @@ fn activation_delivery(
             };
             let theirs = read(to.get(rel))?;
             let ours = read(from.get(rel))?;
+            if let Some(kind) = kind_for_path(rel) {
+                let document = |bytes: Option<&[u8]>| {
+                    std::str::from_utf8(bytes.unwrap_or_default())
+                        .map(|s| crate::sync::merge_by_id::parse(kind, s))
+                        .map_err(|e| format!("{rel}: {e}"))
+                };
+                if super::heading_occurrences::differs(
+                    &document(ours.as_deref())?,
+                    &document(theirs.as_deref())?,
+                    |key| {
+                        union
+                            .tombstone(&crate::sync::edit_clocks::header_key(key), now)
+                            .is_some()
+                    },
+                ) {
+                    // A one-key journal union cannot deliver a partial
+                    // heading deletion. Use the published owner origin
+                    // and enrolled history, not a checkout-only marker.
+                    let (published_dev, structure) = authority;
+                    if protocol_blob(git, root, published_dev)?.as_deref() != Some(marker) {
+                        return Err(format!(
+                            "{rel}: await published owner activation for occurrence proof"
+                        ));
+                    }
+                    let origin = edit_history::ActivationOrigin::find(
+                        git,
+                        root,
+                        published_dev,
+                        marker,
+                        &structure.main.login,
+                    )?;
+                    let tips = structure
+                        .participants
+                        .iter()
+                        .map(|p| {
+                            git_sync::rev_parse(git, root, &remote_ref(&p.branch))?.ok_or_else(
+                                || format!("{rel}: {} has no fetched occurrence history", p.branch),
+                            )
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    changes.extend(edit_history::recovery_changes(
+                        git,
+                        root,
+                        tip,
+                        tips.into_iter()
+                            .chain([published_dev.to_owned(), tip.to_owned()])
+                            .collect(),
+                        vec![rel.clone(), CLOCKS_DIR.into()],
+                        enrolled_editors(structure),
+                        false,
+                        now,
+                        Some(&origin),
+                        false,
+                    )?);
+                    continue;
+                }
+            }
             let projected = edit_history::RecoveredPath::project(
                 rel,
                 theirs.as_deref(),
@@ -8960,8 +9018,8 @@ fn push_recipients(
     let root = pass.root.clone();
     let mut onto_remote: Vec<(String, String)> = Vec::new();
     let mut fetched_tips = HashMap::new();
-    if pass.role == Some(Role::Main) && pass.owner_protocol.is_some() {
-        let verify = || -> Result<(), String> {
+    let authority = if pass.role == Some(Role::Main) && pass.owner_protocol.is_some() {
+        let verify = || -> Result<_, String> {
             let local = pass
                 .structure
                 .as_ref()
@@ -8972,17 +9030,22 @@ fn push_recipients(
             if trusted.main != local.main || !ss::logins_equal(&trusted.main.login, &pass.login) {
                 return Err("the owner identity or branch changed before publication".into());
             }
-            Ok(())
+            Ok((dev, trusted))
         };
-        if let Err(e) = verify() {
-            pass.issue(
-                repo_issue(Code::SharedClockDegraded, &pass.repo)
-                    .target(PROTOCOL_PATH)
-                    .detail(e),
-            );
-            return;
+        match verify() {
+            Ok(binding) => Some(binding),
+            Err(e) => {
+                pass.issue(
+                    repo_issue(Code::SharedClockDegraded, &pass.repo)
+                        .target(PROTOCOL_PATH)
+                        .detail(e),
+                );
+                return;
+            }
         }
-    }
+    } else {
+        None
+    };
     for b in pass.recipients.clone() {
         let is_current = cur.is_some_and(|c| same_branch(c, &b));
         if pass.is_blocked(&b) {
@@ -9149,6 +9212,8 @@ fn push_recipients(
             .into_iter()
             .filter_map(|(branch, tip)| {
                 let planned = (|| {
+                    let (published_dev, structure) =
+                        authority.as_ref().ok_or("no verified owner authority")?;
                     let candidate = activation_delivery(
                         git,
                         &root,
@@ -9157,6 +9222,7 @@ fn push_recipients(
                         &tip,
                         &pass.login,
                         plumb_spec,
+                        (published_dev, structure),
                     )?;
                     Ok::<_, String>(
                         (fetched_tips[&branch].as_deref() != Some(&candidate)).then_some(candidate),

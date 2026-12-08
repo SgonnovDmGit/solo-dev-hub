@@ -3,9 +3,11 @@
 use super::{git_sync, path_in_specs, uses_whole_file_clock, FileChange, FileContent, GitBinary};
 use crate::sync::clock_stamp::committed_edit_delta;
 use crate::sync::edit_clocks::{
-    encoded_ledger_path, ledger_path, pick_winner, ClockEntry, ClockLedger, MAX_BYTES,
+    encoded_ledger_path, header_key, ledger_path, pick_winner, value_hash, ClockEntry, ClockLedger,
+    MAX_BYTES, STRUCTURE_KEY,
 };
-use crate::sync::merge_by_id::{kind_for_path, merge_shared_file_clocked};
+use crate::sync::heading_occurrences::{self, Occurrence, OccurrenceEdit};
+use crate::sync::merge_by_id::{kind_for_path, merge_shared_file_projection, parse};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -78,9 +80,40 @@ fn activation_seeds(
 pub(super) struct RecoveredPath {
     winners: BTreeMap<String, EditEvent>,
     newest_manual: BTreeMap<String, Vec<EditEvent>>,
+    occurrences: BTreeMap<Occurrence, (OccurrenceEdit, EditEvent)>,
+}
+
+#[derive(Default)]
+struct PathEdits {
+    keys: BTreeMap<String, EditEvent>,
+    occurrences: Vec<OccurrenceEdit>,
+    occurrence_event: Option<EditEvent>,
 }
 
 impl RecoveredPath {
+    fn add_delta(&mut self, delta: PathEdits) {
+        if let Some(structure) = delta
+            .keys
+            .get(STRUCTURE_KEY)
+            .or(delta.occurrence_event.as_ref())
+        {
+            for edit in delta.occurrences {
+                let wins = self.occurrences.get(&edit.slot).is_none_or(|(_, old)| {
+                    if old.entry == structure.entry {
+                        structure.commit < old.commit
+                    } else {
+                        pick_winner(&old.entry, &structure.entry) == &structure.entry
+                    }
+                });
+                if wins {
+                    self.occurrences
+                        .insert(edit.slot.clone(), (edit, structure.clone()));
+                }
+            }
+        }
+        self.add(delta.keys);
+    }
+
     pub(super) fn add(&mut self, events: BTreeMap<String, EditEvent>) {
         for (key, event) in events {
             if event.entry.src.starts_with("m:") {
@@ -215,6 +248,17 @@ impl RecoveredPath {
         ledger: &ClockLedger,
         now: i64,
     ) -> Result<Option<Vec<u8>>, String> {
+        Self::default().project_recovered(path, current, alternatives, ledger, now)
+    }
+
+    fn project_recovered<'a>(
+        &self,
+        path: &str,
+        current: Option<&[u8]>,
+        alternatives: impl IntoIterator<Item = Result<Cow<'a, [u8]>, String>>,
+        ledger: &ClockLedger,
+        now: i64,
+    ) -> Result<Option<Vec<u8>>, String> {
         use crate::sync::edit_clocks::FILE_KEY;
         let Some(kind) = kind_for_path(path) else {
             if ledger.tombstone(FILE_KEY, now).is_some() {
@@ -234,21 +278,44 @@ impl RecoveredPath {
                 "{path}: no blob matches the winning whole-file stamp"
             ));
         };
-        if let Some(current) = current {
-            if Self::verify_document(path, current, ledger, now, false).is_ok() {
-                return Ok(Some(current.to_vec()));
-            }
-        }
-
         let decode = |value: &[u8]| {
             String::from_utf8(super::normalize(value.to_vec()))
                 .map_err(|e| format!("{path}: invalid shared text: {e}"))
         };
+        let apply_occurrences = |mut text: String| -> Result<String, String> {
+            for (slot, (edit, event)) in &self.occurrences {
+                let header = header_key(&slot.section);
+                if event.entry.is_quarantined(now) {
+                    return Err(format!("{path}: edit {} freezes {header}", event.commit));
+                }
+                if ledger.tombstone(&header, now).is_some() {
+                    continue;
+                }
+                if let Some(projected) = heading_occurrences::project(kind, &text, edit)
+                    .map_err(|e| format!("{path}: {e}"))?
+                {
+                    text = projected;
+                }
+            }
+            Ok(text)
+        };
+        if let Some(current) = current {
+            if Self::verify_document(path, current, ledger, now, false).is_ok() {
+                if self.occurrences.is_empty() {
+                    return Ok(Some(current.to_vec()));
+                }
+                let decoded = decode(current)?;
+                let projected = apply_occurrences(decoded.clone())?;
+                if projected == decoded {
+                    return Ok(Some(current.to_vec()));
+                }
+            }
+        }
         let mut text = decode(current.unwrap_or_default())?;
         // Even when every tip has the same bytes, the winning ledger may
         // contain tombstones for rows, headers or prose in those bytes.
         let merge = |ours: &str, theirs: &str| {
-            merge_shared_file_clocked(kind, "", None, &[], &[], &[], &[], ours, theirs, ledger)
+            merge_shared_file_projection(kind, ours, theirs, ledger)
                 .map(|(text, _)| text)
                 .map_err(|e| format!("{path}: {e}"))
         };
@@ -259,6 +326,7 @@ impl RecoveredPath {
                 text = merge(&text, &decode(&other)?)?;
             }
         }
+        text = apply_occurrences(text)?;
         Self::verify_document(path, text.as_bytes(), ledger, now, false)?;
         if current == Some(text.as_bytes()) {
             Ok(current.map(<[u8]>::to_vec))
@@ -550,10 +618,18 @@ impl Replay {
                     .entry(path.clone())
                     .or_insert_with(|| Ok(RecoveredPath::default()));
                 if let Ok(recovered) = state {
-                    match commit.events(git, root, path, &blobs, &enrolled, self.policy.as_ref()) {
-                        Ok(events) => {
+                    match commit.events(
+                        git,
+                        root,
+                        path,
+                        &blobs,
+                        &enrolled,
+                        self.policy.as_ref(),
+                        recovered,
+                    ) {
+                        Ok(delta) => {
                             if task_pair && path == super::TODO_REL {
-                                for (key, event) in &events {
+                                for (key, event) in &delta.keys {
                                     if !event.entry.del && is_row_key(key) {
                                         let witness = (event.entry.t, commit.oid.clone());
                                         let witnesses = self
@@ -566,7 +642,7 @@ impl Replay {
                                     }
                                 }
                             }
-                            recovered.add(events);
+                            recovered.add_delta(delta);
                         }
                         Err(e) => *state = Err(e),
                     }
@@ -1227,7 +1303,7 @@ fn recovery_plan(
             let alternatives = candidates
                 .iter()
                 .map(|oid| Ok(Cow::Borrowed(contents[*oid].as_slice())));
-            RecoveredPath::project(path, current, alternatives, &union, now)?
+            evidence.project_recovered(path, current, alternatives, &union, now)?
         } else {
             let alternatives = candidates.chunks(16).flat_map(|batch| {
                 match load_blobs(git, root, batch.to_vec()) {
@@ -1238,7 +1314,7 @@ fn recovery_plan(
                     Err(e) => vec![Err(e)],
                 }
             });
-            RecoveredPath::project(path, current, alternatives, &union, now)?
+            evidence.project_recovered(path, current, alternatives, &union, now)?
         };
         if let Some(bytes) = paired
             .as_deref()
@@ -1392,10 +1468,27 @@ impl HistoryCommit {
         if self.parents.len() > 1 {
             return Err(format!("{}: merge is not an edit event", self.oid));
         }
-        let Some(change) = self.changes.get(path) else {
+        let Some((before, after)) = self.changed_bytes(path, blobs)? else {
             return Ok(ClockLedger::new(path));
         };
-        let get = |blob: &Option<GitBlob>| -> Result<Option<&[u8]>, String> {
+        committed_edit_delta(
+            path,
+            before,
+            after,
+            (&self.author_name, &self.author_email),
+            self.author_time,
+        )
+    }
+
+    fn changed_bytes<'a>(
+        &self,
+        path: &str,
+        blobs: &'a BTreeMap<String, Vec<u8>>,
+    ) -> Result<Option<(Option<&'a [u8]>, Option<&'a [u8]>)>, String> {
+        let Some(change) = self.changes.get(path) else {
+            return Ok(None);
+        };
+        let get = |blob: &Option<GitBlob>| -> Result<Option<&'a [u8]>, String> {
             blob.as_ref()
                 .map(|b| {
                     if !matches!(b.mode.as_str(), "100644" | "100755") {
@@ -1408,13 +1501,7 @@ impl HistoryCommit {
                 })
                 .transpose()
         };
-        committed_edit_delta(
-            path,
-            get(&change.before)?,
-            get(&change.after)?,
-            (&self.author_name, &self.author_email),
-            self.author_time,
-        )
+        Ok(Some((get(&change.before)?, get(&change.after)?)))
     }
 
     pub(super) fn is_service_author(&self) -> bool {
@@ -1488,9 +1575,10 @@ impl HistoryCommit {
         blobs: &BTreeMap<String, Vec<u8>>,
         enrolled: impl Fn(&str) -> bool,
         policy: Option<&WriterPolicy>,
-    ) -> Result<BTreeMap<String, EditEvent>, String> {
+        recovered: &RecoveredPath,
+    ) -> Result<PathEdits, String> {
         if self.parents.len() > 1 || !self.changes.contains_key(path) {
-            return Ok(BTreeMap::new());
+            return Ok(PathEdits::default());
         }
         let service = self.is_service_author();
         if service {
@@ -1513,7 +1601,7 @@ impl HistoryCommit {
                         || (super::is_excluded_file(changed) && change.after.is_none())
                 })
             {
-                return Ok(BTreeMap::new());
+                return Ok(PathEdits::default());
             }
             if !enrolled(&self.participant)
                 || !matches!(
@@ -1537,7 +1625,7 @@ impl HistoryCommit {
                 ));
             }
             if self.subject != "chore(sdh-sync): sync shared files" {
-                return Ok(BTreeMap::new());
+                return Ok(PathEdits::default());
             }
         }
         let delta = self.edit_delta(path, blobs)?;
@@ -1579,7 +1667,50 @@ impl HistoryCommit {
                 },
             );
         }
-        Ok(events)
+        // A move across prose anchors may leave the wire skeleton unchanged.
+        // Only actual manual deltas can supply that extra evidence; transport
+        // still requires an introduced structure stamp.
+        let mut occurrences = Vec::new();
+        let mut occurrence_event = None;
+        if !service || events.contains_key(STRUCTURE_KEY) {
+            if let Some(kind) = kind_for_path(path) {
+                let (before, after) = self.changed_bytes(path, blobs)?.expect("changed path");
+                let document = |value: Option<&[u8]>| {
+                    std::str::from_utf8(value.unwrap_or_default())
+                        .map(|s| parse(kind, s))
+                        .map_err(|e| format!("{path}: {e}"))
+                };
+                occurrences = heading_occurrences::delta(
+                    &document(before)?,
+                    &document(after)?,
+                    |section, text| {
+                        recovered
+                            .occurrences
+                            .keys()
+                            .any(|slot| slot.has_title(section, text))
+                    },
+                )
+                .map_err(|e| format!("{path} at {}: {e}", self.oid))?;
+                if !occurrences.is_empty() && !events.contains_key(STRUCTURE_KEY) {
+                    let hash = value_hash(after.unwrap_or_default());
+                    occurrence_event = Some(EditEvent {
+                        entry: ClockEntry {
+                            h: hash.clone(),
+                            t: self.author_time,
+                            src: format!("m:occurrence:{hash}"),
+                            del: false,
+                        },
+                        value_blob: self.changes[path].after.as_ref().map(|b| b.oid.clone()),
+                        commit: self.oid.clone(),
+                    });
+                }
+            }
+        }
+        Ok(PathEdits {
+            keys: events,
+            occurrences,
+            occurrence_event,
+        })
     }
 }
 
@@ -1885,6 +2016,376 @@ mod tests {
             )
             .unwrap();
         assert_eq!(after_readd.get(key), Some(&real_edit));
+    }
+
+    #[test]
+    #[ignore = "spawns git: slow on Windows; run this regression by name"]
+    fn replay_release_deletions_over_stale_transport() {
+        use crate::sync::shared::{self, test_support::two_installs};
+
+        let fx = two_installs();
+        let root = &fx.main_dir;
+        let path = "docs/todo.md";
+        // Digital-mech-lab: ca11d46b removes a release without cards;
+        // 0bcb9870 removes the first v1.7.0, not the later section with cards.
+        // d100fd72 is a one-parent SDH transport restoring those bytes.
+        let release = "## v1.5.2 — Выпущена\n> Примечание к выпуску\n\n";
+        let title = "## v1.7.0 — Сравнение\n";
+        let row = "- [ ] T-000415 | исходная задача | 2 | high | open | 2026-12-01";
+        let new_row = row.replace("исходная", "новая");
+        let neighbor = "Соседнее примечание к v1.6.0\n";
+        let paragraph = "Лишний самостоятельный абзац\n\n";
+        let before = format!(
+            "# Todo\n\n{paragraph}{release}## v1.6.0\n{neighbor}\n{title}\n\
+             Примечание перед v1.6.1\n\n## v1.6.1\nКонтекст соседнего блока\n\n{title}{row}\n"
+        );
+        let no_release = before.replace(release, "");
+        let no_paragraph = no_release.replace(paragraph, "");
+        let cleaned = no_paragraph.replacen(title, "", 1);
+        let commit = |subject: &str, sec| {
+            let date = format!("--date=@{sec} +0000");
+            g(root, &["commit", "-qam", subject, &date]);
+        };
+        let structure = serde_json::from_value::<shared::ProjectStructure>(serde_json::json!({
+            "format": 1,
+            "project": {"name": "Acme", "type": "standard"},
+            "main": {"login": "Owner", "dev_branch": "dev"},
+            "repos": [{"github": "Owner/api", "role": "server"}],
+            "microservices": [],
+            "participants": [{"login": "helper", "branch": "helper-dev", "band_start": 500000}]
+        }))
+        .unwrap();
+        write(
+            root,
+            shared::STRUCTURE_REL_PATH,
+            &serde_json::to_string(&structure).unwrap(),
+        );
+        write(root, path, &before);
+        g(root, &["add", path, shared::STRUCTURE_REL_PATH]);
+        commit("initial release sections", 100);
+        g(root, &["branch", "helper-dev"]);
+        write(root, path, &no_release);
+        commit("remove released block", 200);
+        write(root, path, &no_paragraph);
+        commit("remove free paragraph", 250);
+        write(root, path, &cleaned);
+        commit("remove duplicate title", 300);
+        write(root, path, &before);
+        g(
+            root,
+            &[
+                "-c",
+                "user.name=Solo Dev Hub",
+                "-c",
+                "user.email=noreply@solodevhub.app",
+                "commit",
+                "-qam",
+                "chore(sdh-sync): sync shared files",
+                "-m",
+                "SDH-Participant: helper",
+                "--date=@500 +0000",
+            ],
+        );
+        let stale = g(root, &["rev-parse", "HEAD"]);
+        g(root, &["switch", "-q", "helper-dev"]);
+        // An independent, genuinely newer structure edit (not just a row
+        // field edit) also must not renew the old title.
+        let independently_edited = format!(
+            "{}\n## v1.8.0\nСоседний новый блок\n",
+            before.replace(row, &new_row)
+        );
+        write(root, path, &independently_edited);
+        commit("new task wording and independent section", 400);
+        let other = g(root, &["rev-parse", "HEAD"]);
+        let git = gb();
+        let plan = || {
+            recovery_plan(
+                &git,
+                root,
+                &stale,
+                BTreeSet::from([stale.clone(), other.clone()]),
+                vec![path.into(), crate::sync::edit_clocks::CLOCKS_DIR.into()],
+                BTreeSet::from(["helper".into(), "owner".into()]),
+                true,
+                600,
+                None,
+                true,
+                false,
+            )
+            .unwrap()
+            .require_complete()
+            .unwrap()
+        };
+        let changes = plan();
+        let content = changes
+            .iter()
+            .find_map(|change| match &change.content {
+                Some(FileContent::Bytes(bytes)) if change.rel_path == Path::new(path) => {
+                    Some(std::str::from_utf8(bytes).unwrap())
+                }
+                _ => None,
+            })
+            .expect("repair must change stale text");
+        assert!(!content.contains("v1.5.2"), "{content}");
+        assert!(!content.contains(paragraph.trim()), "{content}");
+        assert_eq!(content.matches(title).count(), 1, "{content}");
+        assert!(content.contains(&format!("{title}{new_row}")), "{content}");
+        assert!(content.contains(neighbor), "{content}");
+        assert!(
+            content.contains("## v1.8.0\nСоседний новый блок"),
+            "{content}"
+        );
+
+        // First deliver a repaired v1 activation to the still-stale helper.
+        let clock = ledger_path(path);
+        let mut protocol = crate::sync::edit_clocks::parse_protocol(
+            crate::sync::edit_clocks::render_protocol("2026-01-01T00:00:00Z", &stale).as_bytes(),
+        )
+        .unwrap();
+        let marker_change = |protocol: &crate::sync::edit_clocks::ProtocolFile| FileChange {
+            rel_path: shared::PROTOCOL_PATH.into(),
+            content: Some(FileContent::Bytes(serde_json::to_vec(protocol).unwrap())),
+        };
+        let service_commit = |parent: &str, changes: &[FileChange], subject: &str| {
+            git_sync::commit_files_onto_rev(
+                &git,
+                root,
+                parent,
+                changes,
+                &format!("{subject}\n\nSDH-Participant: owner"),
+                shared::SDH_COMMIT_NAME,
+                shared::SDH_COMMIT_EMAIL,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let mut activation = changes.clone();
+        activation.push(marker_change(&protocol));
+        let activated = service_commit(&stale, &activation, shared::ACTIVATION_SUBJECT);
+        let publish = |tip: &str| {
+            g(
+                root,
+                &[
+                    "push",
+                    "-q",
+                    "origin",
+                    &format!("{tip}:refs/heads/dev"),
+                    "helper-dev",
+                ],
+            )
+        };
+        publish(&activated);
+        git_sync::fetch_shared_heads(&git, root).unwrap();
+        let marker = shared::protocol_blob(&git, root, &activated)
+            .unwrap()
+            .unwrap();
+        let delivered = shared::activation_delivery(
+            &git,
+            root,
+            &activated,
+            &marker,
+            &other,
+            "owner",
+            &[path.into()],
+            (&activated, &structure),
+        )
+        .unwrap();
+        assert_eq!(
+            g(root, &["show", &format!("{delivered}:{path}")]),
+            content.trim()
+        );
+        assert_eq!(
+            shared::protocol_blob(&git, root, &delivered)
+                .unwrap()
+                .as_deref(),
+            Some(marker.as_str())
+        );
+
+        // Begin active v2 with a stale canonical document. Exercise actual
+        // checked repair publication (the same path ordinary owner sync calls).
+        protocol.chronology = shared::RECOVERED_CHRONOLOGY_VERSION;
+        let transitioned = service_commit(
+            &activated,
+            &[
+                marker_change(&protocol),
+                FileChange {
+                    rel_path: path.into(),
+                    content: Some(FileContent::Bytes(before.as_bytes().to_vec())),
+                },
+            ],
+            shared::HISTORY_REPAIR_SUBJECT,
+        );
+        publish(&transitioned);
+        g(root, &["switch", "-q", "dev"]);
+        let repo = fx.main_db.get_repository(fx.main_repo).unwrap();
+        let mut pass = shared::new_pass(&repo, root, "Owner");
+        pass.role = Some(shared::Role::Main);
+        pass.structure = Some(structure);
+        pass.own_branch = Some("dev".into());
+        pass.recipients = vec!["dev".into(), "helper-dev".into()];
+        pass.fetched = true;
+        let repair = |pass: &mut shared::RepoPass| {
+            git_sync::fetch_shared_heads(&git, root).unwrap();
+            shared::repair_published_history(&fx.main_db, &git, pass).unwrap()
+        };
+        let pull =
+            |dir: &Path, branch: &str| g(dir, &["pull", "-q", "--ff-only", "origin", branch]);
+        let refs = || {
+            [
+                fx.remote_rev("dev").unwrap(),
+                fx.remote_rev("helper-dev").unwrap(),
+            ]
+        };
+        assert!(repair(&mut pass));
+        let fixed = refs();
+        for _ in 0..2 {
+            assert!(!repair(&mut pass));
+            assert_eq!(refs(), fixed);
+            for (dir, branch) in [(root, "dev"), (&fx.helper_dir, "helper-dev")] {
+                pull(dir, branch);
+                assert_eq!(g(dir, &["show", "HEAD:docs/todo.md"]), content.trim());
+                let journal = ClockLedger::parse_at(
+                    fx.remote_file(branch, &clock).unwrap().as_bytes(),
+                    &clock,
+                )
+                .unwrap();
+                assert!(journal.get("h:v1.5.2").unwrap().del);
+                assert_eq!(journal.get("h:v1.5.2").unwrap().t, 200);
+                assert_eq!(journal.get(STRUCTURE_KEY).unwrap().t, 400);
+            }
+        }
+        let readd = content
+            .replace("## v1.6.0", &format!("{release}## v1.6.0"))
+            .replace(
+                "Примечание перед v1.6.1",
+                &format!("{title}Примечание перед v1.6.1"),
+            );
+        write(root, path, &readd);
+        commit("explicitly re-add the release and the removed title", 700);
+        g(root, &["push", "-q", "origin", "dev"]);
+        assert!(repair(&mut pass));
+        let fixed_after_readd = refs();
+        for _ in 0..2 {
+            assert!(!repair(&mut pass));
+            assert_eq!(refs(), fixed_after_readd);
+            for (dir, branch) in [(root, "dev"), (&fx.helper_dir, "helper-dev")] {
+                pull(dir, branch);
+                let delivered = g(dir, &["show", "HEAD:docs/todo.md"]);
+                assert_eq!(delivered.matches(title).count(), 2);
+                assert_eq!(delivered.matches("## v1.5.2").count(), 1);
+                assert!(delivered.contains(&new_row), "{delivered}");
+                assert!(!delivered.contains(paragraph.trim()), "{delivered}");
+                let journal = ClockLedger::parse_at(
+                    fx.remote_file(branch, &clock).unwrap().as_bytes(),
+                    &clock,
+                )
+                .unwrap();
+                assert_eq!(journal.get(STRUCTURE_KEY).unwrap().t, 700);
+                assert!(!journal.get("h:v1.5.2").unwrap().del);
+                assert_eq!(journal.get("h:v1.5.2").unwrap().t, 700);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "spawns git: run this regression by name"]
+    fn replay_same_count_heading_swap_keeps_the_later_slot() {
+        for separator in ["C\n", "## v1.8.0\nC\n"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            g(root, &["init", "-qb", "dev"]);
+            configure(root);
+            let path = "docs/todo.md";
+            let title = "## v1.7.0\n";
+            let original = format!("# Todo\nA\n{title}B\n{separator}{title}D\n");
+            let first_removed = original.replacen(title, "", 1);
+            let swapped = format!("# Todo\nA\n{title}B\n{separator}D\n");
+            let commit = |text: &str, subject: &str, time| {
+                write(root, path, text);
+                g(root, &["add", path]);
+                g(
+                    root,
+                    &["commit", "-qm", subject, &format!("--date=@{time} +0000")],
+                );
+                g(root, &["rev-parse", "HEAD"])
+            };
+            let initial = commit(&original, "two headings", 100);
+            let stale = commit(&first_removed, "remove A/B heading", 200);
+            let current = commit(&swapped, "restore A/B and remove C/D", 300);
+
+            let git = gb();
+            let projected = |target: &str| {
+                recovery_plan(
+                    &git,
+                    root,
+                    target,
+                    BTreeSet::from([initial.clone(), stale.clone(), current.clone()]),
+                    vec![path.into(), crate::sync::edit_clocks::CLOCKS_DIR.into()],
+                    BTreeSet::new(),
+                    true,
+                    400,
+                    None,
+                    false,
+                    false,
+                )
+                .unwrap()
+                .require_complete()
+                .unwrap()
+                .into_iter()
+                .find_map(|change| {
+                    (change.rel_path == Path::new(path)).then(|| match change.content {
+                        Some(FileContent::Bytes(bytes)) => String::from_utf8(bytes).unwrap(),
+                        other => panic!("expected corrected Markdown, got {other:?}"),
+                    })
+                })
+            };
+            assert_eq!(
+                projected(&current),
+                None,
+                "the correct tree is already stable"
+            );
+            assert_eq!(projected(&stale).as_deref(), Some(swapped.as_str()));
+            assert_eq!(projected(&initial).as_deref(), Some(swapped.as_str()));
+        }
+    }
+
+    #[test]
+    fn projection_plain_paragraph_deletion_keeps_an_independent_row_edit() {
+        let path = "docs/todo.md";
+        let original = "# Todo\n\n## v1.7.0\nRemove this paragraph.\n\nKeep this paragraph.\n- [ ] T-000001 | original | 1 | high | open | 2026-12-01\n";
+        let clean = original.replace("Remove this paragraph.\n\n", "");
+        let edited = original.replace("| original |", "| newer |");
+        let ledger = committed_edit_delta(
+            path,
+            Some(original.as_bytes()),
+            Some(clean.as_bytes()),
+            (b"owner", b""),
+            200,
+        )
+        .unwrap()
+        .merge(
+            &committed_edit_delta(
+                path,
+                Some(original.as_bytes()),
+                Some(edited.as_bytes()),
+                (b"participant", b""),
+                300,
+            )
+            .unwrap(),
+        );
+        let projected = RecoveredPath::project(
+            path,
+            Some(edited.as_bytes()),
+            [Ok(Cow::Borrowed(clean.as_bytes()))],
+            &ledger,
+            400,
+        )
+        .unwrap()
+        .unwrap();
+        let projected = String::from_utf8(projected).unwrap();
+        assert!(!projected.contains("Remove this paragraph."), "{projected}");
+        assert!(projected.contains("Keep this paragraph."), "{projected}");
+        assert!(projected.contains("| newer |"), "{projected}");
     }
 
     #[test]

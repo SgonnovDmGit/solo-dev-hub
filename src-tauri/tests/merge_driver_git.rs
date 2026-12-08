@@ -296,6 +296,99 @@ fn raw_divergent_merge_with_unchanged_journals_requests_shared_sync() {
 }
 
 #[test]
+fn legacy_three_way_prose_deletion_with_independent_row_edit() {
+    let f = Fork::new(false);
+    let d = f.dir.path();
+    assert!(!d.join(".sdh/protocol.json").exists());
+    assert_eq!(
+        git(d, &["check-attr", "merge", "--", PATH]),
+        "docs/todo.md: merge: sdh"
+    );
+    let extra = "Ordinary paragraph to remove.\n\n";
+    let base = git(d, &["merge-base", &f.ours, &f.theirs]);
+    git(d, &["switch", "-q", "--detach", &base]);
+    let original = format!("{extra}Keep this note.\n\n{}", doc("base"));
+    fs::write(d.join(PATH), &original).unwrap();
+    git(d, &["commit", "-qam", "add ordinary prose"]);
+    let base = git(d, &["rev-parse", "HEAD"]);
+    git(d, &["switch", "-qc", "paragraph"]);
+    fs::write(d.join(PATH), original.replace(extra, "")).unwrap();
+    git(d, &["commit", "-qam", "remove independent paragraph"]);
+    let deletion = git(d, &["rev-parse", "HEAD"]);
+    git(d, &["switch", "-qc", "task", &base]);
+    fs::write(d.join(PATH), original.replace("| base |", "| newer |")).unwrap();
+    git(d, &["commit", "-qam", "edit task field only"]);
+    let task = git(d, &["rev-parse", "HEAD"]);
+    for (from, incoming) in [(&deletion, &task), (&task, &deletion)] {
+        git(d, &["switch", "-q", "--detach", from]);
+        git(d, &["merge", "-q", "--no-edit", incoming]);
+        let merged = fs::read_to_string(d.join(PATH)).unwrap();
+        assert!(merged.contains("Keep this note.") && merged.contains("| newer |"));
+        assert_eq!(
+            !merged.contains(extra.trim()),
+            from == &deletion,
+            "{from}: {merged}"
+        );
+    }
+}
+
+#[test]
+fn duplicate_heading_disagreement_leaves_driver_input_intact() {
+    let f = Fork::new(true);
+    let d = f.dir.path();
+    assert_eq!(
+        git(d, &["check-attr", "merge", "--", PATH]),
+        "docs/todo.md: merge: sdh"
+    );
+    assert_eq!(
+        git(d, &["check-attr", "merge", "--", LEDGER]),
+        format!("{LEDGER}: merge: sdhclocks")
+    );
+    let base = git(d, &["merge-base", &f.ours, &f.theirs]);
+    let heading = "## v1.7.0 — Сравнение\n";
+    let duplicate = format!("## v1.6.0\nBefore\n{heading}\nNeighbor\n## v1.6.1\nAfter\n{heading}");
+    git(d, &["switch", "-q", "--detach", &base]);
+    fs::write(d.join(PATH), format!("{duplicate}{}", doc("base"))).unwrap();
+    git(d, &["commit", "-qam", "initial duplicate"]);
+    let base = git(d, &["rev-parse", "HEAD"]);
+    let side = |text: &str, journal: &str| {
+        git(d, &["switch", "-q", "--detach", &base]);
+        fs::write(d.join(PATH), text).unwrap();
+        // Different journals already bind the changed field. They don't
+        // prove the disappearance of a particular occurrence of the title.
+        fs::write(
+            d.join(LEDGER),
+            git(d, &["show", &format!("{journal}:{LEDGER}")]),
+        )
+        .unwrap();
+        git(d, &["commit", "-qam", "edit"]);
+        git(d, &["rev-parse", "HEAD"])
+    };
+    let theirs = side(&format!("{duplicate}{}", doc("alpha")), &f.theirs);
+    let ours = side(
+        &format!("{}{}", duplicate.replacen(heading, "", 1), doc("zulu")),
+        &f.ours,
+    );
+    let merge = Command::new("git")
+        .args(["merge", "--no-edit", &theirs])
+        .current_dir(d)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&merge.stderr);
+    assert!(
+        !merge.status.success() && stderr.contains("duplicate heading occurrences"),
+        "{stderr}"
+    );
+    assert_eq!(git(d, &["rev-parse", "HEAD"]), ours);
+    assert_eq!(
+        fs::read_to_string(d.join(".git/refused-intact"))
+            .unwrap()
+            .trim(),
+        "sdh"
+    );
+}
+
+#[test]
 fn a_one_sided_git_merge_delivers_the_published_document_and_journal() {
     let f = Fork::new(true);
     let d = f.dir.path();

@@ -12,6 +12,7 @@ pub mod edit_clocks;
 pub mod fs;
 pub mod gitattributes;
 pub mod gitignore;
+mod heading_occurrences;
 pub mod managed_block;
 pub mod merge_by_id;
 pub mod peer_channels;
