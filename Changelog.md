@@ -4,6 +4,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 
 ## [Unreleased]
 
+### Changed
+- Shared repositories check and deliver verified UTC chronology in the background, independently of ordinary project auto-sync. The Participants tab reports the current outcome instead of offering a separate activation action (T-000295).
+
 ## [1.25.2] — 2026-12-02
 
 ### Fixed

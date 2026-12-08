@@ -28,6 +28,15 @@ pub fn sync_managed_block(template: &str, target: &Path) -> Result<bool, String>
         String::new()
     };
 
+    let desired = render_managed_block(template, &existing);
+    if desired == existing {
+        return Ok(false);
+    }
+    fs::write(target, desired).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+pub(super) fn render_managed_block(template: &str, existing: &str) -> String {
     let has_begin = existing.contains("solo-dev-hub:begin");
     let has_end = existing.contains("solo-dev-hub:end");
 
@@ -37,7 +46,7 @@ pub fn sync_managed_block(template: &str, target: &Path) -> Result<bool, String>
     let block_re =
         Regex::new(r"(?s)\n*# --- solo-dev-hub:begin.*?# --- solo-dev-hub:end ---\n*").unwrap();
     let user_content = if has_begin && has_end {
-        block_re.replace(&existing, "\n").to_string()
+        block_re.replace(existing, "\n").to_string()
     } else if has_begin || has_end {
         // Orphan: strip any line containing either marker string, keep rest as user content.
         existing
@@ -48,7 +57,7 @@ pub fn sync_managed_block(template: &str, target: &Path) -> Result<bool, String>
             .collect::<Vec<_>>()
             .join("\n")
     } else {
-        existing.clone()
+        existing.to_owned()
     };
 
     // Collect user's actual rules (trimmed, non-comment, non-empty).
@@ -69,7 +78,7 @@ pub fn sync_managed_block(template: &str, target: &Path) -> Result<bool, String>
 
     // Decide desired final content.
     let user_trimmed = user_content.trim_end();
-    let desired = if new_rules.is_empty() {
+    if new_rules.is_empty() {
         if user_trimmed.is_empty() {
             String::new()
         } else {
@@ -85,11 +94,5 @@ pub fn sync_managed_block(template: &str, target: &Path) -> Result<bool, String>
         } else {
             format!("{}\n\n{}\n", user_trimmed, block)
         }
-    };
-
-    if desired == existing {
-        return Ok(false);
     }
-    fs::write(target, desired).map_err(|e| e.to_string())?;
-    Ok(true)
 }

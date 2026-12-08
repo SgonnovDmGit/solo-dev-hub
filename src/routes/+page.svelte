@@ -15,6 +15,7 @@
   import { toastRulesFindings } from '$lib/utils/rules-report';
   import { tStore, tf, t, initLocale } from '$lib/i18n';
   import { getCurrentWindow } from '@tauri-apps/api/window';
+  import { listen } from '@tauri-apps/api/event';
   import { checkForUpdate, updaterStatus } from '$lib/stores/updater';
   import { proposalsSummary, startProposalsPolling } from '$lib/stores/proposals';
   import Toast from '$lib/components/Toast.svelte';
@@ -78,6 +79,13 @@
     await appWindow.toggleMaximize();
     await refreshMaximized();
   }
+
+  onMount(() => {
+    const listener = listen('shared-enrollment-changed', () => {
+      void Promise.all([loadProjects(), loadAllRepos(), refreshShared()]);
+    }).catch(() => undefined);
+    return () => { void listener.then(unlisten => unlisten?.()); };
+  });
 
   onMount(async () => {
     startProposalsPolling();

@@ -123,6 +123,7 @@ pub fn run() {
             // docs/superpowers/plans/2026-05-24-sdh-icon-v2.html for
             // history.
             startup::Startup::start(app.handle(), ready);
+            startup::start_chronology_maintenance(app.handle());
             Ok(())
         })
         .manage(db)
@@ -238,8 +239,7 @@ pub fn run() {
             commands::shared::set_shared_admin_verified,
             commands::shared::disable_shared_mode,
             commands::shared::approve_join_request,
-            commands::shared::chronology_gate,
-            commands::shared::activate_chronology,
+            commands::shared::shared_chronology_status,
             commands::shared::accept_new_main_branch,
             commands::shared::merge_shared_upstream,
             commands::shared::list_join_requests,

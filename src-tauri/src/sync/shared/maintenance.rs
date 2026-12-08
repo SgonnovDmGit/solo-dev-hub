@@ -1,0 +1,1218 @@
+//! Background half of shared sync. Only committed, fetched history enters
+//! this path; the ordinary phase B remains the writer of local edits.
+use super::*;
+use std::sync::LazyLock;
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct ChronologyStatus {
+    // The phase is a stable UI key; detail names the actual failed predicate.
+    pub state: &'static str,
+    pub phase: &'static str,
+    pub detail: Option<String>,
+}
+
+impl ChronologyStatus {
+    fn retry(phase: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            state: "retrying",
+            phase,
+            detail: Some(detail.into()),
+        }
+    }
+
+    fn blocked(phase: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            state: "blocked",
+            phase,
+            detail: Some(detail.into()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChronologyAttempt {
+    pub id: i64,
+    pub known: bool,
+    root: PathBuf,
+    generation: u64,
+}
+
+impl ChronologyAttempt {
+    fn for_repo(repo: &Repository, known: bool) -> Option<Self> {
+        let root = PathBuf::from(
+            repo.local_path
+                .as_deref()
+                .filter(|p| !p.trim().is_empty())?,
+        );
+        Some(Self {
+            id: repo.id,
+            known,
+            generation: lifecycle_generation(repo.id, &root),
+            root,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VerifiedInput {
+    login: String,
+    pinned: BTreeMap<String, String>,
+    branch: String,
+    head: String,
+    share_specs: bool,
+    imported: BTreeMap<String, String>,
+}
+
+type Observation = (ChronologyAttempt, ChronologyStatus, Option<VerifiedInput>);
+static STATUS: LazyLock<Mutex<HashMap<i64, Observation>>> = LazyLock::new(Default::default);
+
+pub(crate) fn maintenance_status(db: &AppDb, id: i64) -> ChronologyStatus {
+    let root = db
+        .get_repository(id)
+        .ok()
+        .and_then(|r| r.local_path)
+        .map(PathBuf::from);
+    let status = STATUS.lock().unwrap();
+    if let Some((attempt, value, _)) = status.get(&id) {
+        if root.as_ref() == Some(&attempt.root)
+            && lifecycle_is_current(id, &attempt.root, attempt.generation)
+        {
+            return value.clone();
+        }
+    }
+    ChronologyStatus {
+        state: "retrying",
+        phase: "fetch",
+        detail: None,
+    }
+}
+
+pub(crate) fn maintenance_candidates(db: &AppDb) -> Vec<ChronologyAttempt> {
+    maintenance_candidates_at(db, unix_now())
+}
+
+fn maintenance_candidates_at(db: &AppDb, now: i64) -> Vec<ChronologyAttempt> {
+    let me = db.github_login();
+    db.list_all_repos()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|repo| {
+            let github = repo.github_name.as_deref()?;
+            let shared = db.get_shared_state(repo.id).ok()?;
+            let known = is_shared_state(&shared);
+            (known
+                || me
+                    .as_deref()
+                    .is_some_and(|login| !ss::repo_owner_is(github, login))
+                    && probe_interval_elapsed(&ss::read_shared_import(db, repo.id), now))
+            .then(|| ChronologyAttempt::for_repo(&repo, known))
+            .flatten()
+        })
+        .collect()
+}
+
+/// This is also the attempt token: two attempts for a repo never overlap,
+/// including publication, adoption, import and settling the read-only status.
+/// A busy repo is skipped, not queued ahead of other repositories.
+pub(crate) fn run_chronology_attempt(db: &AppDb, git: &GitBinary, attempt: ChronologyAttempt) {
+    attempt_with_fetch(
+        db,
+        git,
+        attempt,
+        unix_now(),
+        &git_sync::fetch_shared_heads,
+        &|_| {},
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn maintain_chronology(db: &AppDb, git: &GitBinary, id: i64) {
+    if let Some(attempt) = db
+        .get_repository(id)
+        .ok()
+        .as_ref()
+        .and_then(|r| ChronologyAttempt::for_repo(r, is_shared_repo(db, id)))
+    {
+        run_chronology_attempt(db, git, attempt);
+    }
+}
+
+#[cfg(test)]
+pub(in crate::sync) fn fixture_maintenance_trace(
+    db: &AppDb,
+    git: &GitBinary,
+    id: i64,
+) -> (Vec<Vec<String>>, usize) {
+    let repo = db.get_repository(id).unwrap();
+    let attempt = ChronologyAttempt::for_repo(&repo, is_shared_repo(db, id)).unwrap();
+    let commands = std::cell::RefCell::new(Vec::new());
+    let proofs = std::cell::Cell::new(0);
+    attempt_with_fetch(
+        db,
+        git,
+        attempt,
+        unix_now(),
+        &|git, root| {
+            git_sync::fetch_shared_heads_observed(git, root, |args| {
+                commands
+                    .borrow_mut()
+                    .push(args.iter().map(|arg| (*arg).to_owned()).collect());
+            })
+        },
+        &|status| {
+            if status.phase == "proof" {
+                proofs.set(proofs.get() + 1);
+            }
+        },
+    );
+    (commands.into_inner(), proofs.get())
+}
+
+fn attempt_with_fetch(
+    db: &AppDb,
+    git: &GitBinary,
+    attempt: ChronologyAttempt,
+    now: i64,
+    fetch_heads: &impl Fn(&GitBinary, &Path) -> Result<(), git_sync::NetError>,
+    observe_phase: &impl Fn(&ChronologyStatus),
+) {
+    let id = attempt.id;
+    let guard = specs_policy_guard(id);
+    let Ok(_hold) = guard.try_lock() else { return };
+    let Ok(repo) = db.get_repository(id) else {
+        return;
+    };
+    let root = &attempt.root;
+    if repo.local_path.as_deref().map(Path::new) != Some(root)
+        || !lifecycle_is_current(id, root, attempt.generation)
+        || !is_git_repo(root)
+    {
+        return;
+    }
+    let Ok(state) = db.get_shared_state(id) else {
+        return;
+    };
+    let Some(login) = db.github_login() else {
+        return;
+    };
+    let Some(github) = repo.github_name.as_deref() else {
+        return;
+    };
+    if !state.shared_mode && ss::repo_owner_is(github, &login) {
+        return;
+    }
+    let known = is_shared_state(&state);
+    if !known && !probe_interval_elapsed(&ss::read_shared_import(db, id), now) {
+        return;
+    }
+    if !net_slot(NetKind::Fetch, id, root, min_net_interval())
+        || !known && !take_probe_slot(db, id, now)
+    {
+        return;
+    }
+    let previous = STATUS
+        .lock()
+        .unwrap()
+        .get(&id)
+        .and_then(|(key, _, proof)| (key == &attempt).then(|| proof.clone()).flatten());
+    let put = |generation, value, proof| {
+        if lifecycle_is_current(id, root, generation) {
+            let key = ChronologyAttempt {
+                generation,
+                ..attempt.clone()
+            };
+            STATUS.lock().unwrap().insert(id, (key, value, proof));
+        }
+    };
+    // Don't flicker on the routine fetch of a verified checkout. Once a
+    // full proof starts, the previous observation is no longer current.
+    let progress = |generation, status| {
+        observe_phase(&status);
+        if status.phase != "fetch" || maintenance_status(db, id).state != "verified" {
+            put(generation, status, None);
+        }
+    };
+    let mut generation = attempt.generation;
+    progress(
+        generation,
+        ChronologyStatus {
+            state: "retrying",
+            phase: "fetch",
+            detail: None,
+        },
+    );
+    let result = run(
+        db,
+        git,
+        &repo,
+        root,
+        github,
+        &login,
+        &state,
+        &mut generation,
+        previous.as_ref(),
+        fetch_heads,
+        &progress,
+    );
+    match result {
+        Ok(proof) => put(
+            generation,
+            ChronologyStatus {
+                state: "verified",
+                phase: "checkout",
+                detail: None,
+            },
+            Some(proof),
+        ),
+        Err(status) => put(generation, status, None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run(
+    db: &AppDb,
+    git: &GitBinary,
+    repo: &Repository,
+    root: &Path,
+    github: &str,
+    login: &str,
+    state: &RepoSharedState,
+    generation: &mut u64,
+    previous: Option<&VerifiedInput>,
+    fetch_heads: &impl Fn(&GitBinary, &Path) -> Result<(), git_sync::NetError>,
+    report: &impl Fn(u64, ChronologyStatus),
+) -> Result<VerifiedInput, ChronologyStatus> {
+    let checkout = |e| ChronologyStatus::retry("checkout", e);
+    let network = |e| ChronologyStatus::retry("fetch", e);
+    let authority = |e| ChronologyStatus::blocked("enrollment", e);
+    let proof = |e| ChronologyStatus::blocked("proof", e);
+    let owner = state.shared_mode;
+    let fetch = || fetch_heads(git, root).map_err(|e| network(e.to_string()));
+    verify_bound_origin(git, root, github).map_err(authority)?;
+    fetch()?;
+    let admins = ss::AdminVerified::load(db);
+    let id = repo.id;
+    let mut import = ss::read_shared_import(db, id);
+    let branch_tip = |branch: &str| {
+        git_sync::rev_parse(git, root, &remote_ref(branch))
+            .map_err(network)?
+            .ok_or_else(|| network(format!("origin/{branch}: no fetched tip")))
+    };
+
+    let dev = if owner {
+        if !ss::can_enable_shared(github, login, &admins) {
+            return Err(authority(
+                "the installation is not the verified owner".into(),
+            ));
+        }
+        own_branch_of(db, id).ok_or_else(|| authority("no eligible owner branch".into()))?
+    } else {
+        if import.disabling.is_some() {
+            return Err(authority("shared mode is being disabled".into()));
+        }
+        match ss::discover_structure(
+            git,
+            root,
+            github,
+            import.pinned_dev_branch.as_deref(),
+            &admins,
+        )
+        .map_err(authority)?
+        {
+            DiscoverOutcome::Found(s, _) => s.main.dev_branch,
+            DiscoverOutcome::NotFound => {
+                return Err(authority(format!(
+                    "no committed {STRUCTURE_REL_PATH} on the owner ref"
+                )))
+            }
+            DiscoverOutcome::Untrusted(e) => return Err(authority(e)),
+        }
+    };
+    let mut tip = branch_tip(&dev)?;
+    if owner
+        && git_sync::blob_sha_at(git, root, &tip, STRUCTURE_REL_PATH)
+            .map_err(authority)?
+            .is_none()
+    {
+        if protocol_blob(git, root, &tip).map_err(proof)?.is_some()
+            || import
+                .published_owner_branch
+                .as_deref()
+                .is_some_and(|b| same_branch(b, &dev))
+        {
+            return Err(authority(format!(
+                "origin/{dev}: missing committed {STRUCTURE_REL_PATH}"
+            )));
+        }
+        // Only an explicit owner shared-mode setup can bootstrap. Never
+        // promote a checkout-only structure (and its unproved writer roster).
+        let built = ss::build_structure(db, id, login, None).map_err(authority)?;
+        let body = ss::serialize_structure(&built);
+        let template = db
+            .get_template_file("_global", ".gitattributes.tmpl")
+            .map_err(|e| authority(e.to_string()))?
+            .map(|t| t.content)
+            .unwrap_or_else(|| SHARED_ATTRIBUTE_LINES.join("\n"));
+        let attrs = git_sync::show_file(git, root, &tip, ".gitattributes").map_err(authority)?;
+        let rendered = super::super::managed_block::render_managed_block(
+            &gitattributes_template_for(&template, true),
+            attrs
+                .as_deref()
+                .map(std::str::from_utf8)
+                .transpose()
+                .map_err(|e| authority(e.to_string()))?
+                .unwrap_or_default(),
+        );
+        publish(
+            git,
+            root,
+            login,
+            &dev,
+            &tip,
+            &[
+                bytes(STRUCTURE_REL_PATH, body),
+                bytes(".gitattributes", rendered),
+            ],
+        )
+        .map_err(network)?;
+        fetch()?;
+        tip = branch_tip(&dev)?;
+    }
+    let structure = trusted_owner_structure(db, git, repo, root, &tip).map_err(authority)?;
+    let role = ss::derive_role(Some(&structure), Some(login))
+        .ok_or_else(|| authority("the installation has no shared role".into()))?;
+    if !same_branch(&structure.main.dev_branch, &dev) || owner != (role == Role::Main) {
+        return Err(authority(format!(
+            "origin/{dev}: owner authority does not match this binding"
+        )));
+    }
+    if owner
+        && !import.chronology_approvals.is_empty()
+        && finish_approval(db, git, repo, root, login, &structure, &tip, &mut import)
+            .map_err(|e| ChronologyStatus::blocked("enrollment", e))?
+    {
+        return Err(ChronologyStatus::retry(
+            "enrollment",
+            "checking the published approval",
+        ));
+    }
+    if !owner
+        && (import.pinned_dev_branch.is_none()
+            || db
+                .get_shared_state(id)
+                .ok()
+                .and_then(|state| state.shared_role)
+                .as_deref()
+                != Some(role.as_str()))
+    {
+        ss::apply_structure_locally(db, id, &structure).map_err(authority)?;
+        if import.pinned_dev_branch.is_none() {
+            ss::pin_after_accept(db, id, &structure).map_err(authority)?;
+        }
+        db.set_shared_role(id, Some(role.as_str()))
+            .map_err(|e| authority(e.to_string()))?;
+        bump_lifecycle_generation(id, root);
+        // This worker performed that transition under the same guard. No
+        // other generation may be borrowed at settlement.
+        *generation += 1;
+        if !is_shared_state(state) {
+            // Hand newly discovered repos to the independent shared worker;
+            // the serial probe lane never becomes a history scan.
+            return Err(ChronologyStatus::retry(
+                "enrollment",
+                "trusted structure found; checking the enrolled refs next",
+            ));
+        }
+    } else if owner && import.published_owner_branch.as_deref() != Some(&dev) {
+        import.published_owner_branch = Some(dev.clone());
+        ss::write_shared_import(db, id, &import).map_err(authority)?;
+    }
+    let mut pass = new_pass(repo, root, login);
+    pass.role = Some(role);
+    pass.structure = Some(structure.clone());
+    pass.share_specs = effective_share_specs(db, repo, Some(&structure)).map_err(authority)?;
+    pass.own_branch = own_branch_of(db, id);
+    pass.fetched = true;
+    if let Some(previous) = previous.filter(|p| {
+        p.login == login
+            && p.share_specs == pass.share_specs
+            && p.imported == import.blobs
+            && import.chronology_approvals.is_empty()
+    }) {
+        // Recheck fetched refs and cheap mutable checkout predicates. An
+        // unchanged verified snapshot is not permission to write anything.
+        if pin_enrolled(git, root, &structure).is_ok_and(|pins| pins == previous.pinned)
+            && current_branch(git, root).is_ok_and(|b| b.as_ref() == Some(&previous.branch))
+            && repo_ready(git, root)
+            && git_sync::is_shallow(git, root).is_ok_and(|shallow| !shallow)
+            && verify_clean_import_inputs(git, root, &previous.head, &[]).is_ok()
+        {
+            return Ok(previous.clone());
+        }
+    }
+    // Version publication touches only this writer's authoritative ref, not
+    // the legacy mirror of this declaration on another writer's branch.
+    publish_version_during_activation_hold(db, git, &mut pass).map_err(network)?;
+    if pass.committed {
+        fetch()?;
+        tip = branch_tip(&dev)?;
+        if trusted_owner_structure(db, git, repo, root, &tip).map_err(authority)? != structure {
+            return Err(network(
+                "owner structure moved during version publication".into(),
+            ));
+        }
+    }
+    report(
+        *generation,
+        ChronologyStatus {
+            state: "retrying",
+            phase: "proof",
+            detail: None,
+        },
+    );
+    if !ensure_reachable_history(git, root, &structure).map_err(proof)? {
+        return Err(ChronologyStatus::retry(
+            "proof",
+            "retrieving enrolled shallow history",
+        ));
+    }
+    if branch_tip(&dev)? != tip {
+        return Err(network(
+            "canonical ref moved during history retrieval".into(),
+        ));
+    }
+    let pinned = pin_enrolled(git, root, &structure).map_err(network)?;
+    let marker = protocol_blob(git, root, &tip).map_err(proof)?;
+    let minimum = marker
+        .as_ref()
+        .map_or(Ok(HISTORY_REPAIR_MIN_VERSION), |marker| {
+            minimum_for_marker(git, root, marker)
+        })
+        .map_err(proof)?;
+    check_writers(git, root, &structure, &pinned, minimum)
+        .map_err(|e| ChronologyStatus::retry("writers", e))?;
+    if marker.is_none() {
+        if !owner {
+            return Err(ChronologyStatus::retry(
+                "proof",
+                format!("origin/{dev}: awaiting owner chronology"),
+            ));
+        }
+        // Check exact residue before replay or publication. Unrelated dirty
+        // files are not proof or input. The existing residue verifier is also
+        // responsible for saving those exact bytes during local adoption.
+        let residue = interrupted_activation(db, git, &pass)
+            .map_err(|e| proof(format!("{PROTOCOL_PATH}: {e}")))?;
+        if residue.is_none() {
+            require_committed_worktree_marker(git, root).map_err(proof)?;
+        }
+        // An absent endpoint marker is not necessarily a first activation.
+        // A removed published epoch needs recovery, never a fresh baseline.
+        let history = git_bytes(
+            git,
+            root,
+            &["log", "-1", "--format=%H", "--full-history", &tip],
+            &[PROTOCOL_PATH.into()],
+        )
+        .map_err(proof)?;
+        if !history.is_empty() {
+            return Err(proof(format!(
+                "origin/{dev}:{PROTOCOL_PATH}: previously published marker is missing"
+            )));
+        }
+        let published =
+            publish_initial(db, git, &pass, &structure, &pinned, &tip).map_err(proof)?;
+        if let Some(residue) = residue {
+            if !residue
+                .with_room(git, || {
+                    git_sync::transport::install_activation_at(
+                        git,
+                        root,
+                        &residue.checkout,
+                        &dev,
+                        &tip,
+                        &published,
+                    )
+                })
+                .map_err(checkout)?
+            {
+                return Err(checkout(
+                    "activation is published; checkout still needs adoption".into(),
+                ));
+            }
+        }
+        return Err(ChronologyStatus::retry(
+            "checkout",
+            "published; verifying delivered refs",
+        ));
+    }
+    let (marker, origin) = committed_origin(git, root, &tip, &structure)
+        .map_err(|e| proof(format!("origin/{dev}:{PROTOCOL_PATH}: {e}")))?;
+    let mut scope = plumb_pathspec(Role::Contributor, login, pass.share_specs);
+    scope.extend(IMPORT_FILES.iter().map(|p| (*p).into()));
+    scope.sort();
+    scope.dedup();
+    let mut independent_hold = None;
+    if owner {
+        pass.recipients = pinned.keys().cloned().collect();
+        match repair_published_history(db, git, &mut pass) {
+            Ok(true) => {
+                return Err(ChronologyStatus::retry(
+                    "checkout",
+                    "published repair; verifying delivered refs",
+                ));
+            }
+            Ok(false) => {}
+            Err(e) => independent_hold = Some(e),
+        }
+    }
+    let branch = current_branch(git, root)
+        .map_err(checkout)?
+        .filter(|b| pinned.contains_key(b))
+        .ok_or_else(|| checkout("checkout is not on an enrolled branch".into()))?;
+    let target = &pinned[&branch];
+    let verify =
+        |rev, paths| verify_recovered_input(git, root, rev, &marker, paths, &structure, &origin);
+    if let Err(e) = verify(target, scope) {
+        independent_hold = Some(independent_hold.unwrap_or(e));
+    }
+    let head = git_sync::rev_parse(git, root, "HEAD")
+        .map_err(checkout)?
+        .ok_or_else(|| checkout("checkout has no HEAD".into()))?;
+    if !repo_ready(git, root) {
+        return Err(checkout(format!(
+            "{branch}: checkout has an operation in progress"
+        )));
+    }
+    if &head != target {
+        if let Some(reason) = independent_hold {
+            // Do not adopt a partially proved target just to import a
+            // different path. The existing checkout may still be usable.
+            return Err(proof(reason));
+        }
+        if !git_sync::is_ancestor(git, root, &head, target).map_err(checkout)?
+            || !git_sync::transport::install_current(git, root, &branch, &head, target)
+                .map_err(checkout)?
+        {
+            return Err(checkout(format!(
+                "{branch}: checkout cannot fast-forward without disturbing local work"
+            )));
+        }
+    }
+    let binding = format!("{} {dev}", structure.main.login);
+    // Pending local document edits do not substitute for the Git snapshot.
+    // A changed protocol marker is different: don't display a verified
+    // checkout while its dispatch metadata disagrees with the committed one.
+    verify_clean_import_inputs(git, root, target, &[]).map_err(proof)?;
+    if git_sync::config_get(git, root, DRIVER_AUTHORITY_KEY)
+        .map_err(checkout)?
+        .as_deref()
+        != Some(&binding)
+    {
+        git_sync::config_set(git, root, DRIVER_AUTHORITY_KEY, &binding).map_err(checkout)?;
+    }
+    register_merge_driver(git, root).map_err(checkout)?;
+    import_incoming_verified(db, git, id, root, Some(target)).map_err(proof)?;
+    if let Some(reason) = independent_hold {
+        return Err(proof(reason));
+    }
+    if pin_enrolled(git, root, &structure).map_err(network)? != pinned {
+        return Err(network("enrolled refs moved during verification".into()));
+    }
+    Ok(VerifiedInput {
+        login: login.to_owned(),
+        branch,
+        head: target.clone(),
+        pinned,
+        share_specs: pass.share_specs,
+        imported: ss::read_shared_import(db, id).blobs,
+    })
+}
+
+#[cfg(test)]
+mod scheduling_tests {
+    use super::*;
+    use crate::sync::shared::test_support::{g, gb};
+    use std::cell::Cell;
+
+    #[test]
+    fn chronology_probe_respects_interval_and_rejects_rebound_ticket() {
+        let db = AppDb::new(":memory:".into()).unwrap();
+        db.set_setting("github_login", "helper").unwrap();
+        db.set_setting("auto_sync_enabled", "false").unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        let replacement = tempfile::tempdir().unwrap();
+        for root in [checkout.path(), replacement.path()] {
+            g(root, &["init", "-q"]);
+        }
+        let repo = db
+            .upsert_repository("owner/foreign", None, None, None, None, None)
+            .unwrap();
+        let id = repo.id;
+        let bind = |root: &Path| rebind_local_path(&db, id, root.to_str()).unwrap();
+        bind(checkout.path());
+        let git = gb();
+        let fetches = Cell::new(0);
+        let fetch = |_: &GitBinary, _: &Path| {
+            fetches.set(fetches.get() + 1);
+            Err(git_sync::NetError {
+                kind: git_sync::NetErrorKind::Other,
+                message: "fixture offline".into(),
+            })
+        };
+        let now = 123_456;
+        let next_probe = now + PROBE_INTERVAL.as_secs() as i64;
+        let initial = maintenance_candidates_at(&db, now).pop().unwrap();
+        attempt_with_fetch(&db, &git, initial.clone(), now, &fetch, &|_| {});
+        assert_eq!(fetches.get(), 1);
+        attempt_with_fetch(&db, &git, initial, now + 30, &fetch, &|_| {});
+        assert_eq!(
+            fetches.get(),
+            1,
+            "a queued duplicate does not take a second fetch"
+        );
+        assert!(maintenance_candidates_at(&db, next_probe - 1).is_empty());
+        let next = maintenance_candidates_at(&db, next_probe).pop().unwrap();
+        bind(replacement.path());
+        bind(checkout.path()); // ABA: path alone cannot identify the attempt
+        attempt_with_fetch(&db, &git, next, next_probe, &fetch, &|_| {});
+        assert_eq!(fetches.get(), 1);
+        assert_eq!(maintenance_status(&db, id).detail, None);
+        let current = maintenance_candidates_at(&db, now + 31).pop().unwrap();
+        attempt_with_fetch(&db, &git, current, now + 31, &fetch, &|_| {});
+        assert_eq!(fetches.get(), 2, "a new checkout gets its own probe slot");
+        let due = now + 31 + PROBE_INTERVAL.as_secs() as i64;
+        let retry = maintenance_candidates_at(&db, due).pop().unwrap();
+        attempt_with_fetch(&db, &git, retry, due, &fetch, &|_| {});
+        assert_eq!(fetches.get(), 3, "undiscovered repos keep probing");
+    }
+}
+
+fn bytes(path: &str, content: String) -> FileChange {
+    FileChange {
+        rel_path: path.into(),
+        content: Some(FileContent::Bytes(content.into_bytes())),
+    }
+}
+
+fn publish(
+    git: &GitBinary,
+    root: &Path,
+    login: &str,
+    branch: &str,
+    tip: &str,
+    changes: &[FileChange],
+) -> Result<(), String> {
+    let (subject, body) = commit_message(login);
+    if let Some(next) = git_sync::commit_files_onto_rev(
+        git,
+        root,
+        tip,
+        changes,
+        &format!("{subject}\n\n{body}"),
+        SDH_COMMIT_NAME,
+        SDH_COMMIT_EMAIL,
+    )? {
+        let result = git_sync::push_refs_checked(git, root, REMOTE, &[(&next, branch, Some(tip))])
+            .map_err(|e| e.to_string())?;
+        check_push_results(1, &result)?;
+    }
+    Ok(())
+}
+
+/// Called under the repo guard by the existing Approve action. Validate
+/// against committed owner structure and request, then persist the specific
+/// decision; maintenance completes it even across restarts or a moved ref.
+pub(in crate::sync) fn queue_approval(
+    db: &AppDb,
+    git: Option<&GitBinary>,
+    repo: &Repository,
+    root: &Path,
+    me: &str,
+    login: &str,
+) -> Result<ApproveJoinResult, String> {
+    let git = git.ok_or("Git is unavailable to verify the join request")?;
+    verify_repo_origin(git, root, repo)?;
+    let dev = own_branch_of(db, repo.id).ok_or("no eligible owner branch")?;
+    git_sync::fetch_shared_heads(git, root).map_err(|e| e.to_string())?;
+    let tip = git_sync::rev_parse(git, root, &remote_ref(&dev))?.ok_or("no fetched owner ref")?;
+    let s = fetched_activation_owner(db, git, repo, root, &tip)?;
+    if s.main.dev_branch != dev || !ss::logins_equal(&s.main.login, me) {
+        return Err("owner branch or identity changed during approval".into());
+    }
+    let request = read_join_request(git, root, &tip, login)?;
+    let next = ss::approve_request(&s, &request)?;
+    let mut import = ss::read_shared_import(db, repo.id);
+    import
+        .chronology_approvals
+        .retain(|r| !ss::logins_equal(&r.login, login));
+    import.chronology_approvals.push(request);
+    ss::write_shared_import(db, repo.id, &import)?;
+    bump_lifecycle_generation(repo.id, root);
+    Ok(ApproveJoinResult {
+        structure: next,
+        published: false,
+        note: Some("automatic enrollment publication is pending".into()),
+    })
+}
+
+fn read_join_request(
+    git: &GitBinary,
+    root: &Path,
+    tip: &str,
+    login: &str,
+) -> Result<JoinRequest, String> {
+    if !ss::is_valid_request_login(login) {
+        return Err("invalid join request login".into());
+    }
+    let path = request_rel_path(login);
+    let raw = git_sync::show_file_capped(git, root, tip, &path, 4096)?
+        .ok_or_else(|| format!("{path}: no committed join request on the owner ref"))?;
+    let req: JoinRequest = serde_json::from_slice(&raw).map_err(|e| format!("{path}: {e}"))?;
+    if !ss::logins_equal(login, &req.login) || !ss::is_valid_branch_name(&req.branch) {
+        return Err(format!("{path}: invalid join request"));
+    }
+    Ok(req)
+}
+
+fn finish_approval(
+    db: &AppDb,
+    git: &GitBinary,
+    repo: &Repository,
+    root: &Path,
+    login: &str,
+    s: &ProjectStructure,
+    tip: &str,
+    import: &mut ss::SharedImport,
+) -> Result<bool, String> {
+    let Some(req) = import.chronology_approvals.first() else {
+        return Ok(false);
+    };
+    if s.participants
+        .iter()
+        .any(|p| ss::logins_equal(&p.login, &req.login) && same_branch(&p.branch, &req.branch))
+    {
+        import.chronology_approvals.remove(0);
+        ss::write_shared_import(db, repo.id, import)?;
+        return Ok(true);
+    }
+    if read_join_request(git, root, tip, &req.login)?.branch != req.branch {
+        return Err(format!(
+            "{}: committed join request changed after approval",
+            req.login
+        ));
+    }
+    let Some(marker) = protocol_blob(git, root, tip)? else {
+        // Complete first activation against the current (committed) roster;
+        // do not create a branch containing a pre-proof positional snapshot.
+        return Ok(false);
+    };
+    let (_, origin) = committed_origin(git, root, tip, s)?;
+    let next = ss::approve_request(s, req)?;
+    let plan = [
+        bytes(STRUCTURE_REL_PATH, ss::serialize_structure(&next)),
+        FileChange {
+            rel_path: request_rel_path(&req.login).into(),
+            content: None,
+        },
+    ];
+    let dev = &s.main.dev_branch;
+    if git_sync::rev_parse(git, root, &remote_ref(&req.branch))?.is_some() {
+        // Existing branch stays untouched by enrollment setup. Subsequent
+        // chronology proof/delivery uses the enrolled tip, never a rewind.
+        publish(git, root, login, dev, tip, &plan)?;
+    } else {
+        verify_recovered_input(
+            git,
+            root,
+            tip,
+            &marker,
+            plumb_pathspec(Role::Contributor, login, own_share_specs(db, repo.id)),
+            s,
+            &origin,
+        )?;
+        let (subject, body) = commit_message(login);
+        let approved = git_sync::commit_files_onto_rev(
+            git,
+            root,
+            tip,
+            &plan,
+            &format!("{subject}\n\n{body}"),
+            SDH_COMMIT_NAME,
+            SDH_COMMIT_EMAIL,
+        )?
+        .ok_or("approval did not change the owner structure")?;
+        let refs = [
+            (approved.as_str(), dev.as_str(), Some(tip)),
+            (approved.as_str(), req.branch.as_str(), None),
+        ];
+        let result = git_sync::push_refs_checked_atomic(git, root, REMOTE, &refs)
+            .map_err(|e| e.to_string())?;
+        check_push_results(refs.len(), &result)?;
+    }
+    // Keep the intent until the next fetch observes the exact enrollment.
+    Ok(true)
+}
+
+fn verify_repo_origin(git: &GitBinary, root: &Path, repo: &Repository) -> Result<(), String> {
+    verify_bound_origin(
+        git,
+        root,
+        repo.github_name
+            .as_deref()
+            .ok_or("no bound GitHub repository")?,
+    )
+}
+
+fn verify_bound_origin(git: &GitBinary, root: &Path, github: &str) -> Result<(), String> {
+    // A standing background writer shall not follow a repointed origin or
+    // a second pushurl. Errors here must not print a configured URL.
+    if cfg!(test) {
+        return Ok(()); // the origin in the isolated fixtures is local
+    }
+    for args in [
+        &["remote", "get-url", "--all", "origin"][..],
+        &["remote", "get-url", "--all", "--push", "origin"][..],
+    ] {
+        let out =
+            git_sync::run_ok(git, root, args).map_err(|_| "cannot resolve the bound origin")?;
+        let urls = std::str::from_utf8(&out.stdout).map_err(|_| "invalid bound origin")?;
+        let mut urls = urls.lines();
+        if !urls
+            .next()
+            .is_some_and(|url| crate::git_ops::remote_matches_github(url, github))
+            || urls.next().is_some()
+        {
+            return Err("origin does not match the single bound GitHub repository".into());
+        }
+    }
+    Ok(())
+}
+
+fn check_push_results(n: usize, results: &[(String, PushOutcome)]) -> Result<(), String> {
+    if results.len() == n
+        && results
+            .iter()
+            .all(|(_, o)| matches!(o, PushOutcome::Pushed | PushOutcome::UpToDate))
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "checked chronology publication did not land: {results:?}"
+        ))
+    }
+}
+
+pub(super) fn pin_enrolled(
+    git: &GitBinary,
+    root: &Path,
+    structure: &ProjectStructure,
+) -> Result<BTreeMap<String, String>, String> {
+    std::iter::once(&structure.main.dev_branch)
+        .chain(structure.participants.iter().map(|p| &p.branch))
+        .map(|branch| {
+            git_sync::rev_parse(git, root, &remote_ref(branch))?
+                .map(|tip| (branch.clone(), tip))
+                .ok_or_else(|| format!("origin/{branch}: missing enrolled tip"))
+        })
+        .collect()
+}
+
+pub(super) fn check_writers(
+    git: &GitBinary,
+    root: &Path,
+    structure: &ProjectStructure,
+    pinned: &BTreeMap<String, String>,
+    minimum: &str,
+) -> Result<(), String> {
+    for (login, branch) in std::iter::once((&structure.main.login, &structure.main.dev_branch))
+        .chain(structure.participants.iter().map(|p| (&p.login, &p.branch)))
+    {
+        let tip = pinned
+            .get(branch)
+            .ok_or_else(|| format!("origin/{branch}: missing writer tip"))?;
+        let version = history_version(git, root, tip, login)?;
+        if !version.as_deref().is_some_and(|v| version_gte(v, minimum)) {
+            return Err(format!(
+                "{login} on origin/{branch}: {} (need >= {minimum})",
+                version.as_deref().unwrap_or("no committed version")
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn committed_origin(
+    git: &GitBinary,
+    root: &Path,
+    tip: &str,
+    structure: &ProjectStructure,
+) -> Result<(String, edit_history::ActivationOrigin), String> {
+    let marker = protocol_blob(git, root, tip)?
+        .ok_or_else(|| format!("{PROTOCOL_PATH}: awaiting committed owner chronology"))?;
+    let origin =
+        edit_history::ActivationOrigin::find(git, root, tip, &marker, &structure.main.login)?;
+    Ok((marker, origin))
+}
+
+/// Ordinary SDH cannot use absence of evidence to select its legacy
+/// position-based transport. This uses the same pinned authority/gate as
+/// maintenance, without publishing or mutating anything.
+pub(super) fn require_published(
+    db: &AppDb,
+    git: &GitBinary,
+    repo: &Repository,
+    root: &Path,
+) -> Result<(), String> {
+    require_published_at(db, git, repo, root, "HEAD").map(|_| ())
+}
+
+pub(super) struct PublishedChronology {
+    pub(super) marker: String,
+    pub(super) structure: ProjectStructure,
+    pub(super) origin: edit_history::ActivationOrigin,
+    pub(super) heads: Vec<String>,
+}
+
+pub(super) fn require_published_at(
+    db: &AppDb,
+    git: &GitBinary,
+    repo: &Repository,
+    root: &Path,
+    head: &str,
+) -> Result<PublishedChronology, String> {
+    verify_repo_origin(git, root, repo)?;
+    let state = db.get_shared_state(repo.id).map_err(|e| e.to_string())?;
+    let dev = ss::read_shared_import(db, repo.id)
+        .pinned_dev_branch
+        .or_else(|| {
+            state
+                .shared_mode
+                .then(|| own_branch_of(db, repo.id))
+                .flatten()
+        })
+        .ok_or_else(|| format!("{STRUCTURE_REL_PATH}: awaiting trusted enrollment"))?;
+    let tip = git_sync::rev_parse(git, root, &remote_ref(&dev))?
+        .ok_or_else(|| format!("origin/{dev}: awaiting fetched chronology"))?;
+    let s = trusted_owner_structure(db, git, repo, root, &tip)?;
+    if !same_branch(&s.main.dev_branch, &dev) {
+        return Err(format!("origin/{dev}: canonical branch has changed"));
+    }
+    let (marker, origin) = committed_origin(git, root, &tip, &s)?;
+    let pinned = pin_enrolled(git, root, &s)?;
+    if pinned.get(&dev) != Some(&tip) {
+        return Err(format!("origin/{dev}: canonical tip moved during proof"));
+    }
+    check_writers(
+        git,
+        root,
+        &s,
+        &pinned,
+        minimum_for_marker(git, root, &marker)?,
+    )?;
+    require_committed_worktree_marker(git, root)?;
+    for (branch, oid) in &pinned {
+        if protocol_blob(git, root, oid)?.as_deref() != Some(&marker) {
+            return Err(format!(
+                "origin/{branch}: awaiting verified chronology delivery"
+            ));
+        }
+    }
+    if protocol_blob(git, root, head)?.as_deref() != Some(&marker) {
+        return Err(format!(
+            "{PROTOCOL_PATH}: checkout awaits the canonical marker"
+        ));
+    }
+    Ok(PublishedChronology {
+        marker,
+        structure: s,
+        origin,
+        heads: pinned.into_values().collect(),
+    })
+}
+
+pub(super) fn publish_pending_request(
+    db: &AppDb,
+    git: &GitBinary,
+    pass: &RepoPass,
+) -> Result<(), String> {
+    let (Some(structure), Some(own)) = (&pass.structure, &pass.own_branch) else {
+        return Ok(());
+    };
+    if !pass.fetched || !pass.net_ok || !ss::is_valid_request_login(&pass.login) {
+        return Ok(());
+    }
+    verify_repo_origin(git, &pass.root, &pass.repo)?;
+    let dev = &structure.main.dev_branch;
+    let tip = git_sync::rev_parse(git, &pass.root, &remote_ref(dev))?
+        .ok_or("missing fetched owner branch")?;
+    let trusted = trusted_owner_structure(db, git, &pass.repo, &pass.root, &tip)?;
+    if &trusted != structure
+        || ss::derive_role(Some(&trusted), Some(&pass.login)) != Some(Role::Pending)
+    {
+        return Err("shared enrollment moved; join request will retry".into());
+    }
+    let req = JoinRequest {
+        login: pass.login.clone(),
+        branch: own.clone(),
+    };
+    let body = serde_json::to_string_pretty(&req).map_err(|e| e.to_string())?;
+    publish(
+        git,
+        &pass.root,
+        &pass.login,
+        dev,
+        &tip,
+        &[bytes(&request_rel_path(&pass.login), body)],
+    )
+}
+
+fn publish_initial(
+    db: &AppDb,
+    git: &GitBinary,
+    pass: &RepoPass,
+    structure: &ProjectStructure,
+    pinned: &BTreeMap<String, String>,
+    canonical: &str,
+) -> Result<String, String> {
+    use crate::sync::edit_clocks::{parse_protocol, render_protocol};
+    let root = &pass.root;
+    let now = unix_now();
+    let at = chrono::DateTime::from_timestamp(now, 0)
+        .ok_or("invalid activation time")?
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut protocol = parse_protocol(render_protocol(&at, canonical).as_bytes())?;
+    protocol.chronology = RECOVERED_CHRONOLOGY_VERSION;
+    let protocol = serde_json::to_string_pretty(&protocol).map_err(|e| e.to_string())?;
+    let scope = plumb_pathspec(Role::Contributor, &pass.login, pass.share_specs);
+    let heads = pinned.values().cloned().collect::<BTreeSet<_>>();
+    let editors = enrolled_editors(structure);
+    let (_, trailer) = commit_message(&pass.login);
+    let mut updates = Vec::new();
+    for (branch, tip) in pinned {
+        if protocol_blob(git, root, tip)?.is_some() {
+            return Err(format!(
+                "origin/{branch}: marker precedes verified owner activation"
+            ));
+        }
+        let mut changes = edit_history::recovery_changes(
+            git,
+            root,
+            tip,
+            heads.clone(),
+            scope.clone(),
+            editors.clone(),
+            true,
+            now,
+            None,
+            false,
+        )?;
+        changes.push(bytes(PROTOCOL_PATH, protocol.clone()));
+        if !same_branch(branch, &structure.main.dev_branch) {
+            // The current owner structure may have arrived only on the
+            // canonical ref. Do not copy a participant's worktree metadata.
+            changes.push(bytes(
+                STRUCTURE_REL_PATH,
+                ss::serialize_structure(structure),
+            ));
+        }
+        let subject = if same_branch(branch, &structure.main.dev_branch) {
+            ACTIVATION_SUBJECT
+        } else {
+            HISTORY_REPAIR_SUBJECT
+        };
+        let next = git_sync::commit_files_onto_rev(
+            git,
+            root,
+            tip,
+            &changes,
+            &format!("{subject}\n\n{trailer}"),
+            SDH_COMMIT_NAME,
+            SDH_COMMIT_EMAIL,
+        )?
+        .ok_or("activation candidate did not change the pinned ref")?;
+        updates.push((next, branch, tip));
+    }
+    if &pin_enrolled(git, root, structure)? != pinned {
+        return Err("enrolled refs moved while preparing chronology".into());
+    }
+    let canonical_candidate = updates
+        .iter()
+        .find(|(_, branch, _)| same_branch(branch, &structure.main.dev_branch))
+        .map(|(next, _, _)| next.as_str())
+        .ok_or("missing owner activation candidate")?;
+    let (marker, origin) = committed_origin(git, root, canonical_candidate, structure)?;
+    let proof_heads = updates
+        .iter()
+        .map(|(next, _, _)| next.clone())
+        .collect::<Vec<_>>();
+    for next in &proof_heads {
+        verify_recovered_input_with_proofs(
+            git,
+            root,
+            next,
+            &marker,
+            scope.clone(),
+            structure,
+            &origin,
+            &proof_heads,
+        )?;
+    }
+    let refs: Vec<_> = updates
+        .iter()
+        .map(|(next, branch, tip)| (next.as_str(), branch.as_str(), Some(tip.as_str())))
+        .collect();
+    let results =
+        git_sync::push_refs_checked_atomic(git, root, REMOTE, &refs).map_err(|e| e.to_string())?;
+    check_push_results(refs.len(), &results)?;
+    // A successful push response is not yet a verified checkout. The event
+    // is recorded only after the canonical result is re-observed below.
+    git_sync::fetch_shared_heads(git, root).map_err(|e| e.to_string())?;
+    let observed = pin_enrolled(git, root, structure)?;
+    if updates
+        .iter()
+        .any(|(next, branch, _)| observed.get(*branch) != Some(next))
+    {
+        return Err("enrolled refs changed before publication could be verified".into());
+    }
+    // Exact OID equality re-observes the same immutable tuples proved above.
+    let detail = serde_json::json!({"kind": "chronology_activated", "sha": observed[&structure.main.dev_branch]});
+    db.insert_sync_event(
+        Some(pass.repo.id),
+        "project_sync",
+        &at,
+        1,
+        Some(&detail.to_string()),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(observed[&structure.main.dev_branch].clone())
+}
+
+pub(super) fn minimum_for_marker(
+    git: &GitBinary,
+    root: &Path,
+    marker: &str,
+) -> Result<&'static str, String> {
+    let protocol = crate::sync::edit_clocks::parse_protocol(&cat_blob(git, root, marker)?)?;
+    Ok(if protocol.chronology == RECOVERED_CHRONOLOGY_VERSION {
+        HISTORY_REPAIR_MIN_VERSION
+    } else {
+        CHRONOLOGY_MIN_VERSION
+    })
+}
+
+fn ensure_reachable_history(
+    git: &GitBinary,
+    root: &Path,
+    s: &ProjectStructure,
+) -> Result<bool, String> {
+    if !git_sync::is_shallow(git, root)? {
+        return Ok(true);
+    }
+    let branches: Vec<_> = std::iter::once(&s.main.dev_branch)
+        .chain(s.participants.iter().map(|p| &p.branch))
+        .map(String::as_str)
+        .collect();
+    git_sync::deepen_enrolled_heads(git, root, &branches).map_err(|e| e.to_string())?;
+    Ok(!git_sync::is_shallow(git, root)?)
+}

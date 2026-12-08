@@ -177,6 +177,373 @@ fn transport_preview_runs_the_driver_on_the_recipient_and_leaves_conflicts_untou
 
 #[test]
 #[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn maintenance_bootstraps_with_autosync_off_without_publishing_worktree_files() {
+    const PROTOCOL: &str = ".sdh/protocol.json";
+    let w = World::new();
+    let fx = &w.fx;
+    let git = gb();
+    fx.main_db
+        .set_setting("auto_sync_enabled", "false")
+        .unwrap();
+    fx.main_db
+        .set_project_auto_sync(fx.project_id, false)
+        .unwrap();
+    let owner = || maintain_chronology(&fx.main_db, &git, fx.main_repo);
+    let helper = || maintain_chronology(&fx.helper_db, &git, fx.helper_repo);
+    let status = || maintenance_status(&fx.main_db, fx.main_repo);
+    let before = fx.remote_rev("dev").unwrap();
+
+    // A participant appearing first cannot publish from a local-only copy.
+    helper();
+    assert_eq!(
+        maintenance_status(&fx.helper_db, fx.helper_repo).phase,
+        "enrollment"
+    );
+    assert_eq!(fx.remote_rev("dev").as_deref(), Some(before.as_str()));
+    assert!(fx.remote_file("dev", PROTOCOL).is_none());
+    let scheduled = || {
+        maintenance_candidates(&fx.main_db)
+            .iter()
+            .any(|a| a.id == fx.main_repo)
+    };
+    assert!(!scheduled());
+
+    configure_shared_mode(&fx.main_db, &git, fx.main_repo, true, false).unwrap();
+    assert!(scheduled());
+    assert!(fx.remote_file("dev", ss::STRUCTURE_REL_PATH).is_none());
+    write(
+        &fx.main_dir,
+        "docs/ordinary-private.md",
+        "not a maintenance input\n",
+    );
+    owner();
+    assert!(fx.remote_file("dev", ss::STRUCTURE_REL_PATH).is_some());
+    assert!(fx
+        .remote_file("dev", ".sdh/app-versions/owner.json")
+        .is_some());
+    assert!(fx.remote_file("dev", PROTOCOL).is_some(), "{:?}", status());
+    owner();
+    assert_eq!(status().state, "verified", "{:?}", status());
+    let (commands, proofs) = fixture_maintenance_trace(&fx.main_db, &git, fx.main_repo);
+    assert_eq!(
+        commands,
+        [vec![
+            "-c",
+            "http.lowSpeedLimit=1000",
+            "-c",
+            "http.lowSpeedTime=30",
+            "fetch",
+            "origin",
+            "--prune",
+            "--no-tags",
+            "--refmap=",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ]]
+    );
+    assert_eq!(
+        proofs, 0,
+        "unchanged verified tips do not start historical proof"
+    );
+    // New enrollment, using the normal explicit request/approval boundary.
+    // Neither step may make a legacy snapshot travel with its metadata.
+    let mut discovery = ss::read_shared_import(&fx.helper_db, fx.helper_repo);
+    discovery.last_probe_unix = Some(0); // next role-less probe interval
+    ss::write_shared_import(&fx.helper_db, fx.helper_repo, &discovery).unwrap();
+    helper();
+    let helper_project = fx
+        .helper_db
+        .get_repository(fx.helper_repo)
+        .unwrap()
+        .project_id
+        .unwrap();
+    run_phase_a_with_chronology(&fx.helper_db, &git, helper_project)
+        .finish(&fx.helper_db, Some(&git));
+    let request = ".sdh/requests/helper.json";
+    assert!(fx.remote_file("dev", request).is_some());
+    let pending = fixture_queue_chronology_approval(
+        &fx.main_db,
+        Some(&git),
+        &fx.main_db.get_repository(fx.main_repo).unwrap(),
+        &fx.main_dir,
+        "owner",
+        "helper",
+    )
+    .unwrap();
+    assert!(!pending.published);
+    let (commands, _) = fixture_maintenance_trace(&fx.main_db, &git, fx.main_repo);
+    assert!(!commands.is_empty());
+    assert!(
+        fx.remote_file("helper-dev", PROTOCOL).is_some(),
+        "{:?}",
+        status()
+    );
+    assert!(fx.remote_file("dev", request).is_none());
+    owner();
+    assert!(ss::read_shared_import(&fx.main_db, fx.main_repo)
+        .chronology_approvals
+        .is_empty());
+    helper();
+    let (_, changed_proofs) = fixture_maintenance_trace(&fx.main_db, &git, fx.main_repo);
+    assert_eq!(
+        changed_proofs, 1,
+        "an enrolled writer's changed ref reopens proof"
+    );
+    assert_eq!(status().state, "verified", "{:?}", status());
+    assert!(fx.remote_file("dev", "docs/ordinary-private.md").is_none());
+    assert!(
+        fx.remote_file("dev", "docs/done.md").is_none(),
+        "no skeleton/mirror"
+    );
+    assert!(
+        !fx.main_db
+            .get_project(fx.project_id)
+            .unwrap()
+            .auto_sync_enabled
+    );
+    assert_eq!(
+        fx.main_db
+            .get_setting("auto_sync_enabled")
+            .unwrap()
+            .as_deref(),
+        Some("false")
+    );
+    w.check_origin();
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn patched_chronology_maintenance_holds_stale_positional_docs_until_the_writer_arrives() {
+    const REL: &str = "docs/todo.md";
+    const BUGS: &str = "docs/bug-reports.md";
+    let bug_id = format!("B-{:06}", ss::FIRST_PARTICIPANT_BAND);
+    const PROTOCOL: &str = ".sdh/protocol.json";
+    let w = World::new();
+    let fx = &w.fx;
+    let git = gb();
+    configure_shared_mode(&fx.main_db, &git, fx.main_repo, true, true).unwrap();
+    write(
+        &fx.main_dir,
+        ".sdh/requests/helper.json",
+        r#"{"login":"helper","branch":"helper-dev"}"#,
+    );
+    approve_join_request(&fx.main_db, Some(&git), fx.main_repo, "helper").unwrap();
+    let a = &fx.main_dir;
+    let b = &fx.helper_dir;
+    let original = format!(
+        "Ordinary paragraph to remove.\n\nKeep this note.\n\n{}",
+        task_line("T-000001", "seed", "open")
+    );
+    let base_time = chrono::Utc::now().timestamp() - 60;
+    let commit = |dir: &Path, rel: &str, text: &str, subject: &str, offset: i64| {
+        write(dir, rel, text);
+        g(dir, &["add", "-f", rel]);
+        let date = format!("--date=@{} +0000", base_time + offset);
+        g(dir, &["commit", "-qm", subject, &date, "--", rel]);
+    };
+    commit(
+        a,
+        REL,
+        &original,
+        "initialize independent prose and row",
+        10,
+    );
+    commit(
+        a,
+        BUGS,
+        &format!("- {bug_id} | 2026-12-01 | pinned bug | minor | other | created | 0 | \n"),
+        "add a bug in the committed snapshot",
+        20,
+    );
+    g(a, &["push", "-q", "origin", "dev"]);
+    g(b, &["fetch", "-q", "origin"]);
+    g(b, &["merge", "-q", "--ff-only", "origin/dev"]);
+    commit(
+        a,
+        REL,
+        &original.replace("Ordinary paragraph to remove.\n\n", ""),
+        "delete only the paragraph",
+        30,
+    );
+    g(a, &["push", "-q", "origin", "dev"]);
+    commit(
+        b,
+        REL,
+        &original.replace("| open |", "| review |"),
+        "edit only the task",
+        40,
+    );
+    g(b, &["push", "-q", "origin", "helper-dev"]);
+    let owner = || maintain_chronology(&fx.main_db, &git, fx.main_repo);
+    let helper = || maintain_chronology(&fx.helper_db, &git, fx.helper_repo);
+    let status = |db, id| maintenance_status(db, id);
+    let helper_tip = fx.remote_rev("helper-dev").unwrap();
+    owner();
+    assert_eq!(status(&fx.main_db, fx.main_repo).phase, "writers");
+    assert!(fx.remote_file("dev", PROTOCOL).is_none());
+    let held_dev = fx.remote_rev("dev").unwrap();
+    let held = run_phase_a_with_chronology(&fx.main_db, &git, fx.project_id)
+        .finish(&fx.main_db, Some(&git));
+    assert!(
+        held.issues
+            .iter()
+            .any(|i| i.target.as_deref() == Some(PROTOCOL)),
+        "{:?}",
+        held.issues
+    );
+    assert_eq!(fx.remote_rev("dev").as_deref(), Some(held_dev.as_str()));
+    assert_eq!(
+        fx.remote_rev("helper-dev").as_deref(),
+        Some(helper_tip.as_str())
+    );
+    assert!(fx
+        .main_db
+        .list_bugs_by_repo(fx.main_repo, true)
+        .unwrap()
+        .is_empty());
+
+    helper(); // discover the trusted structure
+    helper(); // the known-shared lane can now publish its writer version
+    assert_eq!(status(&fx.helper_db, fx.helper_repo).state, "retrying");
+    assert_eq!(fx.remote_rev("dev").as_deref(), Some(held_dev.as_str()));
+    assert!(fx
+        .remote_file("helper-dev", ".sdh/app-versions/helper.json")
+        .is_some());
+    // Compatibility is now sufficient, but a checkout-only bad marker is
+    // not evidence. Hold it byte-for-byte and do not import the pending bug.
+    write(a, PROTOCOL, "not an activation candidate\n");
+    owner();
+    let blocked = status(&fx.main_db, fx.main_repo);
+    assert_eq!(blocked.state, "blocked", "{blocked:?}");
+    assert!(blocked.detail.unwrap().contains(PROTOCOL));
+    assert_eq!(fx.remote_rev("dev").as_deref(), Some(held_dev.as_str()));
+    assert!(fx
+        .main_db
+        .list_bugs_by_repo(fx.main_repo, true)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        fs::read_to_string(a.join(PROTOCOL)).unwrap(),
+        "not an activation candidate\n"
+    );
+    fs::remove_file(a.join(PROTOCOL)).unwrap();
+    owner();
+    assert!(
+        fx.remote_file("dev", PROTOCOL).is_some(),
+        "{:?}",
+        status(&fx.main_db, fx.main_repo)
+    );
+    g(a, &["merge", "-q", "--ff-only", "origin/dev"]); // isolated checkout now carries the verified commit
+    let repo = fx.main_db.get_repository(fx.main_repo).unwrap();
+    let snapshot = chronology_for_mirror(&fx.main_db, &repo, &[REL, "docs/done.md", BUGS])
+        .unwrap()
+        .unwrap();
+    fx.main_db
+        .set_bugs_migrated_at(fx.main_repo, "2026-12-01T00:00:00Z")
+        .unwrap();
+    // Change the exact files the old readers would reopen after a boolean
+    // gate: the docs, the task ledger, and the number-band attribution.
+    let dirty_bug =
+        format!("- {bug_id} | 2026-12-01 | dirty local text | minor | other | testing | 9 | \n");
+    let dirty_todo = task_line("T-000099", "pending local only", "open");
+    write(a, BUGS, &dirty_bug);
+    write(a, REL, &dirty_todo);
+    let clocks = crate::sync::edit_clocks::ledger_path(REL);
+    let old_clocks = fs::read(a.join(&clocks)).ok();
+    write(a, &clocks, "not a ledger");
+    let old_structure = fs::read_to_string(a.join(ss::STRUCTURE_REL_PATH)).unwrap();
+    write(
+        a,
+        ss::STRUCTURE_REL_PATH,
+        &old_structure.replace("\"helper\"", "\"impostor\""),
+    );
+    super::reconcile_bugs_for_snapshot(&fx.main_db, &repo, Some(&snapshot)).unwrap();
+    super::sync_tasks_for_snapshot(&fx.main_db, &repo, Some(&snapshot)).unwrap();
+    let bugs = fx.main_db.list_bugs_by_repo(fx.main_repo, true).unwrap();
+    assert_eq!(
+        (bugs[0].description.as_str(), bugs[0].status.as_str()),
+        ("pinned bug", "created")
+    );
+    assert_eq!(
+        fx.main_db
+            .list_tasks_by_repo(fx.main_repo, "todo")
+            .unwrap()
+            .len(),
+        1
+    );
+    let events = fx
+        .main_db
+        .read_timeline_filtered(
+            &TimelineFilter {
+                start_date: "1970-01-01".into(),
+                end_date: "2100-01-01".into(),
+                event_kinds: None,
+                project_ids: None,
+                repo_ids: Some(vec![fx.main_repo]),
+                search: None,
+                author: None,
+                author_is_me: false,
+            },
+            0,
+            100,
+        )
+        .unwrap();
+    assert!(events
+        .iter()
+        .any(|e| e.bug_display_id.as_deref() == Some(&bug_id)
+            && e.author.as_deref() == Some("helper")
+            && e.event_type == "created"));
+    assert_eq!(fs::read_to_string(a.join(BUGS)).unwrap(), dirty_bug);
+    assert_eq!(fs::read_to_string(a.join(REL)).unwrap(), dirty_todo);
+    match old_clocks {
+        Some(bytes) => fs::write(a.join(&clocks), bytes).unwrap(),
+        None => fs::remove_file(a.join(&clocks)).unwrap(),
+    }
+    write(a, ss::STRUCTURE_REL_PATH, &old_structure);
+    let refs = w.origin_refs();
+    for _ in 0..2 {
+        owner();
+        helper();
+        for branch in ["dev", "helper-dev"] {
+            let text = fx.remote_file(branch, REL).unwrap();
+            assert!(
+                !text.contains("Ordinary paragraph to remove."),
+                "{branch}: {text}"
+            );
+            assert!(
+                text.contains("Keep this note.") && text.contains("| review |"),
+                "{branch}: {text}"
+            );
+        }
+        assert_eq!(
+            refs,
+            w.origin_refs(),
+            "no repeated repair or positional transport"
+        );
+    }
+    assert_eq!(
+        status(&fx.main_db, fx.main_repo).state,
+        "verified",
+        "{:?}",
+        status(&fx.main_db, fx.main_repo)
+    );
+    assert_eq!(
+        status(&fx.helper_db, fx.helper_repo).state,
+        "verified",
+        "{:?}",
+        status(&fx.helper_db, fx.helper_repo)
+    );
+    assert_eq!(
+        fx.main_db.list_bugs_by_repo(fx.main_repo, true).unwrap()[0].description,
+        "pinned bug"
+    );
+    assert!(fs::read_to_string(a.join(BUGS))
+        .unwrap()
+        .contains("dirty local text"));
+    w.check_origin();
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
 fn automatic_activation_retries_verified_residue_without_publishing_it() {
     use crate::git_sync::{commit_files_onto_rev, FileChange, FileContent};
     use crate::sync::autocommit::{SDH_COMMIT_EMAIL, SDH_COMMIT_NAME};
@@ -396,7 +763,7 @@ fn owner_accepts_a_later_manual_revert_but_repairs_an_sdh_transport_copy() {
     let new = old.replace("| open |", "| review |");
     assert_ne!(old, new);
     assert!(
-        crate::sync::shared::activate_chronology(&fx.main_db, &gb(), fx.main_repo)
+        fixture_activate_chronology(&fx.main_db, &gb(), fx.main_repo)
             .unwrap()
             .pushed
     );
@@ -634,7 +1001,7 @@ fn check_parked_todo_transport(dirty_private: bool) {
     manual(owner, &original, "establish original slots", 1);
     g(owner, &["push", "-q", "origin", "dev"]);
     assert!(
-        activate_chronology(&fx.main_db, &gb(), fx.main_repo)
+        fixture_activate_chronology(&fx.main_db, &gb(), fx.main_repo)
             .unwrap()
             .pushed
     );

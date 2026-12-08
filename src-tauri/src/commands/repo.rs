@@ -467,7 +467,9 @@ fn clone_repo_to_impl_with_url(
     }
 
     // Bind only if nobody attached a folder meanwhile; a loser never overwrites.
-    match db.bind_repo_local_path_if_unset(id, &target_dir) {
+    let bound = db.bind_repo_local_path_if_unset(id, &target_dir);
+    crate::startup::wake_chronology();
+    match bound {
         Ok(Some(bound)) => Ok(bound),
         Ok(None) => Err(SyncIssue::new(SyncIssueCode::CloneAttachFailed, subject)
             .detail("a local folder was bound concurrently")),

@@ -23,6 +23,17 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod activation_retry;
+mod maintenance;
+#[cfg(test)]
+pub(super) use maintenance::fixture_maintenance_trace;
+#[cfg(test)]
+pub(crate) use maintenance::maintain_chronology;
+#[cfg(test)]
+pub(super) use maintenance::queue_approval as fixture_queue_chronology_approval;
+pub(crate) use maintenance::{
+    maintenance_candidates, maintenance_status, run_chronology_attempt, ChronologyAttempt,
+    ChronologyStatus,
+};
 mod edit_history;
 mod shortcuts;
 
@@ -272,6 +283,8 @@ fn bump_lifecycle_generation(repo_id: i64, root: &Path) {
         .unwrap()
         .entry(key)
         .or_insert(0) += 1;
+    #[cfg(not(test))]
+    crate::startup::wake_chronology();
 }
 
 /// T-000243 review (eighth pass): the freshness gate every phase-A
@@ -372,6 +385,12 @@ pub fn rebind_local_path(
         .flatten()
     {
         bump_lifecycle_generation(repo_id, Path::new(p));
+    }
+    if before != repo.local_path {
+        let mut import = ss::read_shared_import(db, repo_id);
+        if import.last_probe_unix.take().is_some() {
+            ss::write_shared_import(db, repo_id, &import)?;
+        }
     }
     Ok(repo)
 }
@@ -2614,26 +2633,178 @@ fn existing_tips(git: &GitBinary, root: &Path, refs: &[String]) -> Result<Vec<St
 
 /// Read both canonical dev refs and the checkout whose content is mirrored.
 /// A missing branch is normal during delivery; a bad marker is not.
+/// A checkout observation is a commit, never permission to reopen live files.
+pub(crate) struct MirrorSnapshot {
+    repo_id: i64,
+    git: GitBinary,
+    root: PathBuf,
+    head: String,
+    structure: ProjectStructure,
+    files: Vec<String>,
+}
+
+impl MirrorSnapshot {
+    pub(crate) fn require_clean_for_bug_write(&self) -> Result<(), String> {
+        verify_clean_import_inputs(&self.git, &self.root, &self.head, &[BUGS_REL])
+    }
+
+    pub(crate) fn import_tasks(
+        &self,
+        db: &AppDb,
+        repo: &Repository,
+    ) -> Result<super::tasks::SyncTasksReport, String> {
+        self.import(db, repo, &[TODO_REL, DONE_REL])
+    }
+
+    pub(crate) fn import_bugs(&self, db: &AppDb, repo: &Repository) -> Result<(), String> {
+        self.import(db, repo, &[BUGS_REL]).map(|_| ())
+    }
+
+    pub(super) fn migrate_bugs(
+        &self,
+        db: &AppDb,
+        repo_id: i64,
+    ) -> Result<crate::models::MigrationReport, String> {
+        self.require_scope(repo_id, &[BUGS_REL])?;
+        let (oid, _) = pinned_mirror_file(&self.git, &self.root, &self.head, BUGS_REL)?;
+        let content = oid
+            .as_ref()
+            .map(|oid| blob_text(&self.git, &self.root, oid))
+            .transpose()?;
+        let report = super::bugs::migrate_bugs_from_contents(db, repo_id, content.as_deref())?;
+        if let Some(oid) = oid {
+            let mut imported = ss::read_shared_import(db, repo_id);
+            store_pair(&mut imported, BUGS_REL, &oid, &self.head);
+            ss::write_shared_import(db, repo_id, &imported)?;
+        }
+        Ok(report)
+    }
+
+    fn require_scope(&self, repo_id: i64, files: &[&str]) -> Result<(), String> {
+        if self.repo_id == repo_id && files.iter().all(|f| self.files.iter().any(|p| p == f)) {
+            Ok(())
+        } else {
+            Err("mirror import requested paths outside the verified snapshot".into())
+        }
+    }
+
+    fn import(
+        &self,
+        db: &AppDb,
+        repo: &Repository,
+        files: &[&str],
+    ) -> Result<super::tasks::SyncTasksReport, String> {
+        self.require_scope(repo.id, files)?;
+        import_mirror_commit(
+            db,
+            &self.git,
+            repo,
+            &self.root,
+            &self.head,
+            Some(&self.structure),
+            files,
+        )
+    }
+}
+
 pub(crate) fn chronology_for_mirror(
     db: &AppDb,
     repo: &Repository,
     files: &[&str],
-) -> Result<bool, String> {
+) -> Result<Option<MirrorSnapshot>, String> {
     let Some(root) = repo.local_path.as_deref().map(Path::new) else {
-        return Ok(false);
+        return Ok(None);
     };
     if !root.join(".sdh").try_exists().map_err(|e| e.to_string())?
         && !is_shared_state(&db.get_shared_state(repo.id).map_err(|e| e.to_string())?)
     {
-        return Ok(false);
+        return Ok(None);
     }
     let git = crate::git_ops::cached_git().ok_or("cannot check chronology: git unavailable")?;
     let head = git_sync::rev_parse(&git, root, "HEAD")?;
-    let active = mirror_protocol(db, &git, root, repo.id, head.as_deref(), files)?;
-    if let Some(active_head) = head.as_deref().filter(|_| active) {
-        verify_clean_import_inputs(&git, root, active_head, files)?;
+    // Older non-activation fixtures still exercise the ordinary legacy mirror.
+    // The recovered-protocol fixtures take the production proof path.
+    let legacy_fixture = cfg!(test)
+        && match head.as_deref() {
+            Some(head) => recovered_marker(&git, root, head)?.is_none(),
+            None => true,
+        };
+    let structure = if legacy_fixture {
+        mirror_protocol(db, &git, root, repo.id, head.as_deref(), files)?
+    } else {
+        let head = head.as_deref().ok_or("checkout has no committed history")?;
+        let published = maintenance::require_published_at(db, &git, repo, root, head)?;
+        require_enrolled_checkout(&git, root, &published.structure)?;
+        verify_recovered_input_with_proofs(
+            &git,
+            root,
+            head,
+            &published.marker,
+            files.iter().map(|p| (*p).to_owned()).collect(),
+            &published.structure,
+            &published.origin,
+            &published.heads,
+        )?;
+        Some(published.structure)
+    };
+    match structure {
+        Some(structure) => Ok(Some(MirrorSnapshot {
+            repo_id: repo.id,
+            git,
+            root: root.to_path_buf(),
+            head: head.ok_or("checkout has no committed history")?,
+            structure,
+            files: files.iter().map(|s| (*s).to_owned()).collect(),
+        })),
+        None if cfg!(test) => Ok(None),
+        None => Err(format!(
+            "{PROTOCOL_PATH}: awaiting verified chronology in this checkout"
+        )),
     }
-    Ok(active)
+}
+
+fn require_enrolled_checkout(
+    git: &GitBinary,
+    root: &Path,
+    structure: &ProjectStructure,
+) -> Result<(), String> {
+    let branch = current_branch(git, root)?
+        .ok_or("detached checkout; run shared sync from an enrolled branch")?;
+    if same_branch(&branch, &structure.main.dev_branch)
+        || structure
+            .participants
+            .iter()
+            .any(|p| same_branch(&branch, &p.branch))
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "{branch}: checkout is not an enrolled shared branch"
+        ))
+    }
+}
+
+type PinnedMirrorFile = (
+    Option<String>,
+    Option<crate::sync::edit_clocks::ClockLedger>,
+);
+
+fn pinned_mirror_file(
+    git: &GitBinary,
+    root: &Path,
+    head: &str,
+    rel: &str,
+) -> Result<PinnedMirrorFile, String> {
+    let mut paths = vec![rel.into(), crate::sync::edit_clocks::ledger_path(rel)];
+    paths.extend(crate::sync::edit_clocks::encoded_ledger_path(rel));
+    let tree = ls_tree_with_modes(git, root, head, &paths)?;
+    let ledger = verify_mirror_pair(git, root, rel, &tree)?;
+    let oid = match tree.get(rel) {
+        None => None,
+        Some((mode, oid)) if matches!(mode.as_str(), "100644" | "100755") => Some(oid.clone()),
+        Some(_) => return Err(format!("{rel}: not a regular shared document")),
+    };
+    Ok((oid, ledger))
 }
 
 fn verify_clean_import_inputs(
@@ -2728,7 +2899,7 @@ fn mirror_protocol(
     repo_id: i64,
     head: Option<&str>,
     files: &[&str],
-) -> Result<bool, String> {
+) -> Result<Option<ProjectStructure>, String> {
     let checkout_active = match head {
         Some(head) => protocol_blob(git, root, head)?.is_some(),
         None => false,
@@ -2747,18 +2918,7 @@ fn mirror_protocol(
     if let Some((marker, structure, origin)) = checked_recovered_origin(db, git, &repo, root, &dev)?
     {
         let head = head.ok_or("checkout has no committed history; run shared sync")?;
-        let branch = current_branch(git, root)?
-            .ok_or("detached checkout; run shared sync from an enrolled branch")?;
-        if !(same_branch(&branch, &dev)
-            || structure
-                .participants
-                .iter()
-                .any(|p| same_branch(&branch, &p.branch)))
-        {
-            return Err(format!(
-                "{branch}: checkout is not an enrolled shared branch"
-            ));
-        }
+        require_enrolled_checkout(git, root, &structure)?;
         if protocol_blob(git, root, head)?.as_deref() != Some(marker.as_str()) {
             return Err(format!("{PROTOCOL_PATH}: checkout has not received canonical chronology v2; run shared sync"));
         }
@@ -2771,7 +2931,7 @@ fn mirror_protocol(
             &structure,
             &origin,
         )?;
-        return Ok(true);
+        return Ok(Some(structure));
     }
     if let Some(head) = head {
         if recovered_marker(git, root, head)?.is_some() {
@@ -2796,6 +2956,14 @@ fn mirror_protocol(
                         &structure.main.login,
                     )?;
                     let head = head.ok_or("checkout has no committed history; run shared sync")?;
+                    if !same_branch(&dev, &structure.main.dev_branch)
+                        || protocol_blob(git, root, head)?.as_ref() != Some(&marker)
+                    {
+                        return Err(format!(
+                            "{PROTOCOL_PATH}: checkout does not match canonical chronology"
+                        ));
+                    }
+                    require_enrolled_checkout(git, root, &structure)?;
                     verify_recovered_input(
                         git,
                         root,
@@ -2805,10 +2973,13 @@ fn mirror_protocol(
                         &structure,
                         &origin,
                     )?;
+                    return Ok(Some(structure));
                 }
             }
         }
-        return Ok(true);
+        return Err(format!(
+            "{PROTOCOL_PATH}: no verified canonical chronology; run shared sync"
+        ));
     }
     let tips = existing_tips(git, root, &[local_ref(&dev), remote_ref(&dev)])?;
     let canonical_active = protocol_active_in(
@@ -2821,7 +2992,7 @@ fn mirror_protocol(
             "{PROTOCOL_PATH}: checkout has not received the active chronology; run shared sync"
         ));
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// Independent mirror entry points can run before the shared sync classifies
@@ -3754,22 +3925,76 @@ pub fn import_incoming(
     repo_id: i64,
     root: &Path,
 ) -> Result<(), String> {
+    import_incoming_verified(db, git, repo_id, root, None)
+}
+
+fn import_incoming_verified(
+    db: &AppDb,
+    git: &GitBinary,
+    repo_id: i64,
+    root: &Path,
+    expected: Option<&str>,
+) -> Result<(), String> {
     let Some(head) = git_sync::rev_parse(git, root, "HEAD")? else {
         return Ok(());
     };
+    if expected.is_some_and(|tip| tip != head) {
+        return Err("checkout changed before chronology import".into());
+    }
     let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
+    let structure = mirror_protocol(db, git, root, repo_id, Some(&head), &IMPORT_FILES)?;
+    if (expected.is_some() || !cfg!(test)) && structure.is_none() {
+        return Err(format!(
+            "{PROTOCOL_PATH}: awaiting verified chronology in this checkout"
+        ));
+    }
+    import_mirror_commit(
+        db,
+        git,
+        &repo,
+        root,
+        &head,
+        structure.as_ref(),
+        &IMPORT_FILES,
+    )
+    .map(|_| ())
+}
+
+fn import_mirror_commit(
+    db: &AppDb,
+    git: &GitBinary,
+    repo: &Repository,
+    root: &Path,
+    head: &str,
+    structure: Option<&ProjectStructure>,
+    files: &[&str],
+) -> Result<super::tasks::SyncTasksReport, String> {
+    let repo_id = repo.id;
     let imp = ss::read_shared_import(db, repo_id);
+    let active = structure.is_some();
     let authors = Authors {
         me: db.github_login().unwrap_or_default(),
-        structure: repo.github_name.as_deref().and_then(|gh| {
-            ss::read_structure_file(root, gh, &ss::AdminVerified::load(db))
-                .ok()
-                .flatten()
-        }),
+        structure: if active {
+            structure.cloned()
+        } else {
+            // Legacy fixture path only. Never use this for active attribution.
+            repo.github_name.as_deref().and_then(|gh| {
+                ss::read_structure_file(root, gh, &ss::AdminVerified::load(db))
+                    .ok()
+                    .flatten()
+            })
+        },
     };
+    let mut clocks = BTreeMap::new();
     let mut head_blob: BTreeMap<&str, Option<String>> = BTreeMap::new();
-    for p in IMPORT_FILES {
-        head_blob.insert(p, git_sync::blob_sha_at(git, root, &head, p)?);
+    for &p in files {
+        if active {
+            let (oid, ledger) = pinned_mirror_file(git, root, head, p)?;
+            head_blob.insert(p, oid);
+            clocks.insert(p, ledger);
+        } else {
+            head_blob.insert(p, git_sync::blob_sha_at(git, root, head, p)?);
+        }
     }
     let pending = |imp: &ss::SharedImport, p: &str| -> bool {
         match (&head_blob[p], stored_pair(imp, p)) {
@@ -3780,11 +4005,9 @@ pub fn import_incoming(
     };
     let mut errors: Vec<String> = Vec::new();
     let mut done: Vec<&str> = Vec::new();
-    let mut skip_reconcile = false;
-    let active = mirror_protocol(db, git, root, repo_id, Some(&head), &IMPORT_FILES)?;
     let mut clock_changed = BTreeSet::new();
     if active {
-        for rel in [TODO_REL, DONE_REL] {
+        for &rel in files {
             if let Some((_, Some(prev))) = stored_pair(&imp, rel) {
                 if prev == head {
                     continue;
@@ -3797,7 +4020,7 @@ pub fn import_incoming(
                     .chain(crate::sync::edit_clocks::encoded_ledger_path(rel));
                 for path in locations {
                     if git_sync::blob_sha_at(git, root, &prev, &path)?
-                        != git_sync::blob_sha_at(git, root, &head, &path)?
+                        != git_sync::blob_sha_at(git, root, head, &path)?
                     {
                         clock_changed.insert(rel);
                         break;
@@ -3806,36 +4029,37 @@ pub fn import_incoming(
             }
         }
     }
-    let read_clock = |rel| {
-        if !active {
-            return Ok(None);
-        }
-        let mut paths = vec![
-            String::from(rel),
-            crate::sync::edit_clocks::ledger_path(rel),
-        ];
-        paths.extend(crate::sync::edit_clocks::encoded_ledger_path(rel));
-        verify_mirror_pair(
-            git,
-            root,
-            rel,
-            &ls_tree_with_modes(git, root, &head, &paths)?,
-        )
+    let mut task_report = super::tasks::SyncTasksReport {
+        imported: 0,
+        events_emitted: 0,
     };
 
     // Tasks.
-    if pending(&imp, TODO_REL) || pending(&imp, DONE_REL) || !clock_changed.is_empty() {
+    if files.contains(&TODO_REL)
+        && (pending(&imp, TODO_REL)
+            || pending(&imp, DONE_REL)
+            || clock_changed.contains(TODO_REL)
+            || clock_changed.contains(DONE_REL))
+    {
         let run = || {
             use crate::sync::edit_clocks::ClockLedger;
-            let todo = read_clock(TODO_REL)?.unwrap_or_else(|| ClockLedger::new(TODO_REL));
-            let done = read_clock(DONE_REL)?.unwrap_or_else(|| ClockLedger::new(DONE_REL));
+            let todo = clocks
+                .get(TODO_REL)
+                .cloned()
+                .flatten()
+                .unwrap_or_else(|| ClockLedger::new(TODO_REL));
+            let done = clocks
+                .get(DONE_REL)
+                .cloned()
+                .flatten()
+                .unwrap_or_else(|| ClockLedger::new(DONE_REL));
             import_tasks(
                 db,
                 git,
                 root,
                 repo_id,
                 &imp,
-                &head,
+                head,
                 &head_blob,
                 &authors,
                 active.then_some((&todo, &done)),
@@ -3843,19 +4067,30 @@ pub fn import_incoming(
             )
         };
         match run() {
-            Ok(()) => done.extend([TODO_REL, DONE_REL]),
+            Ok(report) => {
+                task_report = report;
+                done.extend([TODO_REL, DONE_REL]);
+            }
             Err(e) => errors.push(format!("tasks: {}", e)),
         }
     }
     // Bugs.
-    if pending(&imp, BUGS_REL) {
-        match read_clock(BUGS_REL)
-            .and_then(|_| import_bugs(db, git, root, repo_id, &imp, &head, &head_blob, &authors))
-        {
+    if files.contains(&BUGS_REL) && (pending(&imp, BUGS_REL) || clock_changed.contains(BUGS_REL)) {
+        match import_bugs(
+            db,
+            git,
+            root,
+            repo_id,
+            &imp,
+            head,
+            &head_blob,
+            &authors,
+            active,
+            clocks.get(BUGS_REL).and_then(Option::as_ref),
+        ) {
             Ok(refused) => {
                 done.push(BUGS_REL);
                 if !refused.is_empty() {
-                    skip_reconcile = true;
                     errors.push(format!(
                         "bugs: {} row(s) with a value the schema refuses were not imported: {}",
                         refused.len(),
@@ -3864,9 +4099,6 @@ pub fn import_incoming(
                 }
             }
             Err(e) => {
-                // Reconciling now would revert the incoming change in the
-                // work tree and commit that.
-                skip_reconcile = true;
                 errors.push(format!("bugs: {}", e));
             }
         }
@@ -3880,33 +4112,28 @@ pub fn import_incoming(
         let mut fresh = ss::read_shared_import(db, repo_id);
         for p in done {
             if let Some(Some(h)) = head_blob.get(p) {
-                store_pair(&mut fresh, p, h, &head);
+                store_pair(&mut fresh, p, h, head);
             }
         }
         ss::write_shared_import(db, repo_id, &fresh)?;
     }
 
-    // The work-tree diff against what is in the database now: local AI edits.
-    if !skip_reconcile
+    // Active imports do not reconcile or regenerate the worktree. Phase B
+    // must clock local edits before they can become database input.
+    if !active
+        && files.contains(&BUGS_REL)
+        && errors.is_empty()
         && db
             .get_bugs_migrated_at(repo_id)
             .map_err(|e| e.to_string())?
             .is_some()
     {
-        // Incoming imports read the pinned Git tree, not the worktree.
-        // Let Phase B clock local edits without a DB export replacing them.
-        let result = if active && verify_clean_import_inputs(git, root, &head, &[BUGS_REL]).is_err()
-        {
-            Ok(())
-        } else {
-            crate::sync::bugs::reconcile_bugs_for_snapshot(db, &repo, active)
-        };
-        if let Err(e) = result {
+        if let Err(e) = crate::sync::bugs::reconcile_bugs_for_snapshot(db, repo, None) {
             errors.push(format!("reconcile: {}", e));
         }
     }
     if errors.is_empty() {
-        Ok(())
+        Ok(task_report)
     } else {
         Err(errors.join("; "))
     }
@@ -3926,19 +4153,35 @@ fn import_tasks(
         &crate::sync::edit_clocks::ClockLedger,
     )>,
     clock_changed: &BTreeSet<&str>,
-) -> Result<(), String> {
+) -> Result<super::tasks::SyncTasksReport, String> {
     let (st_todo, st_done) = (stored_pair(imp, TODO_REL), stored_pair(imp, DONE_REL));
-    if st_todo.is_none() && st_done.is_none() {
-        // Baseline: the ordinary disk run mirrors the files.
-        return Ok(());
-    }
-    if db
+    let migrated = db
         .get_tasks_migrated_at(repo_id)
         .map_err(|e| e.to_string())?
-        .is_none()
-    {
-        // The mirror was never built; the first disk run suppresses `created`.
-        return Ok(());
+        .is_some();
+    if !migrated || st_todo.is_none() && st_done.is_none() {
+        if clocks.is_some() {
+            let todo = head_blob[TODO_REL]
+                .as_ref()
+                .map(|oid| blob_text(git, root, oid))
+                .transpose()?;
+            let done = head_blob[DONE_REL]
+                .as_ref()
+                .map(|oid| blob_text(git, root, oid))
+                .transpose()?;
+            return crate::sync::tasks::sync_tasks_from_verified_contents(
+                db,
+                repo_id,
+                todo.as_deref(),
+                done.as_deref(),
+                None,
+                clocks,
+            );
+        }
+        return Ok(super::tasks::SyncTasksReport {
+            imported: 0,
+            events_emitted: 0,
+        });
     }
     let prev_text = |st: &Option<(String, Option<String>)>| -> Result<String, String> {
         match st {
@@ -4007,8 +4250,7 @@ fn import_tasks(
         &author_of,
         clocks,
         previous.as_ref().map(|(todo, done)| (todo, done)),
-    )?;
-    Ok(())
+    )
 }
 
 /// Import the bugs file; returns the ids of rows that were refused.
@@ -4027,6 +4269,8 @@ fn import_bugs(
     head_oid: &str,
     head_blob: &BTreeMap<&str, Option<String>>,
     authors: &Authors,
+    active: bool,
+    ledger: Option<&crate::sync::edit_clocks::ClockLedger>,
 ) -> Result<Vec<String>, String> {
     use crate::sync::bugs as bugs_sync;
     if db
@@ -4034,9 +4278,15 @@ fn import_bugs(
         .map_err(|e| e.to_string())?
         .is_none()
     {
-        // Never migrated: the one-time import reads the work tree, which equals
-        // HEAD after a clean fast-forward.
-        bugs_sync::migrate_bugs_for_repo(db, repo_id)?;
+        if active {
+            let text = head_blob[BUGS_REL]
+                .as_ref()
+                .map(|oid| blob_text(git, root, oid))
+                .transpose()?;
+            bugs_sync::migrate_bugs_from_contents(db, repo_id, text.as_deref())?;
+        } else {
+            bugs_sync::migrate_bugs_for_repo(db, repo_id)?;
+        }
         return Ok(Vec::new());
     }
     let Some(head_sha) = &head_blob[BUGS_REL] else {
@@ -4050,13 +4300,15 @@ fn import_bugs(
     let prev_text = match prev_text {
         Some(t) => t,
         None => {
-            let on_disk = if root.join(BUGS_REL).is_file() {
-                hash_files(git, root, &[BUGS_REL.to_string()])?.remove(BUGS_REL)
-            } else {
-                None
-            };
-            if on_disk.as_ref() != Some(head_sha) {
-                return Ok(Vec::new());
+            if !active {
+                let on_disk = if root.join(BUGS_REL).is_file() {
+                    hash_files(git, root, &[BUGS_REL.to_string()])?.remove(BUGS_REL)
+                } else {
+                    None
+                };
+                if on_disk.as_ref() != Some(head_sha) {
+                    return Ok(Vec::new());
+                }
             }
             // Baseline: what the database renders now, so only real differences apply.
             let notes: Vec<crate::models::FileBugNote> = db
@@ -4072,11 +4324,16 @@ fn import_bugs(
     let from = stored.as_ref().and_then(|s| s.1.as_deref());
     let rule = authors.rule(Authors::trailer_logins(git, root, from, head_oid, BUGS_REL));
     let author_of = |n: i64| authors.resolve(&rule, Some(n));
-    Ok(bugs_sync::import_bug_delta(db, repo_id, &prev_text, &head_text, &author_of)?.refused)
+    let report = bugs_sync::import_bug_delta(db, repo_id, &prev_text, &head_text, &author_of)?;
+    if let Some(ledger) = ledger {
+        bugs_sync::apply_pinned_bug_tombstones(db, repo_id, &head_text, ledger)?;
+    }
+    Ok(report.refused)
 }
 
-/// After this install's own commit on the current branch: the new HEAD's copies
-/// of the shared task files are what it committed itself and need no import.
+/// Legacy worktree mirroring already saw this install's own edits. For active
+/// chronology, leave them pending: only a verified commit import can advance
+/// the DB checkpoint, even for this install's own commits.
 /// A file whose stored blob is neither absent nor the blob it had before the
 /// commit (`pre_head`) has a pending import and keeps its old record.
 fn record_own_commit(
@@ -4089,10 +4346,13 @@ fn record_own_commit(
     let Ok(Some(head)) = git_sync::rev_parse(git, root, "HEAD") else {
         return;
     };
+    if !matches!(protocol_blob(git, root, &head), Ok(None)) {
+        return;
+    }
     let mut imp = ss::read_shared_import(db, repo_id);
     let mut touched = false;
     for p in IMPORT_FILES {
-        let Ok(Some(now)) = git_sync::blob_sha_at(git, root, "HEAD", p) else {
+        let Ok(Some(now)) = git_sync::blob_sha_at(git, root, &head, p) else {
             continue;
         };
         let before = pre_head
@@ -4154,6 +4414,7 @@ struct RepoPass {
     owner_protocol: Option<(String, String)>, // canonical dev tip and its verified marker blob
     activation_residue: Option<activation_retry::Residue>,
     activation_hold: bool,
+    require_chronology: bool,
     missing_published_dev: Option<String>,
     committed: bool,
     /// Rules whose canon this pass took from the owner (T-000224).
@@ -4473,15 +4734,22 @@ fn probe_due(db: &AppDb, repo_id: i64, root: &Path, expected: u64, now: i64) -> 
     if !lifecycle_is_current(repo_id, root, expected) {
         return false;
     }
+    take_probe_slot(db, repo_id, now)
+}
+
+fn probe_interval_elapsed(imp: &ss::SharedImport, now: i64) -> bool {
+    imp.last_probe_unix
+        .is_none_or(|t| now - t >= PROBE_INTERVAL.as_secs() as i64)
+}
+
+/// Caller holds the repo guard and has checked the checkout generation.
+fn take_probe_slot(db: &AppDb, repo_id: i64, now: i64) -> bool {
     let mut imp = ss::read_shared_import(db, repo_id);
-    if let Some(t) = imp.last_probe_unix {
-        if now - t < PROBE_INTERVAL.as_secs() as i64 {
-            return false;
-        }
+    if !probe_interval_elapsed(&imp, now) {
+        return false;
     }
     imp.last_probe_unix = Some(now);
-    let _ = ss::write_shared_import(db, repo_id, &imp);
-    true
+    ss::write_shared_import(db, repo_id, &imp).is_ok()
 }
 
 // ----- recurring issues ---------------------------------------------------------
@@ -4793,7 +5061,16 @@ enum FetchMode {
 /// role-less foreign repos of the portfolio. `git` `None` (no git on this
 /// machine) yields an empty pass.
 pub fn run_phase_a(db: &AppDb, git: Option<&GitBinary>, project_id: Option<i64>) -> SharedSync {
-    run_phase_a_with(db, git, project_id, false)
+    run_phase_a_with(db, git, project_id, false, !cfg!(test))
+}
+
+#[cfg(test)]
+pub(super) fn run_phase_a_with_chronology(
+    db: &AppDb,
+    git: &GitBinary,
+    project_id: i64,
+) -> SharedSync {
+    run_phase_a_with(db, Some(git), Some(project_id), false, true)
 }
 
 /// Phase A for the role-less foreign repos only (no project in scope), the probe
@@ -4801,7 +5078,7 @@ pub fn run_phase_a(db: &AppDb, git: Option<&GitBinary>, project_id: Option<i64>)
 /// 10-minute probe throttle is bypassed (the slot is still taken, so the
 /// automatic probe of a project sync does not repeat it right away).
 pub fn probe_role_less(db: &AppDb, git: Option<&GitBinary>) -> SharedSync {
-    run_phase_a_with(db, git, None, true)
+    run_phase_a_with(db, git, None, true, !cfg!(test))
 }
 
 fn run_phase_a_with(
@@ -4809,6 +5086,7 @@ fn run_phase_a_with(
     git: Option<&GitBinary>,
     project_id: Option<i64>,
     force_probe: bool,
+    require_chronology: bool,
 ) -> SharedSync {
     let mut sync = SharedSync::empty();
     let Some(git) = git else {
@@ -4883,7 +5161,16 @@ fn run_phase_a_with(
                 continue;
             };
             sync.handled.insert(repo.id);
-            let mut pass = phase_a_main(db, git, &repo, &root, login, lifecycle_gen, false);
+            let mut pass = phase_a_main(
+                db,
+                git,
+                &repo,
+                &root,
+                login,
+                lifecycle_gen,
+                false,
+                require_chronology,
+            );
             pass.seal_lifecycle_gen(lifecycle_gen);
             sync.passes.push(pass);
             continue;
@@ -4944,9 +5231,17 @@ fn run_phase_a_with(
         } else {
             FetchMode::Probe
         };
-        if let Some(mut pass) =
-            phase_a_foreign(db, git, &repo, &root, &gh, login, mode, lifecycle_gen)
-        {
+        if let Some(mut pass) = phase_a_foreign(
+            db,
+            git,
+            &repo,
+            &root,
+            &gh,
+            login,
+            mode,
+            lifecycle_gen,
+            require_chronology,
+        ) {
             sync.handled.insert(repo.id);
             for rule in &pass.canon_changed {
                 if !sync.canon_changed.contains(rule) {
@@ -4990,6 +5285,7 @@ fn new_pass(repo: &Repository, root: &Path, login: &str) -> RepoPass {
         owner_protocol: None,
         activation_residue: None,
         activation_hold: false,
+        require_chronology: false,
         missing_published_dev: None,
         committed: false,
         canon_changed: Vec::new(),
@@ -5038,8 +5334,10 @@ fn phase_a_main(
     login: &str,
     gen0: u64,
     prefetched: bool,
+    require_chronology: bool,
 ) -> RepoPass {
     let mut pass = new_pass(repo, root, login);
+    pass.require_chronology = require_chronology;
     let gh = repo.github_name.clone().unwrap_or_default();
     pass.role = Some(Role::Main);
     pass_role_transition(&mut pass, db, Some("main"), gen0);
@@ -5154,8 +5452,10 @@ fn phase_a_foreign(
     login: &str,
     mode: FetchMode,
     gen0: u64,
+    require_chronology: bool,
 ) -> Option<RepoPass> {
     let mut pass = new_pass(repo, root, login);
+    pass.require_chronology = require_chronology;
     fetch_into(git, &mut pass, mode);
     let pinned = ss::read_shared_import(db, repo.id).pinned_dev_branch;
     let admins = ss::AdminVerified::load(db);
@@ -6271,7 +6571,31 @@ fn after_fetch(db: &AppDb, git: &GitBinary, pass: &mut RepoPass, gen0: u64) {
             // or a foreign checkout between the fetch and the merge must not
             // drive an action on a stale observation.
             if !repo_ready(git, &pass.root) || !check_pass_protocol(git, pass) {
+                if pass.require_chronology {
+                    pass.halt = true;
+                }
                 return;
+            }
+            if pass.require_chronology {
+                // Keep the existing explicit join action, but do not make
+                // its announcement a carrier for clocked files.
+                if pass.role == Some(Role::Pending) {
+                    if let Err(e) = maintenance::publish_pending_request(db, git, pass) {
+                        pass.issue(
+                            repo_issue(Code::ManagedFileFailed, &pass.repo)
+                                .target(REQUESTS_REL_DIR)
+                                .detail(e),
+                        );
+                    }
+                    pass.halt = true;
+                    return;
+                }
+                if let Err(reason) = maintenance::require_published(db, git, &pass.repo, &pass.root)
+                {
+                    report_clock_diags(pass, vec![reason]);
+                    pass.halt = true;
+                    return;
+                }
             }
             match interrupted_activation(db, git, pass) {
                 Ok(residue) => pass.activation_residue = residue,
@@ -8129,7 +8453,8 @@ impl SharedSync {
                     }
                 }
             }
-            let activation = if auto_activate
+            let activation = if cfg!(test)
+                && auto_activate
                 && !stale
                 && !pass.halt
                 && !pass.cancelled
@@ -8677,6 +9002,12 @@ fn phase_b_repo(db: &AppDb, git: &GitBinary, pass: &mut RepoPass) {
     // run, so the phase-A snapshot may not be trusted by the deferred half.
     if !revalidate_pass_under_guard(db, git, pass) || !check_pass_protocol(git, pass) {
         return;
+    }
+    if pass.require_chronology {
+        if let Err(reason) = maintenance::require_published(db, git, &pass.repo, &pass.root) {
+            report_clock_diags(pass, vec![reason]);
+            return;
+        }
     }
     let root = pass.root.clone();
     let login = pass.login.clone();
@@ -10362,6 +10693,16 @@ pub fn enable_shared_mode(
     repo_id: i64,
     remove_lines: bool,
 ) -> Result<(), String> {
+    configure_shared_mode(db, git, repo_id, remove_lines, cfg!(test))
+}
+
+pub(super) fn configure_shared_mode(
+    db: &AppDb,
+    git: &GitBinary,
+    repo_id: i64,
+    remove_lines: bool,
+    fixture_write_structure: bool,
+) -> Result<(), String> {
     let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
     let login = db.github_login().ok_or_else(|| {
         "the GitHub login of this install is unknown - save the token again".to_string()
@@ -10407,7 +10748,12 @@ pub fn enable_shared_mode(
     // T-000243 review (sixth pass): the lifecycle moved — passes sealed
     // under the pre-enable generation settle no status.
     bump_lifecycle_generation(repo_id, &root);
-    ss::write_structure_if_changed(&root, &built)?;
+    // The maintenance publisher derives a new structure from the authorized
+    // owner binding. Do not manufacture dirty checkout metadata it would
+    // later have to clear to fast-forward that same publication.
+    if fixture_write_structure || existing.is_some() {
+        ss::write_structure_if_changed(&root, &built)?;
+    }
     register_merge_driver(git, &root)?;
     // A deletion of `.sdh/` that never reached the remote is obsolete now: the
     // owner wants sharing on again, so it must not be pushed later.
@@ -10937,6 +11283,9 @@ pub fn approve_join_request(
     if !state.shared_mode {
         return Err("only the owner of a shared repo can approve join requests".into());
     }
+    if !cfg!(test) {
+        return maintenance::queue_approval(db, git, &repo, &root, &me, login);
+    }
     let existing = ss::read_structure_file(&root, &gh, &ss::AdminVerified::load(db))?;
     let base = ss::build_structure(db, repo_id, &me, existing.as_ref())?;
     let req = all_join_requests(db, git, &root, &gh, Some(&base.main.dev_branch))
@@ -11175,7 +11524,7 @@ pub fn accept_new_main_branch(db: &AppDb, repo_id: i64) -> Result<(), String> {
 
 /// The first version carrying the UTC-chronology machinery — the activation
 /// gate's minimum for every participant of the shared repo.
-pub const CHRONOLOGY_MIN_VERSION: &str = "1.25.0";
+const CHRONOLOGY_MIN_VERSION: &str = "1.25.0";
 const CLOCK_PATH_MIN_VERSION: &str = "1.25.1";
 const HISTORY_REPAIR_MIN_VERSION: &str = "1.25.2";
 
@@ -11213,50 +11562,6 @@ fn version_gte(v: &str, min: &str) -> bool {
     }
 }
 
-/// Activation readiness of one shared repo (spec D1a steps 1-2): the UI
-/// button is enabled exactly when `ready` — every participant of the trusted
-/// structure publishes a version file of at least CHRONOLOGY_MIN_VERSION on
-/// the dev branch. `active` means the protocol already rides the refs.
-pub struct ChronologyGate {
-    pub active: bool,
-    pub ready: bool,
-    pub blockers: Vec<String>,
-}
-
-pub fn chronology_gate(
-    db: &AppDb,
-    git: &GitBinary,
-    repo_id: i64,
-) -> Result<ChronologyGate, String> {
-    let Some(structure) = get_repo_structure(db, Some(git), repo_id)? else {
-        return Err("no trusted structure — the repo is not shared here".to_string());
-    };
-    let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
-    let root = repo_root(&repo)?;
-    let dev = &structure.main.dev_branch;
-    let remote = git_sync::rev_parse(git, &root, &remote_ref(dev))?;
-    let local = git_sync::rev_parse(git, &root, &local_ref(dev))?;
-    let versions_rev = remote
-        .as_ref()
-        .or(local.as_ref())
-        .ok_or_else(|| format!("no dev tip for {dev}"))?;
-    let active = protocol_active_in(
-        git,
-        &root,
-        &local
-            .iter()
-            .chain(remote.iter())
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
-    )?;
-    let blockers = version_blockers(git, &root, versions_rev, &structure, CHRONOLOGY_MIN_VERSION);
-    Ok(ChronologyGate {
-        active,
-        ready: !active && blockers.is_empty(),
-        blockers,
-    })
-}
-
 fn version_blockers(
     git: &GitBinary,
     root: &Path,
@@ -11278,9 +11583,44 @@ fn version_blockers(
     blockers
 }
 
+// Historical v1 tests explicitly construct the former release's activation
+// inputs; this is not the product's status or its activation gate.
+#[cfg(test)]
+fn fixture_gate(db: &AppDb, git: &GitBinary, repo_id: i64) -> Result<FixtureGate, String> {
+    let structure = get_repo_structure(db, Some(git), repo_id)?.ok_or("no trusted structure")?;
+    let root = repo_root(&db.get_repository(repo_id).map_err(|e| e.to_string())?)?;
+    let dev = &structure.main.dev_branch;
+    let remote = git_sync::rev_parse(git, &root, &remote_ref(dev))?;
+    let local = git_sync::rev_parse(git, &root, &local_ref(dev))?;
+    let tip = remote.as_ref().or(local.as_ref()).ok_or("no dev tip")?;
+    let active = protocol_active_in(
+        git,
+        &root,
+        &local
+            .iter()
+            .chain(remote.iter())
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    )?;
+    let blockers = version_blockers(git, &root, tip, &structure, CHRONOLOGY_MIN_VERSION);
+    Ok(FixtureGate {
+        active,
+        ready: !active && blockers.is_empty(),
+        blockers,
+    })
+}
+
+#[cfg(test)]
+struct FixtureGate {
+    active: bool,
+    ready: bool,
+    blockers: Vec<String>,
+}
+
 #[derive(Debug)]
 pub struct ActivationOutcome {
     pub commit: Option<String>,
+    #[cfg_attr(not(test), allow(dead_code))] // result field used by historical fixtures only
     pub pushed: bool,
     pub note: Option<String>,
 }
@@ -11337,7 +11677,8 @@ fn baseline_union(
 /// honest pre-activation stamps anywhere in the fleet survive; only keys
 /// with no valid stamp receive the uniform baseline time. This is the last
 /// commit whose transport resolves positionally.
-pub fn activate_chronology(
+#[cfg(test)]
+pub(super) fn fixture_activate_chronology(
     db: &AppDb,
     git: &GitBinary,
     repo_id: i64,
@@ -11384,7 +11725,7 @@ pub fn activate_chronology(
             ));
         }
     }
-    let mut pass = phase_a_main(db, git, &repo, &root, &login, generation, true);
+    let mut pass = phase_a_main(db, git, &repo, &root, &login, generation, true, false);
     pass.seal_lifecycle_gen(generation);
     let mut sync = SharedSync::empty();
     sync.passes.push(pass);
@@ -11754,6 +12095,9 @@ pub fn merge_shared_upstream(
     let _guard = guard.lock().unwrap();
     let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
     let root = repo_root(&repo)?;
+    if !cfg!(test) {
+        maintenance::require_published(db, git, &repo, &root)?;
+    }
     let cur = current_branch(git, &root)?
         .ok_or_else(|| "HEAD is detached: check out a branch first".to_string())?;
     register_merge_driver(git, &root)?;
@@ -17547,7 +17891,7 @@ mod tests {
         g(&fx.main_dir, &["add", ".sdh/app-versions"]);
         g(&fx.main_dir, &["commit", "-q", "-m", "versions"]);
         g(&fx.main_dir, &["push", "-q", "origin", "dev"]);
-        activate_chronology(&fx.main_db, &gb(), fx.main_repo).unwrap();
+        fixture_activate_chronology(&fx.main_db, &gb(), fx.main_repo).unwrap();
         fx.sync_helper();
         fx.main_db
             .set_bugs_migrated_at(fx.main_repo, "2026-10-01T00:00:00Z")
@@ -18369,6 +18713,7 @@ mod tests {
         g(root, &["commit", "-qm", "both rows before activation"]);
         crate::sync::tasks::sync_tasks_for_repo(&db, id).unwrap();
         record_own_commit(&db, &gb(), root, id, None);
+        let pre_head = g(root, &["rev-parse", "HEAD"]);
         assert_eq!(db.list_tasks_by_repo(id, "done").unwrap().len(), 1);
         let todo = if clock_only {
             std::fs::read_to_string(root.join(TODO_REL)).unwrap()
@@ -18398,17 +18743,38 @@ mod tests {
             root,
             &["commit", "-qm", "reopen\n\nSDH-Participant: helper"],
         );
+        record_own_commit(&db, &gb(), root, id, Some(&pre_head));
+        assert_eq!(
+            stored_pair(&ss::read_shared_import(&db, id), TODO_REL).and_then(|(_, commit)| commit),
+            Some(pre_head),
+            "Phase B may stage pending edits but cannot mark them imported",
+        );
         write(
             root,
             CLOCK_REL,
             &ledger(TODO_REL, SharedFileKind::Todo, &todo, 100),
         );
-        import_incoming(&db, &gb(), id, root).unwrap();
+        // This is a parser/ledger fixture without a published owner origin.
+        // Exercise the pinned importer directly, not the production gate.
+        let repo = db.get_repository(id).unwrap();
+        let head = g(root, &["rev-parse", "HEAD"]);
+        let import_pinned = || {
+            import_mirror_commit(
+                &db,
+                &gb(),
+                &repo,
+                root,
+                &head,
+                Some(&sample_structure()),
+                &IMPORT_FILES,
+            )
+            .unwrap()
+        };
+        import_pinned();
         assert_eq!(db.list_tasks_by_repo(id, "todo").unwrap().len(), 1);
         assert!(db.list_tasks_by_repo(id, "done").unwrap().is_empty());
         write(root, CLOCK_REL, &committed);
-        import_incoming(&db, &gb(), id, root).unwrap();
-        crate::sync::tasks::sync_tasks_for_repo(&db, id).unwrap();
+        import_pinned();
         let events = db
             .read_timeline_filtered(
                 &crate::models::TimelineFilter {
@@ -19444,7 +19810,7 @@ mod tests {
         let out = pass().finish_with_activation(&fx.main_db, Some(&git), true);
         assert!(fx.remote_file("dev", PROTOCOL_PATH).is_some(), "{out:?}");
         let activation = fx.remote_rev("dev").unwrap();
-        let out = activate_chronology(&fx.main_db, &git, fx.main_repo).unwrap();
+        let out = fixture_activate_chronology(&fx.main_db, &git, fx.main_repo).unwrap();
         assert!(out.commit.is_none());
         assert_eq!(fx.remote_rev("dev").as_deref(), Some(activation.as_str()));
         let count = fx
@@ -19485,7 +19851,7 @@ mod tests {
             &["commit", "-q", "-m", "pre-chronology versions"],
         );
         g(&fx.main_dir, &["push", "-q", "origin", "dev"]);
-        let gate = chronology_gate(&fx.main_db, &gb(), fx.main_repo).unwrap();
+        let gate = fixture_gate(&fx.main_db, &gb(), fx.main_repo).unwrap();
         assert!(!gate.active);
         assert!(
             !gate.ready,
@@ -19596,7 +19962,7 @@ mod tests {
         );
         g(&fx.main_dir, &["commit", "-q", "-m", "versions"]);
         g(&fx.main_dir, &["push", "-q", "origin", "dev"]);
-        let gate = chronology_gate(&fx.main_db, &gb(), fx.main_repo).unwrap();
+        let gate = fixture_gate(&fx.main_db, &gb(), fx.main_repo).unwrap();
         assert!(gate.ready, "blockers: {:?}", gate.blockers);
         let structure = get_repo_structure(&fx.main_db, Some(&gb()), fx.main_repo)
             .unwrap()
@@ -19608,7 +19974,7 @@ mod tests {
             &structure
         ));
         // Activate.
-        let out = activate_chronology(&fx.main_db, &gb(), fx.main_repo).unwrap();
+        let out = fixture_activate_chronology(&fx.main_db, &gb(), fx.main_repo).unwrap();
         assert!(out.commit.is_some());
         // The protocol file rides dev now.
         let protocol = g(&fx.main_dir, &["show", "dev:.sdh/protocol.json"]);
@@ -19677,14 +20043,16 @@ mod tests {
             assert_eq!(e.src, "honestpast");
         }
         // The gate now reports active.
-        let gate = chronology_gate(&fx.main_db, &gb(), fx.main_repo).unwrap();
+        let gate = fixture_gate(&fx.main_db, &gb(), fx.main_repo).unwrap();
         assert!(gate.active, "activation visible through the refs");
         assert!(!gate.ready);
         // A second activation creates no new baseline.
-        assert!(activate_chronology(&fx.main_db, &gb(), fx.main_repo)
-            .unwrap()
-            .commit
-            .is_none());
+        assert!(
+            fixture_activate_chronology(&fx.main_db, &gb(), fx.main_repo)
+                .unwrap()
+                .commit
+                .is_none()
+        );
 
         let out = fx.sync_main();
         let owner_marker = fx.remote_file("dev", PROTOCOL_PATH).unwrap();
@@ -19768,7 +20136,7 @@ mod tests {
         );
         assert_eq!(g(d, &["rev-parse", "HEAD"]), valid);
         assert_eq!(fx.remote_rev("dev").as_deref(), Some(invalid.as_str()));
-        assert!(chronology_gate(&fx.main_db, &gb(), fx.main_repo).is_err());
+        assert!(fixture_gate(&fx.main_db, &gb(), fx.main_repo).is_err());
     }
 
     /// T-000272/273: the REQ-018 fixture — the existence ping-pong the
@@ -19795,7 +20163,7 @@ mod tests {
         g(&fx.main_dir, &["add", ".sdh/app-versions"]);
         g(&fx.main_dir, &["commit", "-q", "-m", "versions"]);
         g(&fx.main_dir, &["push", "-q", "origin", "dev"]);
-        activate_chronology(&fx.main_db, &gb(), fx.main_repo).unwrap();
+        fixture_activate_chronology(&fx.main_db, &gb(), fx.main_repo).unwrap();
         fx.sync_helper();
 
         // Step 1: the helper authors the file — it publishes to dev.

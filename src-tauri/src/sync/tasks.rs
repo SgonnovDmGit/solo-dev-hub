@@ -76,16 +76,19 @@ struct CoreOpts<'a> {
 /// with counts of imported rows and emitted events.
 pub fn sync_tasks_for_repo(db: &AppDb, repo_id: i64) -> Result<SyncTasksReport, String> {
     let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
-    let active =
+    let snapshot =
         super::shared::chronology_for_mirror(db, &repo, &["docs/todo.md", "docs/done.md"])?;
-    sync_tasks_for_snapshot(db, &repo, active)
+    sync_tasks_for_snapshot(db, &repo, snapshot.as_ref())
 }
 
 pub(crate) fn sync_tasks_for_snapshot(
     db: &AppDb,
     repo: &crate::models::Repository,
-    active: bool,
+    snapshot: Option<&super::shared::MirrorSnapshot>,
 ) -> Result<SyncTasksReport, String> {
+    if let Some(snapshot) = snapshot {
+        return snapshot.import_tasks(db, repo);
+    }
     let repo_id = repo.id;
     let local_path = match repo.local_path.clone() {
         Some(p) => p,
@@ -99,10 +102,7 @@ pub(crate) fn sync_tasks_for_snapshot(
         }
     };
 
-    // Pre-activation ledgers are written so their honest timestamps accumulate,
-    // but they are inert for MD↔DB resolution until the protocol reaches dev.
-    // No git binary or no readable protocol means inactive here.
-    sync_tasks_for_repo_in_checkout(db, repo_id, &local_path, active)
+    sync_tasks_for_repo_in_checkout(db, repo_id, &local_path, false)
 }
 
 /// The checkout-bound body of `sync_tasks_for_repo`, with the activation
@@ -205,9 +205,23 @@ pub fn sync_tasks_from_contents(
     done: Option<&str>,
     author: Option<&str>,
 ) -> Result<SyncTasksReport, String> {
+    sync_tasks_from_verified_contents(db, repo_id, todo, done, author, None)
+}
+
+pub(super) fn sync_tasks_from_verified_contents(
+    db: &AppDb,
+    repo_id: i64,
+    todo: Option<&str>,
+    done: Option<&str>,
+    author: Option<&str>,
+    clocks: Option<(
+        &crate::sync::edit_clocks::ClockLedger,
+        &crate::sync::edit_clocks::ClockLedger,
+    )>,
+) -> Result<SyncTasksReport, String> {
     let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
     let fixed = |_: &str| author.map(String::from);
-    sync_tasks_core(
+    let report = sync_tasks_core(
         db,
         repo_id,
         todo,
@@ -217,10 +231,14 @@ pub fn sync_tasks_from_contents(
         &CoreOpts {
             author: &fixed,
             only_ids: None,
-            cleanup: true,
-            clocks: None,
+            cleanup: clocks.is_none(),
+            clocks,
         },
-    )
+    )?;
+    if let (Some(todo), Some((ledger, _))) = (todo, clocks) {
+        apply_committed_todo_deletions(db, repo_id, todo, ledger, None)?;
+    }
+    Ok(report)
 }
 
 /// F-000044 / T-000221 (spec R11 step 1): apply what arrived BY COMMIT to the
@@ -280,27 +298,65 @@ pub fn sync_tasks_incoming(
             .cloned(),
     );
     changed.extend(before.held.symmetric_difference(&after.held).cloned());
-    if changed.is_empty() {
-        return Ok(SyncTasksReport {
+    let report = if changed.is_empty() {
+        SyncTasksReport {
             imported: 0,
             events_emitted: 0,
-        });
+        }
+    } else {
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        sync_tasks_core(
+            db,
+            repo_id,
+            head.0,
+            &today,
+            head.1,
+            &today,
+            &CoreOpts {
+                author: author_of,
+                only_ids: Some(&changed),
+                cleanup: false,
+                clocks,
+            },
+        )?
+    };
+    if let (Some(todo), Some((ledger, _))) = (head.0, clocks) {
+        apply_committed_todo_deletions(db, repo_id, todo, ledger, previous_clocks.map(|p| p.0))?;
     }
-    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
-    sync_tasks_core(
-        db,
-        repo_id,
-        head.0,
-        &today,
-        head.1,
-        &today,
-        &CoreOpts {
-            author: author_of,
-            only_ids: Some(&changed),
-            cleanup: false,
-            clocks,
-        },
-    )
+    Ok(report)
+}
+
+/// A verified deletion can remove an existing Todo, but being absent from a
+/// committed document is not enough to remove an unrelated pending local row.
+fn apply_committed_todo_deletions(
+    db: &AppDb,
+    repo_id: i64,
+    text: &str,
+    ledger: &super::edit_clocks::ClockLedger,
+    previous: Option<&super::edit_clocks::ClockLedger>,
+) -> Result<(), String> {
+    if !ledger.entries.values().any(|entry| entry.del) {
+        return Ok(());
+    }
+    let now = chrono::Utc::now().timestamp();
+    let present: std::collections::HashSet<_> = export::parse_todo_tasks(text)
+        .0
+        .into_iter()
+        .map(|task| task.id)
+        .collect();
+    for task in db
+        .list_tasks_by_repo(repo_id, "todo")
+        .map_err(|e| e.to_string())?
+    {
+        let key = super::edit_clocks::row_key(&task.task_id);
+        if !present.contains(&task.task_id)
+            && ledger.tombstone(&key, now).is_some()
+            && !previous.is_some_and(|ledger| ledger.tombstone(&key, now).is_some())
+        {
+            db.delete_task(task.id).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -1734,11 +1790,52 @@ mod tests {
         let path = root.join("docs/done.md");
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::write(&path, text.replace("Ghost task", "Composed closure")).unwrap();
-        let repo = db.get_repository(repo_id).unwrap();
-        let error = sync_tasks_for_snapshot(&db, &repo, true).unwrap_err();
+        let error = sync_tasks_for_repo_in_checkout(&db, repo_id, root.to_str().unwrap(), true)
+            .unwrap_err();
         assert!(error.contains("unbound done row"), "{error}");
         assert_eq!(db.list_tasks_by_repo(repo_id, "todo").unwrap().len(), 1);
         assert!(db.list_tasks_by_repo(repo_id, "done").unwrap().is_empty());
+    }
+
+    #[test]
+    fn committed_todo_deletion_does_not_purge_unrelated_pending_rows() {
+        use crate::sync::edit_clocks::{row_key, ClockEntry, ClockLedger};
+        let (db, _, repo_id) = setup_both_files("T-000086");
+        let committed = "- [ ] T-000086 | Published task | 1 | low | open | 2026-08-01\n";
+        let pending = "- [ ] T-000099 | Pending task | 1 | low | open | 2026-08-01\n";
+        sync_tasks_from_contents(
+            &db,
+            repo_id,
+            Some(&format!("{committed}{pending}")),
+            None,
+            None,
+        )
+        .unwrap();
+        let mut todo = ClockLedger::new("docs/todo.md");
+        todo.stamp(
+            &row_key("T-000086"),
+            ClockEntry {
+                h: String::new(),
+                t: 100,
+                src: "fixture".into(),
+                del: true,
+            },
+        );
+        sync_tasks_incoming(
+            &db,
+            repo_id,
+            (committed, ""),
+            (Some("# Todo\n"), None),
+            &|_| None,
+            Some((&todo, &ClockLedger::new("docs/done.md"))),
+            None,
+        )
+        .unwrap();
+        let rows = db.list_tasks_by_repo(repo_id, "todo").unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.task_id.as_str()).collect::<Vec<_>>(),
+            ["T-000099"]
+        );
     }
 
     #[test]

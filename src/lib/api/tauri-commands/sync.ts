@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { refreshProposalsSummary } from '$lib/stores/proposals';
-import type { SyncResult, RequirementInfo, RepoRename, CodexEdgeInfo, PeerChannelInfo, InitDocsOutcome, SyncGlobalClaudeResult, SharedPreflight, SharedMergeResult, SharedDisableResult, ApproveJoinResult, JoinRequest, ProjectStructure, ParticipantActivity, ChronologyGate, ActivationOutcome } from '$lib/types';
+import type { SyncResult, RequirementInfo, RepoRename, CodexEdgeInfo, PeerChannelInfo, InitDocsOutcome, SyncGlobalClaudeResult, SharedPreflight, SharedMergeResult, SharedDisableResult, ApproveJoinResult, JoinRequest, ProjectStructure, ParticipantActivity, ChronologyStatus } from '$lib/types';
 
 
 // ── Requirements sync commands ──────────────────────────────────────────────
@@ -123,14 +123,8 @@ export async function approveJoinRequest(repoId: number, login: string): Promise
   return invoke<ApproveJoinResult>('approve_join_request', { repoId, login });
 }
 
-/** T-000266: the chronology-activation readiness of a shared repo (owner-only concern). */
-export async function chronologyGate(repoId: number): Promise<ChronologyGate> {
-  return invoke<ChronologyGate>('chronology_gate', { repoId });
-}
-
-/** T-000266: the activation commit — protocol + baseline ledgers on dev, one-way. */
-export async function activateChronology(repoId: number): Promise<ActivationOutcome> {
-  return invoke<ActivationOutcome>('activate_chronology', { repoId });
+export async function sharedChronologyStatus(repoId: number): Promise<ChronologyStatus> {
+  return invoke<ChronologyStatus>('shared_chronology_status', { repoId });
 }
 
 /** Contributor: trust the owner's changed dev branch again. */

@@ -591,7 +591,15 @@ pub fn fetch_with_timeout(
 /// clone. Pruning also lets callers distinguish a deleted head from a tip
 /// that simply has not moved.
 pub(crate) fn fetch_shared_heads(git: &GitBinary, repo: &Path) -> Result<(), NetError> {
-    fetch_args(
+    fetch_shared_heads_observed(git, repo, |_| {})
+}
+
+pub(crate) fn fetch_shared_heads_observed(
+    git: &GitBinary,
+    repo: &Path,
+    observe: impl FnOnce(&[&str]),
+) -> Result<(), NetError> {
+    fetch_args_observed(
         git,
         repo,
         "origin",
@@ -602,7 +610,40 @@ pub(crate) fn fetch_shared_heads(git: &GitBinary, repo: &Path) -> Result<(), Net
             "--refmap=",
             "+refs/heads/*:refs/remotes/origin/*",
         ],
+        observe,
     )
+}
+
+pub(crate) fn is_shallow(git: &GitBinary, repo: &Path) -> Result<bool, String> {
+    let out = run_ok(git, repo, &["rev-parse", "--is-shallow-repository"])?;
+    Ok(String::from_utf8_lossy(&out.stdout).trim() == "true")
+}
+
+/// Deepen only named heads of the already bound origin. Marker bytes never
+/// supply a Git argument (OID, URL, or refspec) to this operation.
+pub(crate) fn deepen_enrolled_heads(
+    git: &GitBinary,
+    repo: &Path,
+    branches: &[&str],
+) -> Result<(), NetError> {
+    let mut specs = Vec::new();
+    for &branch in branches {
+        validate_branch(branch).map_err(|message| NetError {
+            kind: NetErrorKind::Other,
+            message,
+        })?;
+        refuse_protected(branch).map_err(|message| NetError {
+            kind: NetErrorKind::Other,
+            message,
+        })?;
+        specs.push(format!("+refs/heads/{branch}:refs/remotes/origin/{branch}"));
+    }
+    let extras = ["--deepen=128", "--no-tags", "--refmap="];
+    let args = extras
+        .into_iter()
+        .chain(specs.iter().map(String::as_str))
+        .collect::<Vec<_>>();
+    fetch_args(git, repo, "origin", NET_TIMEOUT, &args)
 }
 
 fn fetch_args(
@@ -612,6 +653,17 @@ fn fetch_args(
     timeout: Duration,
     extra: &[&str],
 ) -> Result<(), NetError> {
+    fetch_args_observed(git, repo, remote, timeout, extra, |_| {})
+}
+
+fn fetch_args_observed(
+    git: &GitBinary,
+    repo: &Path,
+    remote: &str,
+    timeout: Duration,
+    extra: &[&str],
+    observe: impl FnOnce(&[&str]),
+) -> Result<(), NetError> {
     validate_rev(remote).map_err(|m| NetError {
         kind: NetErrorKind::Other,
         message: m,
@@ -620,6 +672,7 @@ fn fetch_args(
     let mut args: Vec<&str> = LOW_SPEED_ARGS.to_vec();
     args.extend(["fetch", remote]);
     args.extend_from_slice(extra);
+    observe(&args);
     let out = run_git(git, repo, &args, &net_opts(&env, timeout)).map_err(net_error_from_run)?;
     if out.status.success() {
         Ok(())

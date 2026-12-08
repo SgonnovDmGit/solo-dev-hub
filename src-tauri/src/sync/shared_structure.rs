@@ -1180,6 +1180,10 @@ pub struct SharedImport {
     pub pinned_dev_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published_owner_branch: Option<String>,
+    /// Explicit owner approvals waiting for checked publication on the
+    /// canonical ref. A worktree copy is never an enrollment intent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chronology_approvals: Vec<JoinRequest>,
     #[serde(default)]
     pub blobs: BTreeMap<String, String>,
     /// Unix seconds of the last probe of this repo for a shared structure
