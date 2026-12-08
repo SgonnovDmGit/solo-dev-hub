@@ -11,6 +11,57 @@ export async function listProjects(): Promise<Project[]> {
   return invoke<Project[]>('list_projects');
 }
 
+export interface SharedTopologyView {
+  identity: {
+    owner: string;
+    pointer: { format: number; project_uuid: string; anchor: string; dev_ref: string };
+  };
+  anchor_revision: string;
+  source_revision: string;
+  unavailable_reason: string | null;
+  source_repo: string;
+  source_role: string | null;
+  display_name: string;
+  parts: { github: string; role: string }[];
+  microservices: { server: string; microservice_server: string; name: string }[];
+}
+
+export function listSharedTopology(projectId: number | null, repoId: number | null): Promise<SharedTopologyView[]> {
+  return invoke('list_shared_topology', { projectId, repoId });
+}
+
+export interface TopologyEvidenceRequest {
+  request_id: string;
+  account: string;
+  project_id: number;
+  destination: string;
+  repos: { full_name: string; github_id: number | null }[];
+}
+
+export interface TopologyEvidence {
+  account: { login: string; id: number } | null;
+  repos: {
+    full_name: string;
+    github_id: number;
+    can_administer: boolean;
+    visibility: 'public' | 'private' | 'internal' | 'unknown';
+  }[];
+}
+
+export function listTopologyEvidenceRequests(): Promise<TopologyEvidenceRequest[]> {
+  return invoke('list_topology_evidence_requests');
+}
+
+export function submitTopologyEvidence(requestId: string, evidence: TopologyEvidence): Promise<void> {
+  return invoke('submit_topology_evidence', { requestId, evidence });
+}
+
+export type TopologyPublicationStatus = 'checking' | 'unknown' | 'wider_audience';
+
+export function topologyPublicationStatus(repoId: number | null, projectId: number | null): Promise<TopologyPublicationStatus | null> {
+  return invoke('topology_publication_status', { repoId, projectId });
+}
+
 export async function updateProject(
   id: number,
   name: string,

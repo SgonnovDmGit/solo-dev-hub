@@ -35,6 +35,9 @@ export async function loadSettings(): Promise<void> {
       getSetting('workspace_root'),
     ]);
     pat.set(storedPat);
+    // The shared topology publisher requests GitHub evidence even with both
+    // ordinary autosync switches off; this hook does not trigger project sync.
+    void import('./topology-evidence').then(({ startTopologyEvidence }) => startTopologyEvidence());
     if (storedPat) void ensureGithubLogin(storedPat);
     workspaceRoot.set(storedWorkspaceRoot);
     const storedTheme = await getSetting('theme');

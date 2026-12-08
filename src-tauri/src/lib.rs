@@ -83,6 +83,9 @@ fn apply_linux_webkit_env() {
 pub fn run() {
     apply_linux_webkit_env();
     let db = AppDb::new(get_db_path()).expect("Failed to initialize database");
+    if let Err(error) = db.mark_topology_stale_at_startup() {
+        eprintln!("Could not mark cached shared topology for verification: {error}");
+    }
 
     // T-000063: copy legacy PAT from old keyring service to new one. Idempotent;
     // only fires when new service has no entry yet.
@@ -131,6 +134,10 @@ pub fn run() {
             // Projects
             commands::project::create_project,
             commands::project::list_projects,
+            commands::project::list_shared_topology,
+            commands::project::list_topology_evidence_requests,
+            commands::project::submit_topology_evidence,
+            commands::project::topology_publication_status,
             commands::project::update_project,
             commands::project::delete_project,
             commands::project::set_project_auto_sync,

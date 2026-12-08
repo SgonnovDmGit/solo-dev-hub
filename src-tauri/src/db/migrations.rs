@@ -103,6 +103,7 @@ const MIGRATIONS: &[(i32, &str, MigrationFn)] = &[
         "acceptance_auto_decided",
         mig_v40_acceptance_auto_decided,
     ),
+    (41, "shared_topology", mig_v41_shared_topology),
 ];
 
 impl AppDb {
@@ -1217,6 +1218,42 @@ fn mig_v36_rule_proposals(conn: &Connection) -> SqlResult<()> {
     )
 }
 
+fn mig_v41_shared_topology(conn: &Connection) -> SqlResult<()> {
+    conn.execute_batch(
+        "BEGIN;
+         CREATE TABLE shared_topology_anchors (
+            project_id INTEGER PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+            owner TEXT NOT NULL,
+            project_uuid TEXT NOT NULL UNIQUE,
+            anchor TEXT NOT NULL,
+            dev_ref TEXT NOT NULL
+         );
+         CREATE TABLE shared_topology_projections (
+            owner TEXT NOT NULL,
+            project_uuid TEXT NOT NULL,
+            anchor TEXT NOT NULL,
+            dev_ref TEXT NOT NULL,
+            anchor_revision TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            PRIMARY KEY (owner, project_uuid)
+         );
+         CREATE TABLE shared_topology_sources (
+            repo_id INTEGER PRIMARY KEY REFERENCES repositories(id) ON DELETE CASCADE,
+            source_repo TEXT NOT NULL,
+            owner TEXT NOT NULL,
+            project_uuid TEXT NOT NULL,
+            source_revision TEXT NOT NULL,
+            unavailable_reason TEXT,
+            FOREIGN KEY (owner, project_uuid)
+                REFERENCES shared_topology_projections(owner, project_uuid) ON DELETE CASCADE
+         );
+         CREATE INDEX idx_shared_topology_sources_projection
+            ON shared_topology_sources(owner, project_uuid);
+         PRAGMA user_version = 41;
+         COMMIT;",
+    )
+}
+
 fn mig_v40_acceptance_auto_decided(conn: &Connection) -> SqlResult<()> {
     // T-000264 S5 (v1.25.0): WHO decided — the owner by click or the
     // post-pass machine. The distinction must live on the row itself,
@@ -1634,7 +1671,7 @@ mod tests {
             let version: i32 = conn
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .unwrap();
-            assert_eq!(version, 40);
+            assert_eq!(version, 41);
         }
 
         // Upgrade path: a v34-shaped DB keeps its rows and they default to 1.
@@ -2053,7 +2090,7 @@ mod tests {
         let version: i32 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 40);
+        assert_eq!(version, 41);
 
         drop(conn);
         let _ = repo;
@@ -2120,7 +2157,7 @@ mod tests {
         let version: i32 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 40);
+        assert_eq!(version, 41);
     }
 
     #[test]

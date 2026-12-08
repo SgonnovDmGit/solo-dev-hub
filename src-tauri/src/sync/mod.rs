@@ -28,6 +28,7 @@ mod shared_e2e_tests;
 pub mod shared_structure;
 pub mod skills;
 pub mod tasks;
+pub mod topology;
 
 pub use autocommit::*;
 pub use bugs::*;

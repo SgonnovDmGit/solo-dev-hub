@@ -392,6 +392,7 @@ pub fn rebind_local_path(
         bump_lifecycle_generation(repo_id, Path::new(p));
     }
     if before != repo.local_path {
+        super::topology::unavailable(db, repo_id, "source checkout binding changed")?;
         let mut import = ss::read_shared_import(db, repo_id);
         if import.last_probe_unix.take().is_some() {
             ss::write_shared_import(db, repo_id, &import)?;
@@ -5574,6 +5575,50 @@ fn phase_a_main(
     // organization's repo): ask the frontend to (re)verify this login on every
     // sync, so a revoked admin is noticed.
     pass.ask_admin_check(&gh, login);
+    if require_chronology && pass.fetched {
+        if let Some(branch) = owner_branch.as_deref() {
+            let guard = specs_policy_guard(repo.id);
+            let _hold = guard.lock().unwrap();
+            if lifecycle_is_current(repo.id, root, expected) {
+                let topology = (|| {
+                    maintenance::verify_bound_origin(git, root, &gh)?;
+                    let Some(tip) = git_sync::rev_parse(git, root, &remote_ref(branch))? else {
+                        return Ok(());
+                    };
+                    if git_sync::blob_sha_at(git, root, &tip, STRUCTURE_REL_PATH)?.is_none() {
+                        // A new shared setup is bootstrapped by maintenance.
+                        return Ok(());
+                    }
+                    let mut attempted = false;
+                    let result = super::topology::maintain_owner(
+                        db,
+                        git,
+                        repo,
+                        root,
+                        login,
+                        branch,
+                        &tip,
+                        |paths| {
+                            attempted = true;
+                            maintenance::verify_bound_origin(git, root, &gh)?;
+                            maintenance::publish(git, root, login, branch, &tip, paths)
+                        },
+                    );
+                    if attempted {
+                        git_sync::fetch_shared_heads(git, root).map_err(|e| e.to_string())?;
+                    }
+                    result.map(|_| ())
+                })();
+                if let Err(e) = topology {
+                    pass.issue(
+                        repo_issue(Code::ManagedFileFailed, repo)
+                            .target(super::topology::PATH)
+                            .detail(e),
+                    );
+                }
+            }
+        }
+    }
     match ss::read_structure_file(root, &gh, &admins) {
         Ok(s) => pass.structure = s,
         Err(reason) => {
@@ -5672,9 +5717,20 @@ fn phase_a_foreign(
     fetch_into(git, &mut pass, mode);
     let pinned = ss::read_shared_import(db, repo.id).pinned_dev_branch;
     let admins = ss::AdminVerified::load(db);
+    let topology_unavailable = |reason: &str| {
+        let guard = specs_policy_guard(repo.id);
+        let _hold = guard.lock().unwrap();
+        if lifecycle_is_current(repo.id, root, gen0 + u64::from(pass.own_bumps)) {
+            let _ = super::topology::unavailable(db, repo.id, reason);
+        }
+    };
+    if !pass.net_ok {
+        topology_unavailable("source owner ref is unavailable");
+    }
     let found = match ss::discover_structure(git, root, gh, pinned.as_deref(), &admins) {
         Ok(f) => f,
         Err(e) => {
+            topology_unavailable("source owner structure is unavailable");
             if mode == FetchMode::Always {
                 pass.issue(
                     repo_issue(Code::ManagedFileFailed, repo)
@@ -5691,6 +5747,7 @@ fn phase_a_foreign(
     };
     match found {
         DiscoverOutcome::NotFound => {
+            topology_unavailable("the source owner structure is absent");
             let st = db.get_shared_state(repo.id).ok();
             let mut expected = gen0 + u64::from(pass.own_bumps);
             if st.is_some_and(|s| s.shared_role.is_some() || s.shared_status.is_some()) {
@@ -5722,6 +5779,7 @@ fn phase_a_foreign(
             None
         }
         DiscoverOutcome::Untrusted(reason) => {
+            topology_unavailable("the source owner structure is untrusted");
             // Refused for lack of a verification? Ask about every non-owner
             // main the files name.
             for l in ss::candidate_admin_logins(git, root, gh, pinned.as_deref()) {
@@ -5735,9 +5793,14 @@ fn phase_a_foreign(
             pass.structure_refused = Some(reason);
             Some(pass)
         }
-        DiscoverOutcome::Found(s, _source) => {
+        DiscoverOutcome::Found(s, source) => {
             // Trusted through a verification? Re-verify it on every sync.
             pass.ask_admin_check(gh, &s.main.login);
+            if let Some(pointer) = &s.topology {
+                if ss::is_valid_repo_full_name(&pointer.anchor) {
+                    pass.ask_admin_check(&pointer.anchor, &s.main.login);
+                }
+            }
             // A structure whose main is this very install while shared mode is
             // off here: this install switched it off. (The owner's repos never
             // get here -- `owned_by_me` skips them -- but a verified admin's do.)
@@ -5773,6 +5836,31 @@ fn phase_a_foreign(
                         );
                 if !observation_current {
                     return None;
+                }
+                if s.topology.is_some() || super::topology::has_source(db, repo.id).unwrap_or(false)
+                {
+                    let result = if pass.fetched {
+                        (|| {
+                            if source == ss::SOURCE_WORKTREE {
+                                return Err("no committed owner source ref for topology".into());
+                            }
+                            maintenance::verify_bound_origin(git, root, gh)?;
+                            let tip =
+                                git_sync::rev_parse(git, root, &remote_ref(&s.main.dev_branch))?
+                                    .ok_or("the source owner ref is absent")?;
+                            super::topology::observe(db, git, repo, root, &s.main.dev_branch, &tip)
+                        })()
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(e) = result {
+                        let _ = super::topology::unavailable(db, repo.id, &e);
+                        pass.issue(
+                            repo_issue(Code::ManagedFileFailed, repo)
+                                .target(super::topology::PATH)
+                                .detail(e),
+                        );
+                    }
                 }
                 if let Err(e) = ss::apply_structure_locally(db, repo.id, &s) {
                     pass.issue(
@@ -9247,7 +9335,7 @@ fn phase_b_repo(db: &AppDb, git: &GitBinary, pass: &mut RepoPass) {
     match role {
         Role::Main => {
             let written = if pass.own_branch.is_some() {
-                write_main_structure(db, pass)
+                write_main_structure(db, git, pass)
             } else {
                 Ok(())
             };
@@ -9645,8 +9733,22 @@ fn phase_b_repo(db: &AppDb, git: &GitBinary, pass: &mut RepoPass) {
     }
 }
 
-fn write_main_structure(db: &AppDb, pass: &mut RepoPass) -> Result<(), String> {
-    let built = ss::build_structure(db, pass.repo.id, &pass.login, pass.structure.as_ref())?;
+fn write_main_structure(db: &AppDb, git: &GitBinary, pass: &mut RepoPass) -> Result<(), String> {
+    let mut built = ss::build_structure(db, pass.repo.id, &pass.login, pass.structure.as_ref())?;
+    if pass.require_chronology {
+        let tip = git_sync::rev_parse(git, &pass.root, &remote_ref(&built.main.dev_branch))?;
+        let published = tip
+            .map(|tip| trusted_owner_structure(db, git, &pass.repo, &pass.root, &tip))
+            .transpose()?;
+        // This path still publishes enrollment and per-repo settings, but
+        // cannot originate graph changes or carry a checkout-only pointer.
+        let github = pass
+            .repo
+            .github_name
+            .as_deref()
+            .ok_or("no bound GitHub repository")?;
+        built = super::topology::enrollment_only(built, published, github);
+    }
     ss::write_structure_if_changed(&pass.root, &built)?;
     pass.structure = Some(built);
     Ok(())
@@ -10138,6 +10240,39 @@ fn push_recipients(
                 }
             })
             .collect();
+    }
+    if onto_remote.is_empty() {
+        return;
+    }
+    if pass.role != Some(Role::Main) {
+        if let Some(dev) = pass.structure.as_ref().map(|s| s.main.dev_branch.clone()) {
+            onto_remote.retain(|(branch, candidate)| {
+                if branch != &dev {
+                    return true;
+                }
+                let unchanged = fetched_tips[branch].as_deref().is_some_and(|before| {
+                    [STRUCTURE_REL_PATH, super::topology::PATH]
+                        .iter()
+                        .all(|path| {
+                            match (
+                                git_sync::blob_sha_at(git, &root, before, path),
+                                git_sync::blob_sha_at(git, &root, candidate, path),
+                            ) {
+                                (Ok(old), Ok(new)) => old == new,
+                                _ => false,
+                            }
+                        })
+                });
+                if !unchanged {
+                    pass.issue(
+                        repo_issue(Code::ManagedFileFailed, &pass.repo)
+                            .target(super::topology::PATH)
+                            .detail("contributor candidate would change owner structure"),
+                    );
+                }
+                unchanged
+            });
+        }
     }
     if onto_remote.is_empty() {
         return;
@@ -10967,7 +11102,7 @@ pub(super) fn configure_shared_mode(
     // The maintenance publisher derives a new structure from the authorized
     // owner binding. Do not manufacture dirty checkout metadata it would
     // later have to clear to fast-forward that same publication.
-    if fixture_write_structure || existing.is_some() {
+    if fixture_write_structure {
         ss::write_structure_if_changed(&root, &built)?;
     }
     register_merge_driver(git, &root)?;
@@ -11075,6 +11210,7 @@ pub(super) fn ls_files_tracked(
 fn sdh_tracked_paths() -> Vec<String> {
     vec![
         STRUCTURE_REL_PATH.to_string(),
+        super::topology::PATH.to_string(),
         REQUESTS_REL_DIR.to_string(),
         rp::RULE_PROPOSALS_REL_DIR.to_string(),
         rp::RULE_DECISIONS_REL_DIR.to_string(),
@@ -11087,6 +11223,7 @@ fn sdh_tracked_paths() -> Vec<String> {
 fn remove_sdh_files(root: &Path, tracked: &[String]) {
     use crate::sync::edit_clocks::CLOCKS_DIR;
     let _ = std::fs::remove_file(root.join(STRUCTURE_REL_PATH));
+    let _ = std::fs::remove_file(root.join(super::topology::PATH));
     let _ = std::fs::remove_file(root.join(PROTOCOL_PATH));
     let clocks = root.join(CLOCKS_DIR);
     let mut dirs = BTreeSet::new();
@@ -14926,6 +15063,7 @@ mod tests {
                 share_specs: None,
             }],
             microservices: vec![],
+            topology: None,
             participants: vec![],
         }
     }
@@ -18437,6 +18575,7 @@ mod tests {
             },
             repos: vec![],
             microservices: vec![],
+            topology: None,
             participants: vec![
                 ss::Participant {
                     login: "helper".into(),

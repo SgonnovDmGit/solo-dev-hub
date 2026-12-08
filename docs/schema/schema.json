@@ -2683,6 +2683,258 @@
         }
       ],
       "def": "CREATE TABLE peer_channel_deliveries (\n             src_repo_id INTEGER NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,\n             dst_repo_id INTEGER NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,\n             rel_path TEXT NOT NULL,\n             blob_sha TEXT NOT NULL,\n             delivered_at TEXT NOT NULL,\n             PRIMARY KEY (src_repo_id, dst_repo_id, rel_path)\n         )"
+    },
+    {
+      "name": "shared_topology_anchors",
+      "type": "table",
+      "comment": "Installation-local pinned owner publication binding. The server-first election only runs before binding; project name is not part of the identity.",
+      "columns": [
+        {
+          "name": "project_id",
+          "type": "INTEGER",
+          "nullable": true
+        },
+        {
+          "name": "owner",
+          "type": "TEXT",
+          "nullable": false,
+          "comment": "Normalized GitHub owner or verified administrator login of the shared installation."
+        },
+        {
+          "name": "project_uuid",
+          "type": "TEXT",
+          "nullable": false,
+          "comment": "Immutable project UUID carried by the additive shared structure pointer."
+        },
+        {
+          "name": "anchor",
+          "type": "TEXT",
+          "nullable": false,
+          "comment": "Normalized canonical GitHub owner/repo; a missing anchor never elects a replacement implicitly."
+        },
+        {
+          "name": "dev_ref",
+          "type": "TEXT",
+          "nullable": false,
+          "comment": "Exact configured owner branch pinned at publication."
+        }
+      ],
+      "indexes": [
+        {
+          "name": "sqlite_autoindex_shared_topology_anchors_1",
+          "def": "UNIQUE (project_uuid)",
+          "table": "shared_topology_anchors",
+          "columns": [
+            "project_uuid"
+          ]
+        }
+      ],
+      "constraints": [
+        {
+          "name": "project_id",
+          "type": "PRIMARY KEY",
+          "def": "PRIMARY KEY (project_id)",
+          "table": "shared_topology_anchors",
+          "columns": [
+            "project_id"
+          ]
+        },
+        {
+          "name": "- (Foreign key ID: 0)",
+          "type": "FOREIGN KEY",
+          "def": "FOREIGN KEY (project_id) REFERENCES projects (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE",
+          "table": "shared_topology_anchors",
+          "referenced_table": "projects",
+          "columns": [
+            "project_id"
+          ],
+          "referenced_columns": [
+            "id"
+          ]
+        },
+        {
+          "name": "sqlite_autoindex_shared_topology_anchors_1",
+          "type": "UNIQUE",
+          "def": "UNIQUE (project_uuid)",
+          "table": "shared_topology_anchors",
+          "columns": [
+            "project_uuid"
+          ]
+        }
+      ],
+      "def": "CREATE TABLE shared_topology_anchors (\n            project_id INTEGER PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,\n            owner TEXT NOT NULL,\n            project_uuid TEXT NOT NULL UNIQUE,\n            anchor TEXT NOT NULL,\n            dev_ref TEXT NOT NULL\n         )"
+    },
+    {
+      "name": "shared_topology_projections",
+      "type": "table",
+      "comment": "Last verified canonical owner snapshot, keyed by GitHub owner identity and immutable project UUID. It is not a repository, local relationship, or route grant.",
+      "columns": [
+        {
+          "name": "owner",
+          "type": "TEXT",
+          "nullable": false
+        },
+        {
+          "name": "project_uuid",
+          "type": "TEXT",
+          "nullable": false
+        },
+        {
+          "name": "anchor",
+          "type": "TEXT",
+          "nullable": false
+        },
+        {
+          "name": "dev_ref",
+          "type": "TEXT",
+          "nullable": false
+        },
+        {
+          "name": "anchor_revision",
+          "type": "TEXT",
+          "nullable": false,
+          "comment": "Pinned Git commit containing both the authoritative structure and topology payload."
+        },
+        {
+          "name": "payload_json",
+          "type": "TEXT",
+          "nullable": false,
+          "comment": "Validated owner payload including part roles and edges keyed by full GitHub identities."
+        }
+      ],
+      "indexes": [
+        {
+          "name": "sqlite_autoindex_shared_topology_projections_1",
+          "def": "PRIMARY KEY (owner, project_uuid)",
+          "table": "shared_topology_projections",
+          "columns": [
+            "owner",
+            "project_uuid"
+          ]
+        }
+      ],
+      "constraints": [
+        {
+          "name": "owner",
+          "type": "PRIMARY KEY",
+          "def": "PRIMARY KEY (owner)",
+          "table": "shared_topology_projections",
+          "columns": [
+            "owner"
+          ]
+        },
+        {
+          "name": "project_uuid",
+          "type": "PRIMARY KEY",
+          "def": "PRIMARY KEY (project_uuid)",
+          "table": "shared_topology_projections",
+          "columns": [
+            "project_uuid"
+          ]
+        },
+        {
+          "name": "sqlite_autoindex_shared_topology_projections_1",
+          "type": "PRIMARY KEY",
+          "def": "PRIMARY KEY (owner, project_uuid)",
+          "table": "shared_topology_projections",
+          "columns": [
+            "owner",
+            "project_uuid"
+          ]
+        }
+      ],
+      "def": "CREATE TABLE shared_topology_projections (\n            owner TEXT NOT NULL,\n            project_uuid TEXT NOT NULL,\n            anchor TEXT NOT NULL,\n            dev_ref TEXT NOT NULL,\n            anchor_revision TEXT NOT NULL,\n            payload_json TEXT NOT NULL,\n            PRIMARY KEY (owner, project_uuid)\n         )"
+    },
+    {
+      "name": "shared_topology_sources",
+      "type": "table",
+      "comment": "Per-registration discovery provenance and unavailability for a cached projection; it neither assigns a local project nor enrolls a writer.",
+      "columns": [
+        {
+          "name": "repo_id",
+          "type": "INTEGER",
+          "nullable": true
+        },
+        {
+          "name": "source_repo",
+          "type": "TEXT",
+          "nullable": false,
+          "comment": "Full normalized GitHub identity from the source observation, not a display basename or a local path."
+        },
+        {
+          "name": "owner",
+          "type": "TEXT",
+          "nullable": false
+        },
+        {
+          "name": "project_uuid",
+          "type": "TEXT",
+          "nullable": false
+        },
+        {
+          "name": "source_revision",
+          "type": "TEXT",
+          "nullable": false,
+          "comment": "Last verified commit of the enrolled source repository that led to the projection."
+        },
+        {
+          "name": "unavailable_reason",
+          "type": "TEXT",
+          "nullable": true,
+          "comment": "Non-null when the source cannot currently be proved, including after restart before fresh verification; keep the last snapshot for read-only display."
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_shared_topology_sources_projection",
+          "def": "CREATE INDEX idx_shared_topology_sources_projection\n            ON shared_topology_sources(owner, project_uuid)",
+          "table": "shared_topology_sources",
+          "columns": [
+            "owner",
+            "project_uuid"
+          ]
+        }
+      ],
+      "constraints": [
+        {
+          "name": "repo_id",
+          "type": "PRIMARY KEY",
+          "def": "PRIMARY KEY (repo_id)",
+          "table": "shared_topology_sources",
+          "columns": [
+            "repo_id"
+          ]
+        },
+        {
+          "name": "- (Foreign key ID: 0)",
+          "type": "FOREIGN KEY",
+          "def": "FOREIGN KEY (owner, project_uuid) REFERENCES shared_topology_projections (owner, project_uuid) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE",
+          "table": "shared_topology_sources",
+          "referenced_table": "shared_topology_projections",
+          "columns": [
+            "owner",
+            "project_uuid"
+          ],
+          "referenced_columns": [
+            "owner",
+            "project_uuid"
+          ]
+        },
+        {
+          "name": "- (Foreign key ID: 1)",
+          "type": "FOREIGN KEY",
+          "def": "FOREIGN KEY (repo_id) REFERENCES repositories (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE",
+          "table": "shared_topology_sources",
+          "referenced_table": "repositories",
+          "columns": [
+            "repo_id"
+          ],
+          "referenced_columns": [
+            "id"
+          ]
+        }
+      ],
+      "def": "CREATE TABLE shared_topology_sources (\n            repo_id INTEGER PRIMARY KEY REFERENCES repositories(id) ON DELETE CASCADE,\n            source_repo TEXT NOT NULL,\n            owner TEXT NOT NULL,\n            project_uuid TEXT NOT NULL,\n            source_revision TEXT NOT NULL,\n            unavailable_reason TEXT,\n            FOREIGN KEY (owner, project_uuid)\n                REFERENCES shared_topology_projections(owner, project_uuid) ON DELETE CASCADE\n         )"
     }
   ],
   "relations": [
@@ -2984,6 +3236,47 @@
       ],
       "parent_cardinality": "exactly_one",
       "def": "FOREIGN KEY (src_repo_id) REFERENCES repositories (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE"
+    },
+    {
+      "table": "shared_topology_anchors",
+      "columns": [
+        "project_id"
+      ],
+      "cardinality": "zero_or_one",
+      "parent_table": "projects",
+      "parent_columns": [
+        "id"
+      ],
+      "parent_cardinality": "zero_or_one",
+      "def": "FOREIGN KEY (project_id) REFERENCES projects (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE"
+    },
+    {
+      "table": "shared_topology_sources",
+      "columns": [
+        "owner",
+        "project_uuid"
+      ],
+      "cardinality": "zero_or_more",
+      "parent_table": "shared_topology_projections",
+      "parent_columns": [
+        "owner",
+        "project_uuid"
+      ],
+      "parent_cardinality": "exactly_one",
+      "def": "FOREIGN KEY (owner, project_uuid) REFERENCES shared_topology_projections (owner, project_uuid) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE"
+    },
+    {
+      "table": "shared_topology_sources",
+      "columns": [
+        "repo_id"
+      ],
+      "cardinality": "zero_or_one",
+      "parent_table": "repositories",
+      "parent_columns": [
+        "id"
+      ],
+      "parent_cardinality": "zero_or_one",
+      "def": "FOREIGN KEY (repo_id) REFERENCES repositories (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE"
     }
   ],
   "driver": {

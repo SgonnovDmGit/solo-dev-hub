@@ -10,6 +10,7 @@
   import RecentActivityFeed from './RecentActivityFeed.svelte';
   import ProjectGraph from './ProjectGraph.svelte';
   import ProjectMicroservicesTab from './ProjectMicroservicesTab.svelte';
+  import SharedTopology from './SharedTopology.svelte';
   import {
     getProjectStatsSummary, listParentsOfMicroservice,
   } from '$lib/api/tauri-commands';
@@ -217,6 +218,7 @@
     {/if}
 
     {#if activeTab === 'microservices'}
+      <SharedTopology projectId={project.id} />
       <ProjectMicroservicesTab {project} parents={parentsOfMicroservice} />
     {/if}
 

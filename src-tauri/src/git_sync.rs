@@ -594,6 +594,55 @@ pub(crate) fn fetch_shared_heads(git: &GitBinary, repo: &Path) -> Result<(), Net
     fetch_shared_heads_observed(git, repo, |_| {})
 }
 
+/// Observe a single structural ref without using a user's checkout, local Git
+/// config, or tracking refs. The caller validates the canonical GitHub name;
+/// the returned commit is meaningful only in the supplied fresh bare repo.
+pub(crate) fn fetch_structural_tip(
+    git: &GitBinary,
+    bare: &Path,
+    url: &str,
+    branch: &str,
+) -> Result<String, String> {
+    validate_branch(branch)?;
+    refuse_protected(branch)?;
+    run_ok(git, bare, &["init", "--bare"])?;
+    let expanded = run_ok(git, bare, &["ls-remote", "--get-url", "--", url])?;
+    if stdout_text(&expanded) != url {
+        return Err("Git rewrote the bound structural origin".into());
+    }
+    let refspec = format!("refs/heads/{branch}:refs/sdh/structural-tip");
+    let env = net_env();
+    let mut args = LOW_SPEED_ARGS.to_vec();
+    if !cfg!(test) {
+        // Do not follow a GitHub redirect across owner/name. A rename or
+        // transfer must be proved by identity, not by accepting a redirect.
+        args.extend([
+            "-c",
+            "http.followRedirects=false",
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "protocol.https.allow=always",
+        ]);
+    }
+    args.extend([
+        "fetch",
+        "--no-tags",
+        "--depth=1",
+        "--no-recurse-submodules",
+        "--",
+        url,
+        &refspec,
+    ]);
+    let out = run_git(git, bare, &args, &net_opts(&env, NET_TIMEOUT))
+        .map_err(|e| net_error_from_run(e).to_string())?;
+    if !out.status.success() {
+        return Err(net_error_from_output("fetch structural ref", &out).to_string());
+    }
+    rev_parse(git, bare, "refs/sdh/structural-tip")?
+        .ok_or_else(|| "structural ref is absent".into())
+}
+
 pub(crate) fn fetch_shared_heads_observed(
     git: &GitBinary,
     repo: &Path,

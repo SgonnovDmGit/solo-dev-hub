@@ -24,6 +24,44 @@ pub fn list_projects(db: State<AppDb>) -> Result<Vec<Project>, String> {
 }
 
 #[tauri::command]
+pub fn list_shared_topology(
+    db: State<AppDb>,
+    project_id: Option<i64>,
+    repo_id: Option<i64>,
+) -> Result<Vec<crate::sync::topology::ProjectionView>, String> {
+    db.list_topology_views(project_id, repo_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_topology_evidence_requests(
+    db: State<AppDb>,
+) -> Vec<crate::sync::topology::EvidenceRequest> {
+    crate::sync::topology::evidence_requests(&db)
+}
+
+#[tauri::command]
+pub fn submit_topology_evidence(
+    db: State<AppDb>,
+    request_id: uuid::Uuid,
+    evidence: crate::sync::topology::Evidence,
+) {
+    if crate::sync::topology::accept_evidence(&db, request_id, evidence) {
+        // Chronology dispatch is independent of ordinary autosync.
+        crate::startup::wake_chronology();
+    }
+}
+
+#[tauri::command]
+pub fn topology_publication_status(
+    db: State<AppDb>,
+    repo_id: Option<i64>,
+    project_id: Option<i64>,
+) -> Option<crate::sync::topology::PublicationStatus> {
+    crate::sync::topology::publication_status(&db, repo_id, project_id)
+}
+
+#[tauri::command]
 pub fn update_project(
     db: State<AppDb>,
     id: i64,

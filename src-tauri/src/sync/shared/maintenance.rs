@@ -331,8 +331,17 @@ fn run(
     let owner = state.shared_mode;
     let refresh = || fetch_heads(git, root).map_err(|e| e.to_string());
     let fetch = || refresh().map_err(network);
-    verify_bound_origin(git, root, github).map_err(authority)?;
-    fetch()?;
+    let stale = |status: ChronologyStatus| {
+        if !owner {
+            let _ =
+                super::super::topology::unavailable(db, repo.id, "source owner ref is unavailable");
+        }
+        status
+    };
+    verify_bound_origin(git, root, github)
+        .map_err(authority)
+        .map_err(stale)?;
+    fetch().map_err(stale)?;
     let admins = ss::AdminVerified::load(db);
     let id = repo.id;
     let mut import = ss::read_shared_import(db, id);
@@ -360,18 +369,19 @@ fn run(
             import.pinned_dev_branch.as_deref(),
             &admins,
         )
-        .map_err(authority)?
+        .map_err(authority)
+        .map_err(stale)?
         {
             DiscoverOutcome::Found(s, _) => s.main.dev_branch,
             DiscoverOutcome::NotFound => {
-                return Err(authority(format!(
+                return Err(stale(authority(format!(
                     "no committed {STRUCTURE_REL_PATH} on the owner ref"
-                )))
+                ))))
             }
-            DiscoverOutcome::Untrusted(e) => return Err(authority(e)),
+            DiscoverOutcome::Untrusted(e) => return Err(stale(authority(e))),
         }
     };
-    let mut tip = branch_tip(&dev)?;
+    let mut tip = branch_tip(&dev).map_err(stale)?;
     if owner
         && git_sync::blob_sha_at(git, root, &tip, STRUCTURE_REL_PATH)
             .map_err(authority)?
@@ -390,6 +400,7 @@ fn run(
         // Only an explicit owner shared-mode setup can bootstrap. Never
         // promote a checkout-only structure (and its unproved writer roster).
         let built = ss::build_structure(db, id, login, None).map_err(authority)?;
+        let built = super::super::topology::enrollment_only(built, None, github);
         let body = ss::serialize_structure(&built);
         let template = db
             .get_template_file("_global", ".gitattributes.tmpl")
@@ -421,13 +432,56 @@ fn run(
         fetch()?;
         tip = branch_tip(&dev)?;
     }
-    let structure = trusted_owner_structure(db, git, repo, root, &tip).map_err(authority)?;
+    let mut structure = trusted_owner_structure(db, git, repo, root, &tip)
+        .map_err(authority)
+        .map_err(stale)?;
     let role = ss::derive_role(Some(&structure), Some(login))
         .ok_or_else(|| authority("the installation has no shared role".into()))?;
     if !same_branch(&structure.main.dev_branch, &dev) || owner != (role == Role::Main) {
-        return Err(authority(format!(
+        return Err(stale(authority(format!(
             "origin/{dev}: owner authority does not match this binding"
-        )));
+        ))));
+    }
+    if owner {
+        // Independent of chronology or writer-version readiness. Topology
+        // does not enrol a writer, nor does a failure downgrade chronology.
+        let mut attempted = false;
+        match super::super::topology::maintain_owner(
+            db,
+            git,
+            repo,
+            root,
+            login,
+            &dev,
+            &tip,
+            |plan| {
+                attempted = true;
+                verify_bound_origin(git, root, github)?;
+                publish(git, root, login, &dev, &tip, plan)
+            },
+        ) {
+            Ok(false) => {}
+            Err(_) if !attempted => {}
+            Ok(true) | Err(_) => {
+                // An unknown push result can have reached origin. Never
+                // continue from a stale pin after an attempted publication.
+                fetch()?;
+                tip = branch_tip(&dev)?;
+                structure =
+                    trusted_owner_structure(db, git, repo, root, &tip).map_err(authority)?;
+                if structure.main.dev_branch != dev
+                    || ss::derive_role(Some(&structure), Some(login)) != Some(role)
+                {
+                    return Err(authority(
+                        "owner authority changed during topology refresh".into(),
+                    ));
+                }
+            }
+        }
+    } else if structure.topology.is_some()
+        || super::super::topology::has_source(db, id).unwrap_or(false)
+    {
+        let _ = super::super::topology::observe(db, git, repo, root, &dev, &tip);
     }
     if owner
         && !import.chronology_approvals.is_empty()
@@ -840,7 +894,7 @@ fn bytes(path: &str, content: String) -> FileChange {
     }
 }
 
-fn publish(
+pub(super) fn publish(
     git: &GitBinary,
     root: &Path,
     login: &str,
@@ -1009,7 +1063,11 @@ fn verify_repo_origin(git: &GitBinary, root: &Path, repo: &Repository) -> Result
     )
 }
 
-fn verify_bound_origin(git: &GitBinary, root: &Path, github: &str) -> Result<(), String> {
+pub(super) fn verify_bound_origin(
+    git: &GitBinary,
+    root: &Path,
+    github: &str,
+) -> Result<(), String> {
     // A standing background writer shall not follow a repointed origin or
     // a second pushurl. Errors here must not print a configured URL.
     if cfg!(test) {

@@ -83,6 +83,27 @@ comments:
       Composite PK plus CHECK(project_id != microservice_project_id), so a
       project cannot consume itself.
 
+  - table: shared_topology_anchors
+    tableComment: Installation-local pinned owner publication binding. The server-first election only runs before binding; project name is not part of the identity.
+    columnComments:
+      owner: Normalized GitHub owner or verified administrator login of the shared installation.
+      project_uuid: Immutable project UUID carried by the additive shared structure pointer.
+      anchor: Normalized canonical GitHub owner/repo; a missing anchor never elects a replacement implicitly.
+      dev_ref: Exact configured owner branch pinned at publication.
+
+  - table: shared_topology_projections
+    tableComment: Last verified canonical owner snapshot, keyed by GitHub owner identity and immutable project UUID. It is not a repository, local relationship, or route grant.
+    columnComments:
+      anchor_revision: Pinned Git commit containing both the authoritative structure and topology payload.
+      payload_json: Validated owner payload including part roles and edges keyed by full GitHub identities.
+
+  - table: shared_topology_sources
+    tableComment: Per-registration discovery provenance and unavailability for a cached projection; it neither assigns a local project nor enrolls a writer.
+    columnComments:
+      source_repo: Full normalized GitHub identity from the source observation, not a display basename or a local path.
+      source_revision: Last verified commit of the enrolled source repository that led to the projection.
+      unavailable_reason: Non-null when the source cannot currently be proved, including after restart before fresh verification; keep the last snapshot for read-only display.
+
   - table: templates
     tableComment: >-
       Deploy/scaffold template files per language key, including each stack's

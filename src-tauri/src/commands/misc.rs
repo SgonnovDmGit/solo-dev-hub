@@ -7,7 +7,8 @@ use tauri::State;
 // ── PAT / Keyring commands ────────────────────────────────────────────────────
 
 #[tauri::command]
-pub fn store_pat(token: String) -> Result<(), String> {
+pub fn store_pat(db: State<AppDb>, token: String) -> Result<(), String> {
+    db.topology_privacy.clear();
     keyring_store::store_pat(&token)
 }
 
@@ -17,7 +18,8 @@ pub fn get_pat() -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
-pub fn delete_pat() -> Result<(), String> {
+pub fn delete_pat(db: State<AppDb>) -> Result<(), String> {
+    db.topology_privacy.clear();
     keyring_store::delete_pat()
 }
 
@@ -43,6 +45,9 @@ pub fn get_setting(db: State<AppDb>, key: String) -> Result<Option<String>, Stri
 
 #[tauri::command]
 pub fn set_setting(db: State<AppDb>, key: String, value: String) -> Result<(), String> {
+    if key == "github_login" {
+        db.topology_privacy.clear();
+    }
     db.set_setting(&key, &value).map_err(|e| e.to_string())
 }
 
