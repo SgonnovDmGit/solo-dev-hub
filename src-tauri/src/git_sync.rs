@@ -629,7 +629,20 @@ pub(crate) fn fetch_structural_tip(
     url: &str,
     branch: &str,
 ) -> Result<String, String> {
-    fetch_structural_ref(git, bare, url, branch, "--depth=1")
+    fetch_structural_tip_within(git, bare, url, branch, NET_TIMEOUT)
+}
+
+/// Revocation-path variant: the observation must fit inside the
+/// fresh-evidence ticket together with the dispatch that depends on it, so
+/// a degraded endpoint is cut loose long before the ticket dies.
+pub(crate) fn fetch_structural_tip_within(
+    git: &GitBinary,
+    bare: &Path,
+    url: &str,
+    branch: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    fetch_structural_ref(git, bare, url, branch, "--depth=1", timeout)
 }
 
 pub(crate) fn deepen_structural_tip(
@@ -638,7 +651,7 @@ pub(crate) fn deepen_structural_tip(
     url: &str,
     branch: &str,
 ) -> Result<String, String> {
-    fetch_structural_ref(git, bare, url, branch, "--deepen=128")
+    fetch_structural_ref(git, bare, url, branch, "--deepen=128", NET_TIMEOUT)
 }
 
 fn fetch_structural_ref(
@@ -647,6 +660,7 @@ fn fetch_structural_ref(
     url: &str,
     branch: &str,
     depth: &str,
+    timeout: Duration,
 ) -> Result<String, String> {
     validate_branch(branch)?;
     refuse_protected(branch)?;
@@ -682,13 +696,57 @@ fn fetch_structural_ref(
         url,
         &refspec,
     ]);
-    let out = run_git(git, bare, &args, &net_opts(&env, NET_TIMEOUT))
+    let out = run_git(git, bare, &args, &net_opts(&env, timeout))
         .map_err(|e| net_error_from_run(e).to_string())?;
     if !out.status.success() {
         return Err(net_error_from_output("fetch structural ref", &out).to_string());
     }
     rev_parse(git, bare, "refs/sdh/structural-tip")?
         .ok_or_else(|| "structural ref is absent".into())
+}
+
+/// Redirect refusal that user configuration cannot supersede. Git resolves
+/// `http.<url>.*` options by exact URL match specificity, so the generic
+/// `http.followRedirects=false` alone loses to any more specific user
+/// setting. Adding the exact endpoint variant — the most specific match
+/// possible — closes that hole for HTTPS endpoints; SSH never redirects in
+/// the HTTP sense and needs no key. Both keys are cheap and harmless.
+fn redirect_refusal_args(url: &str) -> Vec<String> {
+    let mut args = vec![
+        "-c".to_string(),
+        "http.followRedirects=false".to_string(),
+    ];
+    if url.starts_with("https://") || url.starts_with("http://") {
+        args.push("-c".to_string());
+        args.push(format!("http.{url}.followRedirects=false"));
+    }
+    args
+}
+
+/// Resolve the exact endpoint a remote name pushes to / fetches from,
+/// with insteadOf rewriting already applied by Git itself. A resolution
+/// failure is fatal for the operation: without the exact endpoint the
+/// redirect refusal cannot be bound, and an unbound refusal is no evidence
+/// policy at all.
+fn remote_url(git: &GitBinary, repo: &Path, remote: &str, push: bool) -> Result<String, NetError> {
+    let mut args = vec!["remote", "get-url"];
+    if push {
+        args.push("--push");
+    }
+    args.push(remote);
+    let out = run_git(git, repo, &args, &net_opts(&net_env(), REVOCATION_OBSERVE_TIMEOUT))
+        .map_err(net_error_from_run)?;
+    if !out.status.success() {
+        return Err(net_error_from_output("remote get-url", &out));
+    }
+    let url = stdout_text(&out).trim().to_string();
+    if url.is_empty() {
+        return Err(NetError {
+            kind: NetErrorKind::Other,
+            message: "remote resolved to an empty URL".into(),
+        });
+    }
+    Ok(url)
 }
 
 /// Lightweight existence check of one remote branch: no object transfer.
@@ -709,15 +767,17 @@ pub(crate) fn ls_remote_branch(
         message,
     })?;
     let spec = format!("refs/heads/{branch}");
-    let mut args: Vec<&str> = Vec::new();
+    let mut args: Vec<String> = Vec::new();
     if !cfg!(test) {
         // The owner-ref policy is the redirect refusal: an empty answer at a
         // redirected destination is not evidence about the bound repository.
         // The origin itself may legitimately be SSH, so transports are not
-        // restricted here — only HTTP redirect following is disabled.
-        args.extend(["-c", "http.followRedirects=false"]);
+        // restricted here — only HTTP redirect following is disabled, and it
+        // is disabled for the exact resolved endpoint so no broader user
+        // configuration can supersede the refusal.
+        args.extend(redirect_refusal_args(&remote_url(git, repo, remote, false)?));
     }
-    args.extend(["ls-remote", remote, &spec]);
+    args.extend(["ls-remote".into(), remote.into(), spec.clone()]);
     let out = run_git(
         git,
         repo,
@@ -786,20 +846,15 @@ pub(crate) fn fetch_one_head(
     // repository. SSH origins stay fully supported.
     let env = net_env();
     let spec = refspec.as_str();
-    let args: Vec<&str> = LOW_SPEED_ARGS
+    let mut args: Vec<String> = LOW_SPEED_ARGS.iter().map(|a| a.to_string()).collect();
+    args.extend(redirect_refusal_args(&remote_url(git, repo, remote, false)?));
+    args.extend(
+        [
+            "fetch", remote, "--prune", "--no-tags", "--refmap=", spec,
+        ]
         .iter()
-        .copied()
-        .chain([
-            "-c",
-            "http.followRedirects=false",
-            "fetch",
-            remote,
-            "--prune",
-            "--no-tags",
-            "--refmap=",
-            spec,
-        ].into_iter())
-        .collect();
+        .map(|a| a.to_string()),
+    );
     let out = run_git(git, repo, &args, &net_opts(&env, REVOCATION_OBSERVE_TIMEOUT))
         .map_err(net_error_from_run)?;
     if out.status.success() {
@@ -1529,6 +1584,31 @@ fn abort_and_verify(git: &GitBinary, repo: &Path, head_before: &str) -> Result<(
 // Writing objects / committing into a branch that is not checked out
 // ---------------------------------------------------------------------------
 
+/// `git hash-object --stdin --path=<rel_path>` WITHOUT `-w`: the blob id the
+/// write path would produce for these bytes, in this repository's own
+/// object format and under the same clean filters, with nothing stored.
+/// Validation compares fetched object ids against exactly this value.
+pub fn hash_object_compute(
+    git: &GitBinary,
+    repo: &Path,
+    rel_path: impl AsRef<Path>,
+    bytes: &[u8],
+) -> Result<String, String> {
+    let path_arg = format!("--path={}", git_path(rel_path.as_ref())?);
+    let opts = RunOpts {
+        env: &[],
+        stdin: Some(bytes),
+        timeout: LOCAL_TIMEOUT,
+    };
+    let out = run_ok_with(
+        git,
+        repo,
+        &["hash-object", "--stdin", path_arg.as_str()],
+        &opts,
+    )?;
+    Ok(stdout_text(&out))
+}
+
 /// `git hash-object -w --stdin --path=<rel_path>`: stores `bytes` as a blob,
 /// applying the path's clean / eol filters exactly like a normal `git add`.
 pub fn hash_object_write(
@@ -1967,9 +2047,11 @@ fn push_refspecs(
     if !cfg!(test) {
         // A push must certify against the bound repository only: a redirect
         // across owner/name is never followed, so a moved repository cannot
-        // answer for the configured origin. This is HTTP-specific and leaves
-        // SSH pushes fully supported.
-        args.extend(["-c".into(), "http.followRedirects=false".into()]);
+        // answer for the configured origin. The refusal is bound to the
+        // exact resolved push endpoint — the most specific match in Git's
+        // resolution — so no broader user configuration can supersede it.
+        // SSH pushes need no key and stay fully supported.
+        args.extend(redirect_refusal_args(&remote_url(git, repo, remote, true)?));
     }
     args.extend(["push".into(), "--porcelain".into()]);
     if atomic {

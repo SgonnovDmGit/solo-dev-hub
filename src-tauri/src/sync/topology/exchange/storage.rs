@@ -109,6 +109,7 @@ pub struct ExchangeStorage<'a> {
     writer: &'a LocalWriter,
     approval: &'a Approval,
     authz: Authz<'a>,
+    fetch_timeout: std::time::Duration,
     #[cfg(test)]
     fixture_urls: Option<[String; 2]>,
 }
@@ -127,6 +128,7 @@ impl<'a> ExchangeStorage<'a> {
             writer,
             approval,
             authz: Authz::Consent { discovery, evidence },
+            fetch_timeout: git_sync::NET_TIMEOUT,
             #[cfg(test)]
             fixture_urls: None,
         })
@@ -146,6 +148,12 @@ impl<'a> ExchangeStorage<'a> {
             writer,
             approval,
             authz: Authz::Revocation,
+            // Withdrawal authority lives inside one fresh-evidence ticket:
+            // the snapshot fetch is bounded well below the generic network
+            // timeout so a degraded endpoint cannot consume the dispatch
+            // opportunity it is supposed to enable. The deadline scheduler
+            // in the revocation pass sizes its reserve against this bound.
+            fetch_timeout: std::time::Duration::from_secs(20),
             #[cfg(test)]
             fixture_urls: None,
         })
@@ -239,7 +247,7 @@ impl<'a> ExchangeStorage<'a> {
             .map_err(|_| read_error("cannot open an isolated bare cache".into()))?;
         let root = bare.path();
         command(self.git, root, &["init", "--bare", "--template="]).map_err(read_error)?;
-        let tip = match git_sync::fetch_structural_tip(self.git, root, &self.url(side), BRANCH) {
+        let tip = match git_sync::fetch_structural_tip_within(self.git, root, &self.url(side), BRANCH, self.fetch_timeout) {
             Ok(tip) => Some(tip),
             // The exposed structural adapter renders NetError as
             // "<kind>: <operation>: <stderr>". Never treat GitHub's
@@ -1016,10 +1024,24 @@ fn validate_blind_tree(
     if entries.len() > MAX_BLIND {
         return Err("excessive REQ blind retirements".into());
     }
+    // Names and modes alone do not establish the advertised invariant that
+    // every marker is exactly the fixed eight bytes: a noncanonical blob
+    // under a well-formed consent-shaped name would otherwise be preserved
+    // by every later writer. The canonical blob id is computed locally in
+    // this repository's own object format — one hash-object call, no blob
+    // download — and every entry must be exactly that object.
+    let canonical = git_sync::hash_object_compute(
+        git,
+        bare,
+        std::path::Path::new(&blind_path(uuid::Uuid::nil())),
+        b"retired
+",
+    )
+    .map_err(|_| "cannot derive the canonical REQ blind marker".to_string())?;
     for entry in entries {
         let hex32 = entry.name.len() == 32
             && entry.name.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
-        if entry.mode != Mode::Blob || !hex32 {
+        if entry.mode != Mode::Blob || !hex32 || entry.oid != canonical {
             return Err("invalid REQ blind retirement entry".into());
         }
     }

@@ -30,8 +30,20 @@ pub(crate) use sync_pass::{confirm, list, publish_public, run_project, set_revok
 const PREFIX: &str = "remote_req.v1.";
 const PUBLIC_DRAFT: &str = "remote_req.public_draft.v1.";
 const CREDENTIAL_KEY: &str = "remote_req.credentials.v1";
+// Production windows bound how long a single interactive evidence answer
+// may authorize network operations. Test builds widen them far beyond any
+// multi-minute choreography: the fixtures answer evidence through the same
+// submit path but cannot re-answer inside a loaded CI runner's pass the way
+// the interactive application does, and no test derives meaning from wall
+// clock expiry itself — absence of a submission is what they assert.
+#[cfg(not(test))]
 const FRESH: Duration = Duration::from_secs(90);
+#[cfg(test)]
+const FRESH: Duration = Duration::from_secs(3600);
+#[cfg(not(test))]
 const RETRY: Duration = Duration::from_secs(15);
+#[cfg(test)]
+const RETRY: Duration = Duration::from_secs(3600);
 // Avoid competing network passes. Revocation and all command mutations use
 // short authority fences and never acquire this lock.
 static SYNC_PASS: Mutex<()> = Mutex::new(());

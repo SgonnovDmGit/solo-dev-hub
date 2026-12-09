@@ -292,8 +292,32 @@ pub(super) fn setup(
 /// a newer activation and is outside this withdrawal entirely. Rows
 /// persisted before generation-preserving revocation have no evidence to
 /// compare and fall back to the binding-only behaviour.
-fn withdrawal_covers(live: uuid::Uuid, withdrawn: Option<uuid::Uuid>) -> bool {
-    withdrawn.is_none_or(|generation| generation == live)
+/// What a withdrawal may do with a live descriptor of the same binding.
+#[derive(Debug, Eq, PartialEq)]
+enum Withdrawal {
+    /// The preserved withdrawal generation matches the live descriptor:
+    /// deactivating it retires exactly the consent being withdrawn.
+    Covers,
+    /// The live descriptor carries a different generation, which can only
+    /// belong to a newer activation — an active descriptor cannot be
+    /// overwritten, so the live generation is never the withdrawn one.
+    /// The withdrawal is complete without touching it.
+    ForeignGeneration,
+    /// A withdrawal queued before generation-preserving revocation carries
+    /// no attribution. Deactivating on binding alone could retire a
+    /// sibling's independently renewed grant; completing without
+    /// deactivating could strand the withdrawal's own active control.
+    /// Neither is decidable locally, so the cleanup must surface as
+    /// unresolved instead of guessing in either direction.
+    Unattributed,
+}
+
+fn withdrawal_decision(live: uuid::Uuid, withdrawn: Option<uuid::Uuid>) -> Withdrawal {
+    match withdrawn {
+        None => Withdrawal::Unattributed,
+        Some(generation) if generation == live => Withdrawal::Covers,
+        Some(_) => Withdrawal::ForeignGeneration,
+    }
 }
 
 /// Revocation-mode source withdrawal through the light owner authority.
@@ -312,7 +336,31 @@ pub(super) fn deactivate(
     let path = scope.control()?;
     scope.valid_for(repo, &path)?;
     let Some(bytes) = owner.read_blob(&path, 8192)? else {
-        return Ok(());
+        // Absence is not durable evidence: a sibling installation holding
+        // the same grant can have first-time setup in flight, and nothing
+        // re-observes this source once the withdrawal completes — the
+        // control would stay active for every shared participant. The
+        // retirement is made durable on the same serialization domain the
+        // creation uses, the owner ref itself: the inactive descriptor
+        // carrying the withdrawn generation lease-serializes against any
+        // in-flight setup push, so whichever lands first, the loser
+        // re-reads on retry and converges — the same-generation setup is
+        // blocked by the distinct-consent replacement rule, or the
+        // withdrawal finds the live descriptor and deactivates it.
+        let Some(generation) = withdrawn_generation else {
+            // Without attribution no correct tombstone exists; bare
+            // absence is all a legacy withdrawal can certify.
+            return Ok(());
+        };
+        let mut tombstone = scope.clone();
+        tombstone.consent = generation;
+        tombstone.active = false;
+        tombstone.renewed = false;
+        return owner.publish_control(
+            &path,
+            serde_json::to_vec(&tombstone).map_err(|err| err.to_string())?,
+            spawn,
+        );
     };
     let mut old: Scope = serde_json::from_slice(&bytes).map_err(|err| format!("{path}: {err}"))?;
     old.valid_for(repo, &path)?;
@@ -322,8 +370,15 @@ pub(super) fn deactivate(
     if !old.active {
         return Ok(());
     }
-    if !withdrawal_covers(old.consent, withdrawn_generation) {
-        return Ok(());
+    match withdrawal_decision(old.consent, withdrawn_generation) {
+        Withdrawal::Covers => {}
+        Withdrawal::ForeignGeneration => return Ok(()),
+        Withdrawal::Unattributed => {
+            return Err(
+                "shared remote REQ control cleanup is unresolved: the withdrawal predates                  generation attribution, and the live descriptor cannot be safely assigned                  to either grant"
+                    .into(),
+            );
+        }
     }
     old.active = false;
     owner.publish_control(
@@ -1249,12 +1304,23 @@ mod tests {
         let live = Uuid::new_v4();
         let newer = Uuid::new_v4();
         // The withdrawal's own descriptor is deactivated...
-        assert!(withdrawal_covers(live, Some(live)));
+        assert_eq!(withdrawal_decision(live, Some(live)), Withdrawal::Covers);
         // ...a newer activation is outside the stale withdrawal...
-        assert!(!withdrawal_covers(newer, Some(live)));
-        // ...and a legacy row without preserved evidence falls back to the
-        // binding-only behaviour.
-        assert!(withdrawal_covers(live, None));
-        assert!(withdrawal_covers(newer, None));
+        assert_eq!(
+            withdrawal_decision(newer, Some(live)),
+            Withdrawal::ForeignGeneration
+        );
+        // ...and a legacy row without preserved evidence can attribute the
+        // live descriptor to neither grant: deactivating could retire a
+        // sibling's renewal, completing could strand the withdrawal's own
+        // control, so the cleanup must surface as unresolved.
+        assert_eq!(
+            withdrawal_decision(live, None),
+            Withdrawal::Unattributed
+        );
+        assert_eq!(
+            withdrawal_decision(newer, None),
+            Withdrawal::Unattributed
+        );
     }
 }

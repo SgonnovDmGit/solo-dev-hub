@@ -17,6 +17,13 @@ struct Offer {
     // revoked grant, because withdrawal retires the consent itself in the
     // lane's retired set rather than flipping a flag.
     consent: uuid::Uuid,
+    /// The audience the sender approved when publishing this offer. The
+    /// consent UUID alone does not encode it: after a visibility change
+    /// the recipient may renew first, and acknowledging the sender's
+    /// still-standing private offer must not resume delivery the sender
+    /// never re-consented for the wider audience.
+    #[serde(default)]
+    audience: Audience,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -34,6 +41,11 @@ struct Acknowledgement {
     /// matches nothing and heals on the recipient's next pass.
     #[serde(default)]
     offer: uuid::Uuid,
+    /// The audience the recipient approved when publishing this
+    /// acknowledgement. Symmetric with the offer: the handshake is valid
+    /// only while both sides consented under the same audience.
+    #[serde(default)]
+    audience: Audience,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -103,6 +115,7 @@ impl Lane {
                 offer: Offer {
                     binding: binding.clone(),
                     consent: approval.consent,
+                    audience: approval.audience,
                 },
                 revoked_consents: Vec::new(),
                 requests: Vec::new(),
@@ -112,6 +125,7 @@ impl Lane {
                     binding: binding.clone(),
                     consent: approval.consent,
                     offer: uuid::Uuid::nil(),
+                    audience: approval.audience,
                 },
                 revoked_consents: Vec::new(),
                 requests: Vec::new(),
@@ -336,6 +350,19 @@ impl Lane {
         revoked.binary_search(&consent).is_ok()
     }
 
+    /// The audience the lane's standing offer or acknowledgement was
+    /// published under. The handshake compares the two sides: only equal
+    /// audiences mean both operators consented under the same visibility
+    /// posture.
+    pub(super) fn wire_audience(&self) -> Audience {
+        match &self.wire {
+            Wire::Sender { offer, .. } => offer.audience,
+            Wire::Recipient {
+                acknowledgement, ..
+            } => acknowledgement.audience,
+        }
+    }
+
     pub(super) fn active_consent(&self) -> Option<uuid::Uuid> {
         match &self.wire {
             Wire::Recipient {
@@ -407,7 +434,10 @@ pub(super) fn progress(
         .filter(|lane| lane.active_offer())
         .and_then(Lane::active_consent);
     let acknowledged = offer_consent
-        .is_some_and(|consent| recipient.is_some_and(|lane| lane.acknowledges(consent)));
+        .is_some_and(|consent| recipient.is_some_and(|lane| lane.acknowledges(consent)))
+        && sender.is_some_and(|s| {
+            recipient.is_some_and(|r| s.wire_audience() == r.wire_audience())
+        });
     let Some((sender, sent)) = sender.and_then(|lane| Some((lane, lane.sent(name)?))) else {
         return Progress {
             acknowledged,
@@ -486,6 +516,7 @@ pub(super) fn apply(
                 ));
             }
             offer.consent = approval.consent;
+            offer.audience = approval.audience;
         }
         return Ok(next);
     }
@@ -560,6 +591,7 @@ pub(super) fn apply(
                 ));
             }
             acknowledgement.consent = approval.consent;
+            acknowledgement.audience = approval.audience;
             // Bind the answer to the exact standing offer: a later renewal
             // of the sender consent invalidates this acknowledgement for
             // handshake purposes until it is re-published.
@@ -618,6 +650,9 @@ pub(super) fn apply(
         .and_then(Lane::active_consent);
     if gate_offer.is_none()
         || !gate_offer.is_some_and(|consent| recipient.is_some_and(|lane| lane.acknowledges(consent)))
+        || !sender.is_some_and(|s| {
+            recipient.is_some_and(|r| s.wire_audience() == r.wire_audience())
+        })
         || (side == Side::Recipient && !recipient.is_some_and(|r| r.approved_recipient(approval)))
         || (side == Side::Sender && !sender.is_some_and(|r| r.approved_sender(approval)))
     {

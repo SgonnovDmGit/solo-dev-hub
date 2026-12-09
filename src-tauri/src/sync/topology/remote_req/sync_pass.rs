@@ -482,7 +482,7 @@ fn run_route(
         for reverse in [false, true] {
             let i = usize::from(reverse);
             let scope = shared_lane::Scope::new(&route, reverse);
-            if scope.is_public() && !row.installed.revocation_source_done[i] && source_budget_allows(&ticket) {
+            if scope.is_public() && !row.installed.revocation_source_done[i] && source_budget_allows(&ticket, row.installed.revocation_exchange_done.iter().any(|done| !done)) {
                 match revoke_source_control(db, row, &route, &repo, reverse, &ticket, &mut owner) {
                     Ok(()) => {
                         row.installed.revocation_source_done[i] = true;
@@ -510,7 +510,11 @@ fn run_route(
         if !problems.is_empty() {
             return Err(problems.join("; "));
         }
-        return Ok("revoked".into());
+        return Ok(revocation_status(
+            &row.installed.revocation_source_done,
+            &row.installed.revocation_exchange_done,
+        )
+        .into());
     }
     let (account, _, _) =
         registration::check_facts(&route.link, route.local(), &route.login, &facts)?;
@@ -588,8 +592,40 @@ fn run_route(
 /// degradation, where the alternative is neither half progressing at all.
 const SOURCE_RESERVE: std::time::Duration = std::time::Duration::from_secs(45);
 
-fn source_budget_allows(ticket: &Ticket) -> bool {
-    ticket.issued.elapsed() < SOURCE_RESERVE
+/// The operator-facing status of a revoked route. "revoked" is a
+/// completion claim: it is correct exactly when every withdrawal
+/// component — both source directions and both exchange lanes — has been
+/// confirmed. Anything less is pending work and must display as such,
+/// because the string is persisted and shown in Connections while probe
+/// scheduling and the renewal gate independently use the flags: a route
+/// may legitimately show progress and refuse renewal at once, but it must
+/// never display a completion it has not reached.
+fn revocation_status(source_done: &[bool; 2], exchange_done: &[bool; 2]) -> &'static str {
+    if source_done.iter().all(|d| *d) && exchange_done.iter().all(|d| *d) {
+        "revoked"
+    } else {
+        "revoking"
+    }
+}
+
+/// Deadline scheduling by the actually pending components and the
+/// remaining ticket lifetime, not a flat cutoff. While exchange cleanup is
+/// still pending, source operations start only inside the first half of
+/// the ticket: the reserve covers the exchange worst case (the bounded
+/// 20-second snapshot fetch plus the bounded 25-second push), so a slow
+/// source path can defer work to the next pass but can never starve the
+/// exchange dispatch inside the same ticket. Once the exchange half is
+/// complete there is nothing left to reserve for: source work may start
+/// whenever its own worst case (15-second observation plus 25-second
+/// push) still fits — the flat reserve would otherwise strand the only
+/// remaining component behind a cutoff meant to protect something else.
+fn source_budget_allows(ticket: &Ticket, exchange_pending: bool) -> bool {
+    let elapsed = ticket.issued.elapsed();
+    if exchange_pending {
+        elapsed < SOURCE_RESERVE
+    } else {
+        elapsed < std::time::Duration::from_secs(60)
+    }
 }
 
 fn run_direction_revoked(
@@ -612,7 +648,7 @@ fn run_direction_revoked(
     // first exchange operation; the private one is due here. Under budget
     // pressure it defers to the next pass rather than starving the exchange
     // withdrawal below; completion flags stay false and retry normally.
-    if !scope.is_public() && !row.installed.revocation_source_done[i] && source_budget_allows(ticket) {
+    if !scope.is_public() && !row.installed.revocation_source_done[i] && source_budget_allows(ticket, row.installed.revocation_exchange_done.iter().any(|done| !done)) {
         match revoke_source_control(db, row, route, repo, reverse, ticket, owner) {
             Ok(()) => {
                 row.installed.revocation_source_done[i] = true;
@@ -1992,4 +2028,46 @@ pub(crate) fn list(
         .collect::<Result<Vec<_>, String>>()?;
     routes.extend(shared_lane::participant_statuses(db, git, project_id)?);
     Ok(routes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revocation_status_is_completion_only_when_every_flag_is_done() {
+        assert_eq!(revocation_status(&[true, true], &[true, true]), "revoked");
+        // Every partial combination — including the budget-deferred path
+        // where the exchange half already completed — is pending work, and
+        // the operator-facing string must not claim otherwise.
+        assert_eq!(revocation_status(&[false, true], &[true, true]), "revoking");
+        assert_eq!(revocation_status(&[true, true], &[true, false]), "revoking");
+        assert_eq!(revocation_status(&[false, false], &[true, true]), "revoking");
+        assert_eq!(revocation_status(&[true, true], &[false, false]), "revoking");
+        assert_eq!(revocation_status(&[false, false], &[false, false]), "revoking");
+    }
+
+    #[test]
+    fn source_budget_reserves_for_exchange_only_while_it_is_pending() {
+        let ticket = |age: std::time::Duration| Ticket {
+            request_id: uuid::Uuid::new_v4(),
+            credentials: Credentials {
+                epoch: "ready:test".into(),
+                login: "tester".into(),
+            },
+            issued: std::time::Instant::now() - age,
+        };
+        // While exchange cleanup is pending, source work is confined to the
+        // first half of the ticket so the reserve can cover the exchange
+        // worst case inside the same window.
+        assert!(source_budget_allows(&ticket(std::time::Duration::from_secs(44)), true));
+        assert!(!source_budget_allows(&ticket(std::time::Duration::from_secs(46)), true));
+        // Once the exchange half is complete there is nothing to reserve
+        // for: the same ages must no longer defer the only remaining work,
+        // while the cutoff still guarantees the source operation itself
+        // fits the ticket.
+        assert!(source_budget_allows(&ticket(std::time::Duration::from_secs(46)), false));
+        assert!(source_budget_allows(&ticket(std::time::Duration::from_secs(59)), false));
+        assert!(!source_budget_allows(&ticket(std::time::Duration::from_secs(61)), false));
+    }
 }

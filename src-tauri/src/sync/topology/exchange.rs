@@ -309,9 +309,13 @@ impl LocalWriter {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Audience {
+    /// Fail-closed default: a lane written before the audience binding
+    /// decodes as privately consented, which can never satisfy a public
+    /// handshake and heals on the owning side's next pass.
+    #[default]
     Private,
     ApprovedPublic,
 }
