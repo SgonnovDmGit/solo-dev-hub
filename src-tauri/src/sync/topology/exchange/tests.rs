@@ -85,7 +85,7 @@ fn attestation_for(audience: Audience) -> Revision {
     Revision::of(format!("fixture-visibility:{audience:?}").as_bytes())
 }
 
-struct Fixture {
+pub(super) struct Fixture {
     git: GitBinary,
     origin: [TempDir; 2],
     discovery: Discovery,
@@ -96,7 +96,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(audience: Audience) -> Self {
+    pub(super) fn new(audience: Audience) -> Self {
         let origin = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
         for remote in &origin {
             g(remote.path(), &["init", "--bare", "-b", "dev"]);
@@ -157,6 +157,18 @@ impl Fixture {
             &self.facts[i],
             &self.approvals[i],
             self.attestation.clone(),
+        )
+        .unwrap()
+        .fixture_urls(self.origin[0].path(), self.origin[1].path())
+    }
+
+    pub(super) fn revocation_storage(&self, deadline: Instant) -> ExchangeStorage<'_> {
+        ExchangeStorage::for_revocation(
+            &self.git,
+            &self.writers[0],
+            &self.approvals[0],
+            self.attestation.clone(),
+            deadline,
         )
         .unwrap()
         .fixture_urls(self.origin[0].path(), self.origin[1].path())
@@ -768,51 +780,24 @@ fn rejects_unbound_wrong_writer_and_over_budget_wire() {
 #[test]
 fn revocation_deadline_clamps_io_and_defers_under_pressure() {
     let x = Fixture::new(Audience::Private);
-    let full = ExchangeStorage::for_revocation(
-        &x.git,
-        &x.writers[0],
-        &x.approvals[0],
-        x.attestation.clone(),
-        std::time::Instant::now() + std::time::Duration::from_secs(3600),
-    )
-    .unwrap();
+    let full = x.revocation_storage(Instant::now() + std::time::Duration::from_secs(3600));
     assert!(!full.under_pressure());
-    assert_eq!(
-        full.io_budget(std::time::Duration::from_secs(20)),
-        std::time::Duration::from_secs(20)
-    );
+    let cap = std::time::Duration::from_secs(20);
+    let before = std::time::Instant::now();
+    let full_deadline = full.operation_deadline(cap);
+    assert!(full_deadline >= before + cap);
+    assert!(full_deadline <= std::time::Instant::now() + cap);
 
-    let nearly = ExchangeStorage::for_revocation(
-        &x.git,
-        &x.writers[0],
-        &x.approvals[0],
-        x.attestation.clone(),
-        std::time::Instant::now() + std::time::Duration::from_secs(5),
-    )
-    .unwrap();
+    let nearly_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let nearly = x.revocation_storage(nearly_deadline);
     assert!(nearly.under_pressure());
-    let clamped = nearly.io_budget(std::time::Duration::from_secs(20));
-    assert!(
-        clamped <= std::time::Duration::from_secs(5),
-        "budget must clamp to the remaining ticket: {clamped:?}"
-    );
-    assert!(clamped >= std::time::Duration::from_millis(250));
+    assert_eq!(nearly.operation_deadline(cap), nearly_deadline);
 
-    // An already expired ticket still leaves a token slice: the operation
-    // fails fast and the pass defers, rather than blocking the thread.
-    let expired = ExchangeStorage::for_revocation(
-        &x.git,
-        &x.writers[0],
-        &x.approvals[0],
-        x.attestation.clone(),
-        std::time::Instant::now() - std::time::Duration::from_secs(1),
-    )
-    .unwrap();
+    let elapsed = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    let expired = x.revocation_storage(elapsed);
     assert!(expired.under_pressure());
-    assert_eq!(
-        expired.io_budget(std::time::Duration::from_secs(20)),
-        std::time::Duration::from_millis(250)
-    );
+    assert_eq!(expired.operation_deadline(cap), elapsed);
+    assert!(matches!(expired.snapshot(), Err(Error::Read { .. })));
 }
 
 #[test]
@@ -1127,6 +1112,7 @@ fn revoke_before_first_acknowledgement_retires_the_consent() {
 #[test]
 fn pre_attestation_lanes_hold_then_heal_on_republish() {
     let x = Fixture::new(Audience::ApprovedPublic);
+    let name = ReqName::new("REQ-0x.md").unwrap();
     // Build the live handshake in memory: the sender offer and the
     // recipient acknowledgement answering exactly its consent.
     let sender = wire::apply(
@@ -1145,16 +1131,38 @@ fn pre_attestation_lanes_hold_then_heal_on_republish() {
         Action::Acknowledge,
     )
     .unwrap();
-    let attested = wire::progress(
+    let sender = wire::apply(
+        &x.approvals[0],
+        &x.attestation,
         Some(&sender),
         Some(&recipient),
+        Action::Send {
+            name: &name,
+            expected_active: None,
+            markdown: "existing request",
+            disclosure: Disclosure::ExplicitlyPublic,
+        },
+    )
+    .unwrap();
+    let attested = wire::progress(Some(&sender), Some(&recipient), &x.attestation, &name);
+    let request = attested.open.unwrap().request;
+    let recipient = wire::apply(
+        &x.approvals[1],
         &x.attestation,
-        &ReqName::new("REQ-0x.md").unwrap(),
-    );
-    assert!(attested.acknowledged, "{attested:?}");
+        Some(&recipient),
+        Some(&sender),
+        Action::Respond {
+            request: &request,
+            expected_response: None,
+            markdown: "existing response",
+            disclosure: Disclosure::ExplicitlyPublic,
+        },
+    )
+    .unwrap();
+    let existing_response = Revision::of(b"existing response");
 
     // Rewrite both lanes into the serialized round-5 shape: the exact same
-    /// consent UUIDs and offer binding, the legacy audience enum in place of
+    // consent UUIDs and offer binding, the legacy audience enum in place of
     // the attestation token.
     let legacy = |lane: &wire::Lane, inner: &str| {
         let mut files = lane.encode().unwrap();
@@ -1193,14 +1201,38 @@ fn pre_attestation_lanes_hold_then_heal_on_republish() {
     // complete: neither lane attests anything.
     let offer_consent = sender_legacy.active_consent().unwrap();
     assert!(recipient_legacy.acknowledges(offer_consent));
-    let held = wire::progress(
-        Some(&sender_legacy),
-        Some(&recipient_legacy),
-        &x.attestation,
-        &ReqName::new("REQ-0x.md").unwrap(),
-    );
-    assert!(!held.acknowledged, "{held:?}");
-    assert!(held.open.is_none(), "{held:?}");
+    let assert_held = |sender: &wire::Lane, recipient: &wire::Lane| {
+        let held = wire::progress(Some(sender), Some(recipient), &x.attestation, &name);
+        assert!(!held.acknowledged, "{held:?}");
+        assert!(held.open.is_none(), "{held:?}");
+        assert!(wire::apply(
+            &x.approvals[0],
+            &x.attestation,
+            Some(sender),
+            Some(recipient),
+            Action::Send {
+                name: &name,
+                expected_active: Some(&request.body),
+                markdown: "new request",
+                disclosure: Disclosure::ExplicitlyPublic,
+            },
+        )
+        .is_err());
+        assert!(wire::apply(
+            &x.approvals[1],
+            &x.attestation,
+            Some(recipient),
+            Some(sender),
+            Action::Respond {
+                request: &request,
+                expected_response: Some(&existing_response),
+                markdown: "new response",
+                disclosure: Disclosure::ExplicitlyPublic,
+            },
+        )
+        .is_err());
+    };
+    assert_held(&sender_legacy, &recipient_legacy);
 
     // One ordinary republish of each lane over its decoded legacy state
     // re-attests the current posture: no migration, no format bump.
@@ -1212,6 +1244,7 @@ fn pre_attestation_lanes_hold_then_heal_on_republish() {
         Action::Offer,
     )
     .unwrap();
+    assert_held(&sender_healed, &recipient_legacy);
     let recipient_healed = wire::apply(
         &x.approvals[1],
         &x.attestation,
@@ -1224,9 +1257,103 @@ fn pre_attestation_lanes_hold_then_heal_on_republish() {
         Some(&sender_healed),
         Some(&recipient_healed),
         &x.attestation,
-        &ReqName::new("REQ-0x.md").unwrap(),
+        &name,
     );
     assert!(healed.acknowledged, "{healed:?}");
+    let open = healed.open.unwrap();
+    assert_eq!(open.request, request);
+    assert_eq!(open.response.unwrap().revision, existing_response);
+}
+
+#[test]
+fn anchor_visibility_change_holds_delivery_until_both_grants_renew() {
+    let mut x = Fixture::new(Audience::Private);
+    let anchor = "owner/anchor";
+    for approval in &mut x.approvals {
+        approval.binding.anchor.pointer.anchor = anchor.into();
+    }
+    let mut audiences = BTreeMap::from([
+        (SENDER.into(), Visibility::Private),
+        (RECIPIENT.into(), Visibility::Private),
+        (anchor.into(), Visibility::Private),
+    ]);
+    let old = visibility_attestation(&audiences);
+    audiences.insert(anchor.into(), Visibility::Public);
+    let renewed = visibility_attestation(&audiences);
+    assert_ne!(old, renewed);
+
+    let name = ReqName::new("REQ-anchor.md").unwrap();
+    let [sender, recipient] = &x.approvals;
+    let offer = wire::apply(sender, &old, None, None, Action::Offer).unwrap();
+    let ack = wire::apply(recipient, &old, None, Some(&offer), Action::Acknowledge).unwrap();
+    let offer = wire::apply(
+        sender,
+        &old,
+        Some(&offer),
+        Some(&ack),
+        send(&name, None, "original request"),
+    )
+    .unwrap();
+    assert!(wire::progress(Some(&offer), Some(&ack), &old, &name).acknowledged);
+    assert!(!wire::progress(Some(&offer), Some(&ack), &renewed, &name).acknowledged);
+    assert!(wire::apply(sender, &renewed, Some(&offer), Some(&ack), Action::Offer).is_err());
+    assert!(wire::apply(
+        recipient,
+        &renewed,
+        Some(&ack),
+        Some(&offer),
+        Action::Acknowledge,
+    )
+    .is_err());
+
+    let ack = wire::apply(
+        recipient,
+        &old,
+        Some(&ack),
+        None,
+        Action::RevokeAcknowledgement,
+    )
+    .unwrap();
+    let mut renewed_recipient = recipient.clone();
+    renewed_recipient.consent = uuid::Uuid::new_v4();
+    let ack = wire::apply(
+        &renewed_recipient,
+        &renewed,
+        Some(&ack),
+        Some(&offer),
+        Action::Acknowledge,
+    )
+    .unwrap();
+    assert!(ack.acknowledges(sender.consent));
+    for posture in [&old, &renewed] {
+        let progress = wire::progress(Some(&offer), Some(&ack), posture, &name);
+        assert!(!progress.acknowledged);
+        assert!(progress.open.is_none());
+    }
+
+    let offer = wire::apply(sender, &old, Some(&offer), None, Action::WithdrawOffer).unwrap();
+    let mut renewed_sender = sender.clone();
+    renewed_sender.consent = uuid::Uuid::new_v4();
+    let offer = wire::apply(&renewed_sender, &renewed, Some(&offer), None, Action::Offer).unwrap();
+    assert!(!wire::progress(Some(&offer), Some(&ack), &renewed, &name).acknowledged);
+    let ack = wire::apply(
+        &renewed_recipient,
+        &renewed,
+        Some(&ack),
+        Some(&offer),
+        Action::Acknowledge,
+    )
+    .unwrap();
+    let offer = wire::apply(
+        &renewed_sender,
+        &renewed,
+        Some(&offer),
+        Some(&ack),
+        send(&name, None, "renewed request"),
+    )
+    .unwrap();
+    let progress = wire::progress(Some(&offer), Some(&ack), &renewed, &name);
+    assert_eq!(progress.open.unwrap().markdown, "renewed request");
 }
 
 /// The recipient-first renewal ordering: after both repositories flip

@@ -462,50 +462,83 @@ fn run_route(
         let (repo, writer) =
             registration::revocation_writer(db, git, &route, &facts, ticket.issued)?;
         let mut problems = Vec::new();
-        // One shared source observation per pass: both directions read the
-        // same owner ref, and a slow all-heads fetch must not be paid twice
-        // inside one authority window. Once both source components are done
-        // no fetch happens at all; exchange cleanup is independent of the
-        // outcome either way.
         let root = Path::new(repo.local_path.as_deref().unwrap());
-        let source_needed = [false, true]
-            .iter()
-            .any(|r| !row.installed.revocation_source_done[usize::from(*r)]);
-        let mut owner = if source_needed {
-            crate::sync::shared::req_lanes::OwnerRef::fetch(db, git, &repo, root)
-        } else {
-            Ok(None)
-        };
-        // Public source disclosure is fenced first in both directions,
-        // before the first exchange operation: it must not wait for the
-        // peer, the exchange ref or the other direction.
-        for reverse in [false, true] {
-            let i = usize::from(reverse);
-            let scope = shared_lane::Scope::new(&route, reverse);
-            if scope.is_public() && !row.installed.revocation_source_done[i] && source_budget_allows(&ticket, row.installed.revocation_exchange_done.iter().any(|done| !done)) {
-                match revoke_source_control(db, row, &route, &repo, reverse, &ticket, &mut owner) {
-                    Ok(()) => {
-                        row.installed.revocation_source_done[i] = true;
-                        if let Err(e) =
-                            save_authorized(db, row, &ticket.credentials, Some(&ticket), Some(root))
-                        {
-                            problems.push(e);
-                        }
+        let ticket_deadline = ticket.issued + FRESH;
+        let exchange_pending = route
+            .revocation_exchange_done
+            .into_iter()
+            .filter(|done| !done)
+            .count();
+        let key = route.key()?;
+        with_route(db, row, &ticket, root, || Ok(()))?;
+        let (order, exchange_reserve) = revocation_schedule(
+            &mut db.remote_req.2.lock().unwrap(),
+            &key,
+            exchange_pending,
+        );
+        let source_deadline = ticket_deadline - exchange_reserve;
+        // Observe the owner ref only while source work can use it, and
+        // share one observation across both directions. Fence public source
+        // controls before the first exchange operation.
+        if route.revocation_source_done.contains(&false) && Instant::now() < source_deadline {
+            let mut owner = crate::sync::shared::req_lanes::OwnerRef::fetch(
+                db,
+                git,
+                &repo,
+                root,
+                source_deadline,
+            );
+            for public in [true, false] {
+                for reverse in order {
+                    let i = usize::from(reverse);
+                    if row.installed.revocation_source_done[i]
+                        || shared_lane::Scope::new(&route, reverse).is_public() != public
+                        || Instant::now() >= source_deadline
+                    {
+                        continue;
                     }
-                    Err(e) => {
+                    let result = revoke_source_control(
+                        db,
+                        row,
+                        &route,
+                        &repo,
+                        reverse,
+                        &ticket,
+                        source_deadline,
+                        &mut owner,
+                    );
+                    if let Err(e) = result.and_then(|()| {
+                        row.installed.revocation_source_done[i] = true;
+                        save_authorized(db, row, &ticket.credentials, Some(&ticket), Some(root))
+                    }) {
                         let pair = route.link.route(reverse);
                         problems.push(format!("{} → {}: {e}", pair.sender, pair.recipient));
                     }
                 }
             }
         }
-        for reverse in [false, true] {
-            if let Err(e) =
-                run_direction_revoked(db, git, row, &route, &repo, &writer, reverse, &ticket, &mut owner)
-            {
-                let pair = route.link.route(reverse);
-                problems.push(format!("{} → {}: {e}", pair.sender, pair.recipient));
-            }
+        for_each_pending_exchange(
+            order,
+            row.installed.revocation_exchange_done,
+            ticket_deadline,
+            Instant::now,
+            |reverse, deadline| {
+                let result = withdraw_exchange_lane(
+                    db, git, row, &route, &writer, reverse, &ticket, root, deadline,
+                );
+                if let Err(e) = result.and_then(|()| {
+                    row.installed.revocation_exchange_done[usize::from(reverse)] = true;
+                    save_authorized(db, row, &ticket.credentials, Some(&ticket), Some(root))
+                }) {
+                    let pair = route.link.route(reverse);
+                    problems.push(format!("{} → {}: {e}", pair.sender, pair.recipient));
+                }
+            },
+        );
+        if row.installed.revocation_source_done == [true, true]
+            && row.installed.revocation_exchange_done == [true, true]
+        {
+            db.remote_req.2.lock().unwrap().remove(&key);
         }
         if !problems.is_empty() {
             return Err(problems.join("; "));
@@ -575,22 +608,51 @@ fn run_route(
     .into())
 }
 
-/// Revocation of one direction: deactivate the shared source control and
-/// withdraw exactly this approval's own consent on the writer's own exchange
-/// ref. No delivery, no peer dependence, no canonical or audience re-proof.
-/// The two components converge independently: a failure of one neither
-/// blocks nor reopens the other, and completion of each is recorded only
-/// after its remote confirmation.
-#[allow(clippy::too_many_arguments)]
-/// Source operations of a revoked route start only while this much of the
-/// fresh-evidence ticket is still unused. The remainder is the exchange
-/// cleanup's reserved dispatch opportunity: with the observation and push
-/// budgets bounded, a degraded network can at worst defer source work to
-/// the next pass, but can never again starve the exchange half of the
-/// withdrawal inside the same ticket. The public-control ordering is kept
-/// whenever the budget allows — the reserve only ever activates under
-/// degradation, where the alternative is neither half progressing at all.
-const SOURCE_RESERVE: std::time::Duration = std::time::Duration::from_secs(45);
+/// Leave one full snapshot-and-push opportunity for exchange cleanup,
+/// plus a dispatch window for the second exchange direction if pending.
+const EXCHANGE_RESERVE: Duration = Duration::from_secs(45);
+const NEXT_DIRECTION_RESERVE: Duration = Duration::from_secs(15);
+
+/// Alternate which component gets the larger time reserve. Over four
+/// passes each direction leads once with each reserve, so a slow source
+/// and both exchange directions each get a full attempt even when the
+/// other components keep timing out. Source controls still run first.
+fn revocation_schedule(
+    next_pass: &mut BTreeMap<String, u8>,
+    key: &str,
+    exchange_pending: usize,
+) -> ([bool; 2], Duration) {
+    let pass = next_pass.entry(key.to_owned()).or_default();
+    let reverse_first = matches!(*pass, 1 | 2);
+    let exchange_reserve = match (exchange_pending, *pass) {
+        (0, _) => Duration::ZERO,
+        (1, 0 | 2) => EXCHANGE_RESERVE,
+        (2, 0 | 2) => EXCHANGE_RESERVE + NEXT_DIRECTION_RESERVE,
+        (pending, _) => NEXT_DIRECTION_RESERVE * pending as u32,
+    };
+    *pass = (*pass + 1) % 4;
+    ([reverse_first, !reverse_first], exchange_reserve)
+}
+
+fn for_each_pending_exchange(
+    order: [bool; 2],
+    done: [bool; 2],
+    deadline: Instant,
+    now: impl Fn() -> Instant,
+    mut withdraw: impl FnMut(bool, Instant),
+) {
+    for (position, reverse) in order.into_iter().enumerate() {
+        let another_pending = position == 0 && !done[usize::from(!reverse)];
+        let direction_deadline = if another_pending {
+            deadline - NEXT_DIRECTION_RESERVE
+        } else {
+            deadline
+        };
+        if !done[usize::from(reverse)] && now() < direction_deadline {
+            withdraw(reverse, direction_deadline);
+        }
+    }
+}
 
 /// The operator-facing status of a revoked route. "revoked" is a
 /// completion claim: it is correct exactly when every withdrawal
@@ -608,77 +670,6 @@ fn revocation_status(source_done: &[bool; 2], exchange_done: &[bool; 2]) -> &'st
     }
 }
 
-/// Deadline scheduling by the actually pending components and the
-/// remaining ticket lifetime, not a flat cutoff. While exchange cleanup is
-/// still pending, source operations start only inside the first half of
-/// the ticket: the reserve covers the exchange worst case (the bounded
-/// 20-second snapshot fetch plus the bounded 25-second push), so a slow
-/// source path can defer work to the next pass but can never starve the
-/// exchange dispatch inside the same ticket. Once the exchange half is
-/// complete there is nothing left to reserve for: source work may start
-/// whenever its own worst case (15-second observation plus 25-second
-/// push) still fits — the flat reserve would otherwise strand the only
-/// remaining component behind a cutoff meant to protect something else.
-fn source_budget_allows(ticket: &Ticket, exchange_pending: bool) -> bool {
-    let elapsed = ticket.issued.elapsed();
-    if exchange_pending {
-        elapsed < SOURCE_RESERVE
-    } else {
-        elapsed < std::time::Duration::from_secs(60)
-    }
-}
-
-fn run_direction_revoked(
-    db: &AppDb,
-    git: &GitBinary,
-    row: &mut Row,
-    route: &Installed,
-    repo: &Repository,
-    writer: &exchange::LocalWriter,
-    reverse: bool,
-    ticket: &Ticket,
-    owner: &mut Result<Option<crate::sync::shared::req_lanes::OwnerRef<'_>>, String>,
-) -> Result<(), String> {
-    let i = usize::from(reverse);
-    let root = Path::new(repo.local_path.as_deref().unwrap());
-    with_route(db, row, ticket, root, || Ok(()))?;
-    let mut problems = Vec::new();
-    let scope = shared_lane::Scope::new(route, reverse);
-    // Public controls of both directions were already fenced before the
-    // first exchange operation; the private one is due here. Under budget
-    // pressure it defers to the next pass rather than starving the exchange
-    // withdrawal below; completion flags stay false and retry normally.
-    if !scope.is_public() && !row.installed.revocation_source_done[i] && source_budget_allows(ticket, row.installed.revocation_exchange_done.iter().any(|done| !done)) {
-        match revoke_source_control(db, row, route, repo, reverse, ticket, owner) {
-            Ok(()) => {
-                row.installed.revocation_source_done[i] = true;
-                if let Err(e) = save_authorized(db, row, &ticket.credentials, Some(ticket), Some(root))
-                {
-                    problems.push(e);
-                }
-            }
-            Err(e) => problems.push(e),
-        }
-    }
-    if !row.installed.revocation_exchange_done[i] {
-        match withdraw_exchange_lane(db, git, row, route, writer, reverse, ticket, root) {
-            Ok(()) => {
-                row.installed.revocation_exchange_done[i] = true;
-                if let Err(e) = save_authorized(db, row, &ticket.credentials, Some(ticket), Some(root))
-                {
-                    problems.push(e);
-                }
-            }
-            Err(e) => problems.push(e),
-        }
-    }
-    if problems.is_empty() {
-        Ok(())
-    } else {
-        Err(problems.join("; "))
-    }
-}
-
 /// Source withdrawal through the light owner authority: the DB-pinned
 /// trusted owner ref and the exact descriptor binding, with no chronology,
 /// branch, HEAD or participant document history in the way. `OwnerRef`
@@ -692,6 +683,7 @@ fn revoke_source_control(
     repo: &Repository,
     reverse: bool,
     ticket: &Ticket,
+    deadline: Instant,
     owner: &mut Result<Option<crate::sync::shared::req_lanes::OwnerRef<'_>>, String>,
 ) -> Result<(), String> {
     let root = Path::new(repo.local_path.as_deref().unwrap());
@@ -703,7 +695,12 @@ fn revoke_source_control(
         Err(e) => return Err(e.clone()),
     };
     let mut spawn = |cmd: &mut std::process::Command| {
-        with_route(db, row, ticket, root, || cmd.spawn().map_err(io_error))
+        with_route(db, row, ticket, root, || {
+            if Instant::now() >= deadline {
+                return Err("remote REQ source withdrawal deadline elapsed; retry".into());
+            }
+            cmd.spawn().map_err(io_error)
+        })
     };
     shared_lane::deactivate(&scope, route.withdrawn_generation, owner, repo, &mut spawn)
 }
@@ -721,14 +718,15 @@ fn withdraw_exchange_lane(
     reverse: bool,
     ticket: &Ticket,
     root: &Path,
+    deadline: Instant,
 ) -> Result<(), String> {
     let i = usize::from(reverse);
     let storage = ExchangeStorage::for_revocation(
         git,
         writer,
         &route.approvals[i],
-        registration::visibility_attestation(&route.audiences),
-        ticket.issued + FRESH,
+        exchange::visibility_attestation(&route.audiences),
+        deadline,
     )
         .map_err(exchange_error)?;
     #[cfg(test)]
@@ -759,12 +757,12 @@ fn withdraw_exchange_lane(
         // blind retirement still stops a still-active copy of the approval
         // from creating the first lane later, and commits to nothing but
         // the consent it retires.
-        publish_checked(db, row, ticket, root, None, |spawn| {
+        publish_checked(db, row, ticket, root, None, Some(deadline), |spawn| {
             session.publish_blind_retirement(spawn)
         })?;
         return Ok(());
     }
-    publish_checked(db, row, ticket, root, None, |spawn| {
+    publish_checked(db, row, ticket, root, None, Some(deadline), |spawn| {
         session.publish_at_spawn(
             if route.side(reverse) == Side::Recipient {
                 Action::RevokeAcknowledgement
@@ -820,7 +818,7 @@ fn run_direction(
         writer,
         evidence,
         &route.approvals[i],
-        registration::visibility_attestation(&route.audiences),
+        exchange::visibility_attestation(&route.audiences),
     )
         .map_err(exchange_error)?;
     #[cfg(test)]
@@ -871,7 +869,7 @@ fn run_direction(
         } else {
             Action::Acknowledge
         };
-        match publish_checked(db, row, ticket, root, None, |spawn| {
+        match publish_checked(db, row, ticket, root, None, None, |spawn| {
             session.publish_at_spawn(handshake, spawn)
         })? {
             exchange::Outcome::AlreadyCurrent => {
@@ -894,6 +892,18 @@ fn run_direction(
     {
         return Ok(true);
     }
+    let mut spawn = |cmd: &mut std::process::Command| {
+        with_route(db, row, ticket, root, || cmd.spawn().map_err(io_error))
+    };
+    let scope = if let Some(snap) = &shared {
+        session.ensure_remote_tips().map_err(exchange_error)?;
+        let Some(installed) = shared_lane::setup(&scope, snap, repo, &mut spawn)? else {
+            return Ok(false);
+        };
+        installed
+    } else {
+        scope
+    };
     let worktree = scope.worktree_fence(db, repo.id, root, |key, value| {
         with_authority(
             db,
@@ -907,30 +917,24 @@ fn run_direction(
         )
     })?;
     let source = if let Some(snap) = &shared {
-        session.ensure_remote_tips().map_err(exchange_error)?;
         let public = scope.is_public().then_some(shared_lane::PublicAuthor {
             db,
             auth: &ticket.credentials,
             repo_id: repo.id,
             account_id: route.account_id,
         });
-        let mut spawn = |cmd: &mut std::process::Command| {
-            with_route(db, row, ticket, root, || cmd.spawn().map_err(io_error))
-        };
-        if shared_lane::setup(&scope, snap, repo, &mut spawn)?
-            || shared_lane::sync_scope(
-                &scope,
-                snap,
-                &worktree,
-                public.as_ref(),
-                &mut spawn,
-                |next, path, bytes| {
-                    with_route(db, row, ticket, root, || {
-                        snap.adopt_draft(next, path, bytes)
-                    })
-                },
-            )?
-        {
+        if shared_lane::sync_scope(
+            &scope,
+            snap,
+            &worktree,
+            public.as_ref(),
+            &mut spawn,
+            |next, path, bytes| {
+                with_route(db, row, ticket, root, || {
+                    snap.adopt_draft(next, path, bytes)
+                })
+            },
+        )? {
             return Ok(false);
         }
         LaneSource::Shared(snap)
@@ -1002,7 +1006,7 @@ fn run_direction(
             if let LaneSource::Shared(snap) = &source {
                 snap.verify_pins()?;
             }
-            publish_checked(db, row, ticket, root, Some(&source), |spawn| {
+            publish_checked(db, row, ticket, root, Some(&source), None, |spawn| {
                 action.publish(session, public, spawn)
             })?;
             break;
@@ -1084,13 +1088,21 @@ fn publish_checked(
     ticket: &Ticket,
     root: &Path,
     source: Option<&LaneSource<'_>>,
+    deadline: Option<Instant>,
     publish: impl FnOnce(&mut git_sync::PushSpawn<'_>) -> Result<exchange::Outcome, exchange::Error>,
 ) -> Result<exchange::Outcome, String> {
     let mut spawned = 0;
     let outcome = publish(&mut |cmd| {
         #[cfg(test)]
         rendezvous(db, Boundary::Push);
-        let mut spawn = || with_route(db, row, ticket, root, || cmd.spawn().map_err(io_error));
+        let mut spawn = || {
+            with_route(db, row, ticket, root, || {
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    return Err("remote REQ exchange withdrawal deadline elapsed; retry".into());
+                }
+                cmd.spawn().map_err(io_error)
+            })
+        };
         let child = match source {
             Some(LaneSource::Local(source)) => source.with_clean_index(spawn),
             Some(LaneSource::Shared(snap)) => {
@@ -2061,26 +2073,92 @@ mod tests {
     }
 
     #[test]
-    fn source_budget_reserves_for_exchange_only_while_it_is_pending() {
-        let ticket = |age: std::time::Duration| Ticket {
-            request_id: uuid::Uuid::new_v4(),
-            credentials: Credentials {
-                epoch: "ready:test".into(),
-                login: "tester".into(),
+    fn slow_exchange_withdrawal_leaves_time_for_the_other_direction() {
+        let issued = Instant::now();
+        let deadline = issued + Duration::from_secs(90);
+        let mut next_pass = BTreeMap::new();
+        let (order, reserve) = revocation_schedule(&mut next_pass, "route-a", 2);
+        let source_deadline = deadline - reserve;
+        assert_eq!(source_deadline - issued, Duration::from_secs(30));
+        assert_eq!(revocation_schedule(&mut next_pass, "route-b", 1).1, EXCHANGE_RESERVE);
+        assert_eq!(revocation_schedule(&mut next_pass, "route-c", 0).1, Duration::ZERO);
+        let now = std::cell::Cell::new(source_deadline);
+        let mut attempts = Vec::new();
+        let mut done = [false; 2];
+        for_each_pending_exchange(
+            order,
+            done,
+            deadline,
+            || now.get(),
+            |reverse, cutoff| {
+                attempts.push(reverse);
+                if !reverse {
+                    assert_eq!(cutoff - now.get(), Duration::from_secs(45));
+                    // The first attempt exhausts its slice and remains pending.
+                    now.set(cutoff);
+                } else {
+                    assert_eq!(cutoff - now.get(), Duration::from_secs(15));
+                    done[usize::from(reverse)] = true;
+                }
             },
-            issued: std::time::Instant::now() - age,
-        };
-        // While exchange cleanup is pending, source work is confined to the
-        // first half of the ticket so the reserve can cover the exchange
-        // worst case inside the same window.
-        assert!(source_budget_allows(&ticket(std::time::Duration::from_secs(44)), true));
-        assert!(!source_budget_allows(&ticket(std::time::Duration::from_secs(46)), true));
-        // Once the exchange half is complete there is nothing to reserve
-        // for: the same ages must no longer defer the only remaining work,
-        // while the cutoff still guarantees the source operation itself
-        // fits the ticket.
-        assert!(source_budget_allows(&ticket(std::time::Duration::from_secs(46)), false));
-        assert!(source_budget_allows(&ticket(std::time::Duration::from_secs(59)), false));
-        assert!(!source_budget_allows(&ticket(std::time::Duration::from_secs(61)), false));
+        );
+        assert_eq!(attempts, [false, true]);
+        assert_eq!(done, [false, true]);
+
+        let (retry_order, _) = revocation_schedule(&mut next_pass, "route-a", 1);
+        assert_eq!(retry_order, [true, false]);
+        now.set(deadline);
+        let renewed_deadline = deadline + Duration::from_secs(90);
+        for_each_pending_exchange(
+            retry_order,
+            done,
+            renewed_deadline,
+            || now.get(),
+            |reverse, cutoff| {
+                assert_eq!(cutoff, renewed_deadline);
+                attempts.push(reverse);
+                done[usize::from(reverse)] = true;
+            },
+        );
+        assert_eq!(attempts, [false, true, false]);
+        assert_eq!(done, [true, true]);
     }
+
+    #[test]
+    fn revocation_retries_give_slow_source_and_each_exchange_direction_a_full_attempt() {
+        let mut next_pass = BTreeMap::new();
+        let start = Instant::now();
+        let lifetime = Duration::from_secs(90);
+        let required_source_time = Duration::from_secs(55);
+        let mut source_completed_on = None;
+        let mut full_exchange_attempts = Vec::new();
+        for attempt in 0..4 {
+            let issued = start + lifetime * attempt;
+            let deadline = issued + lifetime;
+            let (order, exchange_reserve) = revocation_schedule(&mut next_pass, "route", 2);
+            let source_deadline = deadline - exchange_reserve;
+            if source_completed_on.is_none() && issued + required_source_time < source_deadline {
+                source_completed_on = Some(attempt);
+            }
+            // Both exchanges are still pending. Even if the source uses its
+            // entire reservation, each exchange gets a full slot in turn.
+            let now = std::cell::Cell::new(source_deadline);
+            for_each_pending_exchange(
+                order,
+                [false; 2],
+                deadline,
+                || now.get(),
+                |reverse, cutoff| {
+                    if cutoff - now.get() >= EXCHANGE_RESERVE {
+                        full_exchange_attempts.push((attempt, reverse));
+                    }
+                    now.set(cutoff);
+                },
+            );
+        }
+        assert_eq!(source_completed_on, Some(1));
+        assert_eq!(full_exchange_attempts, [(0, false), (2, true)]);
+        assert_eq!(revocation_schedule(&mut next_pass, "route", 2).0, [false, true]);
+    }
+
 }

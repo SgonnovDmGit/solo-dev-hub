@@ -5,6 +5,7 @@ use std::{
     io::Write,
     path::PathBuf,
     sync::Mutex,
+    time::{Duration, Instant},
 };
 use tempfile::TempDir;
 
@@ -19,6 +20,8 @@ const MAX_ROUTES: usize = 512;
 /// the ref past its own structural validation.
 const MAX_BLIND: usize = 1024;
 const MAX_LANE_BYTES: u64 = 4 * 1024 * 1024;
+const BLIND_MARKER: &[u8] = b"retired\n";
+const HISTORY_TIMEOUT: Duration = Duration::from_secs(20);
 const AUTHOR: &str = "Solo Dev Hub";
 const EMAIL: &str = "noreply@solodevhub.app";
 
@@ -37,7 +40,10 @@ impl Continuity {
             repo: repo.to_owned(),
             detail,
         };
-        let mut caches = self.0.lock().unwrap();
+        let mut caches = match storage.authz {
+            Authz::Revocation => self.0.try_lock().map_err(|_| Error::HistoryPending)?,
+            Authz::Consent { .. } => self.0.lock().unwrap(),
+        };
         if !caches.contains_key(&id) {
             let cache = tempfile::tempdir()
                 .map_err(|_| read_error("cannot open an isolated REQ history cache".into()))?;
@@ -69,8 +75,14 @@ impl Continuity {
             }
             // --deepen against an empty/full store can fetch full history.
             // Establish a shallow boundary for this freshly observed head.
-            let observed =
-                git_sync::fetch_structural_tip_within(git, root, &url, BRANCH, storage.io_budget(std::time::Duration::from_secs(20))).map_err(read_error)?;
+            let observed = git_sync::fetch_structural_tip_until(
+                git,
+                root,
+                &url,
+                BRANCH,
+                storage.history_deadline(),
+            )
+            .map_err(read_error)?;
             if observed != tip {
                 return Err(Error::RefMoved);
             }
@@ -81,8 +93,17 @@ impl Continuity {
                 return Err(rewound);
             }
         }
-        let observed =
-            git_sync::deepen_structural_tip_within(git, root, &url, BRANCH, storage.io_budget(std::time::Duration::from_secs(20))).map_err(read_error)?;
+        if storage.under_pressure() {
+            return Err(Error::HistoryPending);
+        }
+        let observed = git_sync::deepen_structural_tip_until(
+            git,
+            root,
+            &url,
+            BRANCH,
+            storage.history_deadline(),
+        )
+        .map_err(read_error)?;
         if observed != tip {
             return Err(Error::RefMoved);
         }
@@ -123,14 +144,8 @@ pub struct ExchangeStorage<'a> {
     /// equality. The wire handshake is valid only while both lanes attest
     /// this exact token.
     attestation: Revision,
-    /// Hard deadline for every network operation of a revocation session:
-    /// the end of the fresh-evidence ticket the withdrawal authority lives
-    /// in. Each fetch, deepen and push is clamped to the time actually
-    /// remaining, so a slow first direction or a slow continuity proof can
-    /// at worst defer itself — never consume the other direction's dispatch
-    /// opportunity. Consent sessions carry no deadline: their scheduling is
-    /// not ticket-bound.
-    deadline: Option<std::time::Instant>,
+    /// Absolute deadline for the scheduled revocation direction.
+    deadline: Option<Instant>,
     authz: Authz<'a>,
     fetch_timeout: std::time::Duration,
     #[cfg(test)]
@@ -189,33 +204,43 @@ impl<'a> ExchangeStorage<'a> {
         })
     }
 
-    /// The network budget for one operation: the operation's own cap
-    /// clamped to the time actually remaining before the deadline. An
-    /// already expired deadline leaves a token slice — the operation fails
-    /// fast and the pass defers to the next ticket instead of blocking.
-    pub(crate) fn io_budget(&self, cap: std::time::Duration) -> std::time::Duration {
-        match self.deadline {
-            None => cap,
-            Some(deadline) => cap.min(
-                deadline
-                    .checked_duration_since(std::time::Instant::now())
-                    .unwrap_or(std::time::Duration::from_millis(250))
-                    .max(std::time::Duration::from_millis(250)),
-            ),
-        }
+    /// Preserve the cap of each operation inside the direction's deadline.
+    pub(crate) fn operation_deadline(&self, cap: Duration) -> Instant {
+        let cap_deadline = Instant::now() + cap;
+        self.deadline
+            .map_or(cap_deadline, |deadline| deadline.min(cap_deadline))
     }
 
-    /// True when the remaining ticket cannot cover even one bounded
-    /// network round trip: optional history work must defer to the next
-    /// pass rather than consume the dispatch opportunity of the other
-    /// withdrawal component.
-    pub(crate) fn under_pressure(&self) -> bool {
-        self.deadline.is_some_and(|deadline| {
-            deadline
-                .checked_duration_since(std::time::Instant::now())
-                .unwrap_or_default()
-                < std::time::Duration::from_secs(10)
+    fn history_deadline(&self) -> Instant {
+        let cap = Instant::now() + HISTORY_TIMEOUT;
+        self.deadline.map_or(cap, |deadline| {
+            cap.min(
+                deadline
+                    .checked_sub(git_sync::REVOCATION_PUSH_TIMEOUT)
+                    .unwrap_or(deadline),
+            )
         })
+    }
+
+    pub(crate) fn under_pressure(&self) -> bool {
+        self.history_deadline()
+            .saturating_duration_since(Instant::now())
+            < Duration::from_secs(10)
+    }
+
+    fn fetch_tip(
+        &self,
+        root: &Path,
+        url: &str,
+        cap: Duration,
+    ) -> std::result::Result<String, String> {
+        git_sync::fetch_structural_tip_until(
+            self.git,
+            root,
+            url,
+            BRANCH,
+            self.operation_deadline(cap),
+        )
     }
 
     #[cfg(test)]
@@ -306,8 +331,7 @@ impl<'a> ExchangeStorage<'a> {
             .map_err(|_| read_error("cannot open an isolated bare cache".into()))?;
         let root = bare.path();
         command(self.git, root, &["init", "--bare", "--template="]).map_err(read_error)?;
-        let fetch_budget = self.io_budget(self.fetch_timeout);
-        let tip = match git_sync::fetch_structural_tip_within(self.git, root, &self.url(side), BRANCH, fetch_budget) {
+        let tip = match self.fetch_tip(root, &self.url(side), self.fetch_timeout) {
             Ok(tip) => Some(tip),
             // The exposed structural adapter renders NetError as
             // "<kind>: <operation>: <stderr>". Never treat GitHub's
@@ -415,22 +439,16 @@ impl<'a> ExchangeStorage<'a> {
             }
             at_spawn(cmd)
         };
-        // Consent delivery keeps the generic network timeout — no ticket
-        // bounds it. The withdrawal authority is ticket-bound, so its push
-        // is capped like every other revocation operation and then clamped
-        // to the time actually remaining.
-        let push_cap = match self.authz {
-            Authz::Revocation => git_sync::REVOCATION_PUSH_TIMEOUT,
-            Authz::Consent { .. } => git_sync::NET_TIMEOUT,
-        };
-        let push_budget = self.io_budget(push_cap);
-        let outcome = git_sync::push_refs_checked_at_spawn_within(
+        let deadline = self
+            .deadline
+            .map(|d| d.min(Instant::now() + git_sync::REVOCATION_PUSH_TIMEOUT));
+        let outcome = git_sync::push_refs_checked_at_spawn_until(
             self.git,
             cache,
             &remote,
             &[(next, BRANCH, expected)],
             &mut recheck_then_spawn,
-            push_budget,
+            deadline,
         );
         if let Some(e) = peer_error {
             return Err(e);
@@ -677,8 +695,7 @@ impl Session<'_, '_> {
             repo: writer.clone(),
             detail,
         };
-        let sha = write_blob(git, bare, b"retired
-").map_err(write_error)?;
+        let sha = write_blob(git, bare, BLIND_MARKER).map_err(write_error)?;
         let change = FileChange {
             rel_path: PathBuf::from(blind_path(self.storage.approval.consent)),
             content: Some(FileContent::Blob {
@@ -1111,9 +1128,8 @@ fn validate_blind_tree(
     // by every later writer. The canonical blob id is computed locally in
     // this repository's own object format — one hash-object call, no blob
     // download — and every entry must be exactly that object.
-    let canonical = git_sync::hash_object_compute_raw(git, bare, b"retired
-")
-    .map_err(|_| "cannot derive the canonical REQ blind marker".to_string())?;
+    let canonical = git_sync::hash_object_compute_raw(git, bare, BLIND_MARKER)
+        .map_err(|_| "cannot derive the canonical REQ blind marker".to_string())?;
     for entry in entries {
         let hex32 = entry.name.len() == 32
             && entry.name.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
@@ -1148,9 +1164,50 @@ fn blind_retired(
     let bytes = git_sync::blob_capped(git, bare, oid, 4096)?;
     // The marker is not a free-form note: excess or misleading content has
     // no place in a namespace whose purpose is zero disclosure.
-    if bytes != b"retired
-" {
+    if bytes != BLIND_MARKER {
         return Err("invalid REQ blind retirement content".into());
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revocation_defers_when_the_history_cache_is_busy() {
+        let fixture = super::super::tests::Fixture::new(Audience::Private);
+        let storage = fixture.revocation_storage(Instant::now() + Duration::from_secs(90));
+        let continuity = Continuity::default();
+        let _busy = continuity.0.lock().unwrap();
+        let result = continuity.prove(&storage, Side::Sender, &"0".repeat(40), &"1".repeat(40));
+        assert_eq!(result, Err(Error::HistoryPending));
+    }
+
+    #[test]
+    fn canonical_blind_oid_ignores_path_filters() {
+        let git = GitBinary(PathBuf::from("git"));
+        let temp = tempfile::tempdir().unwrap();
+        let bare = temp.path();
+        command(&git, bare, &["init", "--bare", "--template="]).unwrap();
+        let attrs = bare.join("blind.attributes");
+        std::fs::write(&attrs, b"* working-tree-encoding=UTF-16\n").unwrap();
+        command(
+            &git,
+            bare,
+            &["config", "core.attributesFile", attrs.to_str().unwrap()],
+        )
+        .unwrap();
+        let path = blind_path(uuid::Uuid::new_v4());
+        assert!(git_sync::hash_object_write(&git, bare, path, BLIND_MARKER).is_err());
+        let oid = write_blob(&git, bare, BLIND_MARKER).unwrap();
+        assert_eq!(
+            git_sync::hash_object_compute_raw(&git, bare, BLIND_MARKER).unwrap(),
+            oid
+        );
+        assert_eq!(
+            git_sync::blob_capped(&git, bare, &oid, 64).unwrap(),
+            BLIND_MARKER
+        );
+    }
 }

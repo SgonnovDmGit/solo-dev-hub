@@ -847,7 +847,7 @@ mod scheduling_tests {
         let repo = db
             .upsert_repository("owner/foreign", None, None, None, None, None)
             .unwrap();
-        let id = repo.id;
+        let id = db.bump_repo_id(repo.id);
         let bind = |root: &Path| rebind_local_path(&db, id, root.to_str()).unwrap();
         bind(checkout.path());
         let git = gb();

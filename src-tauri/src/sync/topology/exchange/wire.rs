@@ -371,33 +371,31 @@ impl Lane {
     /// The handshake compares the two sides and the local approval: only
     /// present, mutually equal and locally current attestations mean both
     /// operators consented under the same visibility posture.
-    pub(super) fn attestation(&self) -> Option<Revision> {
+    fn attestation(&self) -> Option<&Revision> {
         match &self.wire {
-            Wire::Sender { offer, .. } => offer.attestation.clone(),
+            Wire::Sender { offer, .. } => offer.attestation.as_ref(),
             Wire::Recipient {
                 acknowledgement, ..
-            } => acknowledgement.attestation.clone(),
+            } => acknowledgement.attestation.as_ref(),
         }
     }
 
-    /// Handshake validity of a pair of attestations as seen by the
-    /// evaluating writer: both present, equal to each other, and equal to
-    /// the writer's own currently approved posture. Anything less —
-    /// a pre-attestation legacy lane, one side not yet republished after
-    /// a visibility drift, or a posture the local approval never
-    /// consented to — fails closed.
-    pub(super) fn attestations_match(
+    /// Delivery requires an acknowledgement of the exact live offer and
+    /// both writers attesting the evaluating writer's current posture.
+    fn handshake_current(
         sender: Option<&Lane>,
         recipient: Option<&Lane>,
         local: &Revision,
     ) -> bool {
-        let (Some(s), Some(r)) = (sender, recipient) else {
+        let (Some(sender), Some(recipient)) = (sender, recipient) else {
             return false;
         };
-        match (s.attestation(), r.attestation()) {
-            (Some(sw), Some(rw)) => sw == rw && sw == *local,
-            _ => false,
-        }
+        sender.active_offer()
+            && sender
+                .active_consent()
+                .is_some_and(|consent| recipient.acknowledges(consent))
+            && sender.attestation() == Some(local)
+            && recipient.attestation() == Some(local)
     }
 
     pub(super) fn active_consent(&self) -> Option<uuid::Uuid> {
@@ -421,10 +419,7 @@ impl Lane {
     }
 
     /// Whether this lane's live acknowledgement answers exactly the standing
-    /// offer consent. The audience the recipient approved is bound
-    /// transitively: after a visibility change both sides must renew, the
-    /// renewed offer carries a fresh consent, and no earlier
-    /// acknowledgement can satisfy it.
+    /// offer consent. A renewed sender grant requires a new acknowledgement.
     pub(super) fn acknowledges(&self, offer: uuid::Uuid) -> bool {
         !offer.is_nil()
             && matches!(&self.wire, Wire::Recipient { acknowledgement, .. }
@@ -468,12 +463,7 @@ pub(super) fn progress(
     attestation: &Revision,
     name: &ReqName,
 ) -> Progress {
-    let offer_consent = sender
-        .filter(|lane| lane.active_offer())
-        .and_then(Lane::active_consent);
-    let acknowledged = offer_consent
-        .is_some_and(|consent| recipient.is_some_and(|lane| lane.acknowledges(consent)))
-        && Lane::attestations_match(sender, recipient, attestation);
+    let acknowledged = Lane::handshake_current(sender, recipient, attestation);
     let Some((sender, sent)) = sender.and_then(|lane| Some((lane, lane.sent(name)?))) else {
         return Progress {
             acknowledged,
@@ -554,6 +544,7 @@ pub(super) fn apply(
                     "REQ route already has a different active sender consent",
                 ));
             }
+            preserve_attestation(offer.consent, &offer.attestation, approval, attestation)?;
             offer.consent = approval.consent;
             offer.attestation = Some(attestation.clone());
             offer.legacy_audience = None;
@@ -630,6 +621,12 @@ pub(super) fn apply(
                     "REQ route already has a different active recipient consent",
                 ));
             }
+            preserve_attestation(
+                acknowledgement.consent,
+                &acknowledgement.attestation,
+                approval,
+                attestation,
+            )?;
             acknowledgement.consent = approval.consent;
             acknowledgement.attestation = Some(attestation.clone());
             acknowledgement.legacy_audience = None;
@@ -686,16 +683,13 @@ pub(super) fn apply(
         Side::Sender => (own, peer),
         Side::Recipient => (peer, own),
     };
-    let gate_offer = sender
-        .filter(|lane| lane.active_offer())
-        .and_then(Lane::active_consent);
-    if gate_offer.is_none()
-        || !gate_offer.is_some_and(|consent| recipient.is_some_and(|lane| lane.acknowledges(consent)))
-        || !Lane::attestations_match(sender, recipient, attestation)
+    if !Lane::handshake_current(sender, recipient, attestation)
         || (side == Side::Recipient && !recipient.is_some_and(|r| r.approved_recipient(approval)))
         || (side == Side::Sender && !sender.is_some_and(|r| r.approved_sender(approval)))
     {
-        return Err(Error::Invalid("REQ route acknowledgement was revoked"));
+        return Err(Error::Invalid(
+            "REQ route awaits a current offer and acknowledgement",
+        ));
     }
     match (&mut next.wire, action) {
         (
@@ -841,6 +835,23 @@ fn permit_markdown(approval: &Approval, markdown: &str, disclosure: Disclosure) 
         ));
     }
     markdown_len(markdown.len())
+}
+
+/// A live grant can attest once when upgrading a legacy lane. Changing an
+/// established posture requires a renewed grant and the withdrawal that scrubs
+/// any Markdown published under the prior grant.
+fn preserve_attestation(
+    consent: uuid::Uuid,
+    previous: &Option<Revision>,
+    approval: &Approval,
+    next: &Revision,
+) -> Result<()> {
+    if consent == approval.consent && previous.as_ref().is_some_and(|prior| prior != next) {
+        return Err(Error::Invalid(
+            "REQ visibility attestation changed; withdraw and renew consent",
+        ));
+    }
+    Ok(())
 }
 
 fn markdown_len(len: usize) -> Result<()> {

@@ -2,11 +2,45 @@
 //! the whole lane directory nor its control descriptors are normal add scopes.
 use super::*;
 use crate::sync::edit_clocks::{ClockEntry, ClockLedger, FILE_KEY};
+use sha2::{Digest, Sha256};
 
 pub(in crate::sync) const CONTROL: &str = ".sdh/remote-req";
+const RETIREMENTS: &str = ".sdh/remote-req-retirements";
 pub(in crate::sync) const DOCS: &str = "docs/remote-req";
 pub(super) const SUBJECT: &str = "chore(sdh-sync): publish remote req lane";
 const CONSENT_TRAILER: &str = "SDH-REQ-Consent: ";
+
+pub(in crate::sync) fn retirement_path(generation: uuid::Uuid, sender: bool) -> String {
+    // Both directions share a generation. Domain separation keeps an
+    // unpublished retirement from fencing the other control path.
+    let direction = if sender { "sender" } else { "recipient" };
+    let key = Sha256::digest(format!(
+        "sdh remote req retirement v1 {direction} {generation}"
+    ));
+    format!("{RETIREMENTS}/{key:x}.json")
+}
+
+fn is_protocol_path(path: &str, directory: &str) -> bool {
+    path.strip_prefix(directory)
+        .and_then(|tail| tail.strip_prefix('/'))
+        .and_then(|file| file.strip_suffix(".json"))
+        .is_some_and(|key| {
+            key.len() == 64
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+}
+
+pub(in crate::sync) fn control_content(
+    git: &GitBinary,
+    root: &Path,
+    bytes: Vec<u8>,
+) -> Result<FileContent, String> {
+    // Control bytes are protocol data. Store them as a blob before
+    // committing so path-specific Git clean filters cannot transform them.
+    edit_history::committed_bytes(git, root, bytes, "100644")
+}
 
 pub(super) fn in_docs(path: &str) -> bool {
     path.starts_with("docs/remote-req/")
@@ -593,17 +627,7 @@ impl<'a> Snapshot<'a> {
             })
             .collect::<Result<_, _>>()?;
         match scope.as_slice() {
-            [] if self.is_owner()
-                && paths.len() == 1
-                && paths[0]
-                    .strip_prefix(".sdh/remote-req/")
-                    .and_then(|file| file.strip_suffix(".json"))
-                    .is_some_and(|key| {
-                        key.len() == 64
-                            && key
-                                .bytes()
-                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                    }) => {}
+            [] if self.is_owner() && paths.len() == 1 && is_protocol_path(paths[0], CONTROL) => {}
             [path] if historical_delta(path, &paths) => self.unstaged(path)?,
             _ => {
                 return Err(
@@ -748,6 +772,7 @@ pub(in crate::sync) struct OwnerRef<'a> {
     slug: String,
     dev: String,
     tip: String,
+    deadline: std::time::Instant,
 }
 
 impl<'a> OwnerRef<'a> {
@@ -761,6 +786,7 @@ impl<'a> OwnerRef<'a> {
         git: &'a GitBinary,
         repo: &Repository,
         root: &'a Path,
+        deadline: std::time::Instant,
     ) -> Result<Option<Self>, String> {
         let slug = repo
             .github_name
@@ -831,13 +857,16 @@ impl<'a> OwnerRef<'a> {
         // as a never-published one. Then exactly the one branch is fetched,
         // so the pass does not spend its authority window on unrelated
         // refs.
-        if git_sync::ls_remote_branch(git, root, "origin", &dev)
+        let observation_deadline =
+            || deadline.min(std::time::Instant::now() + git_sync::REVOCATION_OBSERVE_TIMEOUT);
+        if git_sync::ls_remote_branch_until(git, root, "origin", &dev, observation_deadline())
             .map_err(|e| e.to_string())?
             .is_none()
         {
             return Ok(None);
         }
-        git_sync::fetch_one_head(git, root, "origin", &dev).map_err(|e| e.to_string())?;
+        git_sync::fetch_one_head_until(git, root, "origin", &dev, observation_deadline())
+            .map_err(|e| e.to_string())?;
         let Some(tip) = git_sync::rev_parse(git, root, &remote_ref(&dev))? else {
             return Err(
                 "remote REQ owner branch advertised but missing after fetch; retry".into(),
@@ -849,6 +878,7 @@ impl<'a> OwnerRef<'a> {
             slug,
             dev,
             tip,
+            deadline,
         }))
     }
 
@@ -870,6 +900,7 @@ impl<'a> OwnerRef<'a> {
             slug: slug.into(),
             dev: dev.into(),
             tip: tip.into(),
+            deadline: std::time::Instant::now() + git_sync::NET_TIMEOUT,
         }
     }
 
@@ -898,8 +929,7 @@ impl<'a> OwnerRef<'a> {
         Ok(())
     }
 
-    /// Exact bytes of one file at the pinned owner tip. `Ok(None)` when
-    /// absent: withdrawal is satisfied for that control.
+    /// Exact bytes of one file at the pinned owner tip, or `Ok(None)` when absent.
     pub fn read_blob(&self, path: &str, cap: u64) -> Result<Option<Vec<u8>>, String> {
         self.check_tree_parents(path)?;
         let output = git_bytes(
@@ -929,8 +959,8 @@ impl<'a> OwnerRef<'a> {
         git_sync::blob_capped(self.git, self.root, oid, cap).map(Some)
     }
 
-    /// Commit the replacement descriptor onto the pinned owner tip and push
-    /// it, leased on that tip. Origin authority and the unmoved owner ref
+    /// Commit the replacement control or retirement marker onto the pinned
+    /// owner tip and push it, leased on that tip. Origin authority and the unmoved owner ref
     /// are re-verified inside the spawn fence, after which the checked push
     /// result is the remote confirmation required for completion.
     pub fn publish_control(
@@ -939,19 +969,15 @@ impl<'a> OwnerRef<'a> {
         bytes: Vec<u8>,
         spawn: &mut git_sync::PushSpawn<'_>,
     ) -> Result<(), String> {
-        if !path
-            .strip_prefix(".sdh/remote-req/")
-            .and_then(|file| file.strip_suffix(".json"))
-            .is_some_and(|key| {
-                key.len() == 64 && key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            })
-        {
-            return Err("attempted revocation publication outside the remote REQ control scope".into());
+        if !is_protocol_path(path, CONTROL) && !is_protocol_path(path, RETIREMENTS) {
+            return Err(
+                "attempted revocation publication outside the remote REQ control scope".into(),
+            );
         }
         self.check_tree_parents(path)?;
         let change = crate::git_sync::FileChange {
             rel_path: path.into(),
-            content: Some(crate::git_sync::FileContent::Bytes(bytes)),
+            content: Some(control_content(self.git, self.root, bytes)?),
         };
         let Some(next) = git_sync::commit_files_onto_rev(
             self.git,
@@ -972,7 +998,10 @@ revoke remote req consent"),
         let slug = self.slug.clone();
         let git = self.git;
         let root = self.root;
-        let result = git_sync::push_refs_checked_at_spawn_within(
+        let deadline = self
+            .deadline
+            .min(std::time::Instant::now() + git_sync::REVOCATION_PUSH_TIMEOUT);
+        let result = git_sync::push_refs_checked_at_spawn_until(
             self.git,
             self.root,
             REMOTE,
@@ -982,9 +1011,12 @@ revoke remote req consent"),
                 if git_sync::rev_parse(git, root, &remote_ref(&dev))?.as_deref() != Some(tip.as_str()) {
                     return Err("remote REQ owner authority moved during withdrawal; retry".into());
                 }
+                if std::time::Instant::now() >= deadline {
+                    return Err("remote REQ source withdrawal deadline elapsed; retry".into());
+                }
                 spawn(command)
             },
-            crate::git_sync::REVOCATION_PUSH_TIMEOUT,
+            Some(deadline),
         )
         .map_err(|(sent, err)| {
             if sent {

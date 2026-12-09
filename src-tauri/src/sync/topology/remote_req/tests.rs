@@ -198,6 +198,7 @@ fn exchange_fixture_with_visibility(visibility: Visibility) -> ExchangeFixture {
     g(a.work.path(), &["commit", "-m", "fixture enrollment only"]);
     a.push_dev();
     b.push_dev();
+    g(a.work.path(), &["remote", "add", "fixture-writer", a.bare.path().to_str().unwrap()]);
     let tip = g(a.bare.path(), &["rev-parse", "dev"]);
     let maintain = |parent: &AppDb| {
         topology::maintain_owner(
@@ -222,10 +223,10 @@ fn exchange_fixture_with_visibility(visibility: Visibility) -> ExchangeFixture {
                 let pushed = git_sync::push_refs_checked(
                     &git(),
                     a.work.path(),
-                    a.bare.path().to_str().unwrap(),
+                    "fixture-writer",
                     &[(&next, "dev", Some(&tip))],
                 )
-                .map_err(|_| "fixture checked topology push failed")?;
+                .map_err(|err| err.to_string())?;
                 if pushed != vec![("dev".into(), git_sync::PushOutcome::Pushed)] {
                     return Err("expected a checked advance of the fixture anchor".into());
                 }
@@ -1539,22 +1540,22 @@ fn enrolled_third_checkout(visibility: Visibility) {
         absent(b.bare.path(), &b_refs, "reply edited during review");
         approve_draft(&helper, h, reverse_name, MICROSERVICE);
         let parent_route = list(&parent, p).unwrap().remove(0);
+        let control_path = format!(
+            "dev:.sdh/remote-req/{}.json",
+            a_in.rsplit('/').next().unwrap()
+        );
+        let read_control = || -> serde_json::Value {
+            serde_json::from_str(&g(a.bare.path(), &["show", &control_path])).unwrap()
+        };
+        let live = read_control();
+        assert_eq!(live["active"], true);
+        let generation: Uuid = serde_json::from_value(live["consent"].clone()).unwrap();
         set_revoked(&parent, p, &parent_route.id).unwrap();
         run(&parent, p);
         assert_eq!(list(&parent, p).unwrap()[0].status, "revoked");
-        let revoked = g(
-            a.bare.path(),
-            &[
-                "show",
-                &format!(
-                    "dev:.sdh/remote-req/{}.json",
-                    a_in.rsplit('/').next().unwrap()
-                ),
-            ],
-        );
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&revoked).unwrap()["active"],
-            false
+            read_control(),
+            serde_json::json!({"format": 1, "retired": [generation]})
         );
         run(&helper, h);
         absent(a.bare.path(), &a_refs, "reply edited during review");

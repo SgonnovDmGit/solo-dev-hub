@@ -9,7 +9,7 @@ use super::{
 use crate::{db::AppDb, git_ops, git_ops::GitBinary, git_sync};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{fmt, path::Path, time::Instant};
+use std::{collections::BTreeMap, fmt, path::Path, time::Instant};
 
 mod storage;
 mod wire;
@@ -320,9 +320,6 @@ impl LocalWriter {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Audience {
-    /// Fail-closed default: a lane written before the audience binding
-    /// decodes as privately consented, which can never satisfy a public
-    /// handshake and heals on the owning side's next pass.
     #[default]
     Private,
     ApprovedPublic,
@@ -566,6 +563,13 @@ impl From<ReqName> for String {
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Revision(String);
+
+/// Digest of the full reviewed repository visibility map, ordered by repository
+/// name so both writers derive the same value from the same posture.
+pub(super) fn visibility_attestation(audiences: &BTreeMap<String, Visibility>) -> Revision {
+    let canonical = serde_json::to_vec(audiences).expect("visibility map is JSON-serializable");
+    Revision::of(&canonical)
+}
 
 impl Revision {
     pub fn of(bytes: &[u8]) -> Self {

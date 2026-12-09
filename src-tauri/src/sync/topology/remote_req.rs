@@ -513,7 +513,11 @@ pub(crate) fn assigned(db: &AppDb, sender: &Repository, recipient: &Repository) 
 }
 
 #[derive(Default)]
-pub(crate) struct Runtime(Mutex<BTreeMap<String, Probe>>, Continuity);
+pub(crate) struct Runtime(
+    Mutex<BTreeMap<String, Probe>>,
+    Continuity,
+    Mutex<BTreeMap<String, u8>>,
+);
 
 #[derive(Clone, Eq, PartialEq)]
 struct Credentials {
