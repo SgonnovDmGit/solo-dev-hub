@@ -1104,6 +1104,10 @@ fn blind_retirement_of_never_published_consent_stays_off_the_route_tree() {
     let session = check.snapshot().unwrap();
     assert!(session.has_own_lane());
     assert!(!session.own_consent_retired());
+    let tip = g(
+        x.origin[0].path(),
+        &["rev-parse", "refs/heads/sdh/req-exchange"],
+    );
     let tree = g(
         x.origin[0].path(),
         &["ls-tree", "--name-only", &format!("{tip}:docs/InOutBox/req-exchange")],
@@ -1143,7 +1147,7 @@ fn blind_retirement_at_the_route_limit_stays_readable() {
     )
     .unwrap()
     .unwrap();
-    g(bare, &["update-ref", "refs/heads/sdh/req-exchange", &seeded, &root]);
+    g(bare, &["update-ref", "refs/heads/sdh/req-exchange", &seeded]);
     // The first blind retirement at the boundary publishes fine...
     let storage = ExchangeStorage::for_revocation(&x.git, &x.writers[0], &x.approvals[0])
         .unwrap()
