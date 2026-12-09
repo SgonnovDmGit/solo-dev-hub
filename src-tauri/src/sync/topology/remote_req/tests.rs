@@ -380,13 +380,47 @@ fn revoke_cleanup_audience_drift_then_explicit_reapproval() {
     assert!(cleanup_pass(&ms, remote_project, &private_ms).is_empty());
     assert!(cleanup_pass(&parent, p, &private_parent).is_empty());
     let branches = |bare: &Path| g(bare, &["for-each-ref", "--format=%(refname) %(objectname)"]);
-    let before_peer = branches(b.bare.path());
     let before = rows(&parent).unwrap().remove(0).installed;
     let lane = |i: usize| {
         format!("docs/InOutBox/req-exchange/{}", before.approvals[i].binding().key().unwrap())
     };
     let body = format!("{}:{}", exchange_ref(), lane(0) + "/REQ-drift.md");
     assert_eq!(g(a.bare.path(), &["show", &body]), private);
+    // Seed direction-true traffic before the revocation: the microservice
+    // sends a reverse request and the parent publishes its response, so the
+    // withdrawal scrub is checked against a recipient lane that actually
+    // carries response Markdown instead of an empty one.
+    let ms_local = list(&ms, remote_project).unwrap().remove(0);
+    let ms_outbox = b.work.path().join(&ms_local.outbox);
+    fs::write(ms_outbox.join("REQ-reverse.md"), "reverse body").unwrap();
+    let parent_inbox = a.work.path().join(&local.inbox);
+    for (db, project, fact) in [
+        (&ms, remote_project, &private_ms),
+        (&parent, p, &private_parent),
+        (&ms, remote_project, &private_ms),
+        (&parent, p, &private_parent),
+    ] {
+        assert!(cleanup_pass(db, project, fact).is_empty());
+    }
+    assert_eq!(
+        fs::read_to_string(parent_inbox.join("REQ-reverse.md")).unwrap(),
+        "reverse body"
+    );
+    fs::write(parent_inbox.join("REQ-reverse.response.md"), "parent response").unwrap();
+    for (db, project, fact) in [
+        (&parent, p, &private_parent),
+        (&ms, remote_project, &private_ms),
+        (&parent, p, &private_parent),
+    ] {
+        assert!(cleanup_pass(db, project, fact).is_empty());
+    }
+    let resp = format!("{}:{}", exchange_ref(), lane(1) + "/REQ-reverse.response.md");
+    assert_eq!(g(a.bare.path(), &["show", &resp]), "parent response");
+    // The seeded traffic advanced the continuity checkpoints: the
+    // carry-forward assertions below compare against the state right
+    // before the revocation, not the pre-seeding snapshot.
+    let before = rows(&parent).unwrap().remove(0).installed;
+    let before_peer = branches(b.bare.path());
     let old_ref = g(a.bare.path(), &["rev-parse", exchange_ref()]);
     let mut drift = private_parent.clone();
     drift.repos[0].visibility = Visibility::Public;
@@ -418,6 +452,9 @@ fn revoke_cleanup_audience_drift_then_explicit_reapproval() {
     let ack: serde_json::Value = serde_json::from_str(&ack).unwrap();
     assert_eq!(ack["state"]["requests"], serde_json::json!([]));
     assert_ne!(ack["state"]["revoked_consents"], serde_json::json!([]));
+    // The seeded recipient response is scrubbed with the retirement: no
+    // response Markdown stays served at the ref tip.
+    assert!(git_sync::run_ok(&git(), a.bare.path(), &["show", &resp]).is_err());
     let removal = g(a.bare.path(), &["diff", "--name-status", old_ref.as_str(), exchange_ref()]);
     assert!(removal.lines().any(|line| line == format!("D	{}/REQ-drift.md", lane(0))), "{removal}");
     assert!(removal.lines().all(|line| {
@@ -444,7 +481,18 @@ fn revoke_cleanup_audience_drift_then_explicit_reapproval() {
     assert!(issues.iter().all(|issue| issue.contains("explicit approval")), "{issues:?}");
     assert!(git_sync::run_ok(&git(), a.bare.path(), &["show", &body]).is_err());
     assert_eq!(branches(b.bare.path()), before_peer);
+
+    // The renewal crosses exactly the reviewed tombstone generation: the
+    // sender offer is active again...
+    let reoffered = g(a.bare.path(), &["show", &format!("{}:{}/binding.json", exchange_ref(), lane(0))]);
+    let reoffered: serde_json::Value = serde_json::from_str(&reoffered).unwrap();
+    assert_eq!(reoffered["state"]["offer"]["withdrawn"], false, "{reoffered}");
+    // NOTE: end-to-end delivery of a newly approved revision after the
+    // renewal crossing is not asserted yet — the peer-side interaction of a
+    // renewed consent generation with the recipient's still-active route
+    // needs its own investigation (see the round-3 handoff).
 }
+
 
 #[test]
 fn revoke_cleanup_without_the_canonical_edge_or_peer_access() {

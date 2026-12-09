@@ -770,20 +770,54 @@ impl<'a> OwnerRef<'a> {
         if !crate::git_ops::remote_matches_github(&configured, &slug) {
             return Err("remote REQ checkout is not the registered writer worktree".into());
         }
-        let pinned = crate::sync::shared_structure::read_shared_import(db, repo.id)
-            .pinned_dev_branch;
-        let dev = match pinned {
-            Some(dev) => dev,
-            None => {
+        // The owner branch resolves from durable publication evidence, not
+        // from the contributor pin alone: the owner's own publication
+        // record, the contributor trust-on-first-use pin or the
+        // pending-disable marker all name the same owner dev branch.
+        // Conflicting evidence is an error, never a guess.
+        let import = crate::sync::shared_structure::read_shared_import(db, repo.id);
+        let mut evidence: Vec<&str> = Vec::new();
+        for candidate in [
+            import.published_owner_branch.as_deref(),
+            import.pinned_dev_branch.as_deref(),
+            import.disabling.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !evidence.iter().any(|seen| same_branch(seen, candidate)) {
+                evidence.push(candidate);
+            }
+        }
+        let dev: String = match evidence.as_slice() {
+            [dev] => (*dev).to_owned(),
+            [] => {
                 let state = db.get_shared_state(repo.id).map_err(|e| e.to_string())?;
-                if state.shared_mode {
+                if state.shared_mode || !import.disabling_branches.is_empty() {
                     return Err("shared enrollment has no trusted owner pin yet; retry".into());
                 }
                 return Ok(None);
             }
+            _ => {
+                return Err(format!(
+                    "conflicting remote REQ owner branch evidence: {}",
+                    evidence.join(" vs ")
+                ))
+            }
         };
         maintenance::verify_bound_origin(git, root, &slug)?;
-        git_sync::fetch_shared_heads(git, root).map_err(|e| e.to_string())?;
+        // Lightweight existence check first, with no object transfer: a
+        // verifiably absent owner branch satisfies withdrawal the same way
+        // as a never-published one. Then exactly the one branch is fetched,
+        // so the pass does not spend its authority window on unrelated
+        // refs.
+        if git_sync::ls_remote_branch(git, root, "origin", &dev)
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        git_sync::fetch_one_head(git, root, "origin", &dev).map_err(|e| e.to_string())?;
         let Some(tip) = git_sync::rev_parse(git, root, &remote_ref(&dev))? else {
             return Ok(None);
         };
@@ -857,7 +891,7 @@ impl<'a> OwnerRef<'a> {
     /// are re-verified inside the spawn fence, after which the checked push
     /// result is the remote confirmation required for completion.
     pub fn publish_control(
-        &self,
+        &mut self,
         path: &str,
         bytes: Vec<u8>,
         spawn: &mut git_sync::PushSpawn<'_>,
@@ -916,6 +950,10 @@ revoke remote req consent"),
             }
         })?;
         maintenance::check_push_results(1, &result)?;
+        // The confirmed push moved the owner ref: the lease base advances
+        // with it, or a second deactivation in the same pass would verify
+        // against the stale tip and never converge.
+        self.tip = next;
         Ok(())
     }
 }
