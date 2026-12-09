@@ -369,7 +369,11 @@ fn cleanup_pass(db: &AppDb, project: i64, facts: &Evidence) -> Vec<String> {
     for request in requests(db) {
         assert!(submit(db, request.request_id, facts));
     }
-    run_project(db, &git(), project)
+    let issues = run_project(db, &git(), project);
+    if !issues.is_empty() {
+        eprintln!("{:?}: {issues:#?}", db.github_login());
+    }
+    issues
 }
 
 #[test]
