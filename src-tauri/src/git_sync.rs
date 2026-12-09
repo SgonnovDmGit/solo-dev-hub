@@ -654,6 +654,16 @@ pub(crate) fn deepen_structural_tip(
     fetch_structural_ref(git, bare, url, branch, "--deepen=128", NET_TIMEOUT)
 }
 
+pub(crate) fn deepen_structural_tip_within(
+    git: &GitBinary,
+    bare: &Path,
+    url: &str,
+    branch: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    fetch_structural_ref(git, bare, url, branch, "--deepen=128", timeout)
+}
+
 fn fetch_structural_ref(
     git: &GitBinary,
     bare: &Path,

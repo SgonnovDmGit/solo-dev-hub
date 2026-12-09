@@ -1000,7 +1000,7 @@ fn revocation_session_publishes_only_withdrawal_actions() {
     let name = ReqName::new("REQ-001.md").unwrap();
     let revoke_publish = |side: Side, action: Action<'_>| {
         let i = index(side);
-        ExchangeStorage::for_revocation(&x.git, &x.writers[i], &x.approvals[i], x.attestation.clone())
+        ExchangeStorage::for_revocation(&x.git, &x.writers[i], &x.approvals[i], x.attestation.clone(), std::time::Instant::now() + std::time::Duration::from_secs(3600))
             .unwrap()
             .fixture_urls(x.origin[0].path(), x.origin[1].path())
             .snapshot()
@@ -1316,7 +1316,7 @@ fn blind_retirement_of_never_published_consent_stays_off_the_route_tree() {
     // Withdrawal publishes only the consent-keyed blind marker — the tree
     // must not gain a route directory that would disclose the cleartext
     // binding to the ref's audience.
-    let storage = ExchangeStorage::for_revocation(&x.git, &x.writers[0], &x.approvals[0], x.attestation.clone())
+    let storage = ExchangeStorage::for_revocation(&x.git, &x.writers[0], &x.approvals[0], x.attestation.clone(), std::time::Instant::now() + std::time::Duration::from_secs(3600))
         .unwrap()
         .fixture_urls(x.origin[0].path(), x.origin[1].path());
     storage
@@ -1334,7 +1334,7 @@ fn blind_retirement_of_never_published_consent_stays_off_the_route_tree() {
     );
     assert_eq!(tree, "blind", "the marker-only tree must not disclose the route binding");
     // A retry of the same withdrawal is idempotent.
-    let storage = ExchangeStorage::for_revocation(&x.git, &x.writers[0], &x.approvals[0], x.attestation.clone())
+    let storage = ExchangeStorage::for_revocation(&x.git, &x.writers[0], &x.approvals[0], x.attestation.clone(), std::time::Instant::now() + std::time::Duration::from_secs(3600))
         .unwrap()
         .fixture_urls(x.origin[0].path(), x.origin[1].path());
     assert_eq!(
@@ -1414,7 +1414,7 @@ fn blind_retirement_at_the_route_limit_stays_readable() {
     .unwrap();
     g(bare, &["update-ref", "refs/heads/sdh/req-exchange", &seeded]);
     // The first blind retirement at the boundary publishes fine...
-    let storage = ExchangeStorage::for_revocation(&x.git, &x.writers[0], &x.approvals[0], x.attestation.clone())
+    let storage = ExchangeStorage::for_revocation(&x.git, &x.writers[0], &x.approvals[0], x.attestation.clone(), std::time::Instant::now() + std::time::Duration::from_secs(3600))
         .unwrap()
         .fixture_urls(x.origin[0].path(), x.origin[1].path());
     storage

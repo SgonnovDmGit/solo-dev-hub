@@ -52,6 +52,14 @@ impl Continuity {
         let rewound = Error::Invalid(
             "remote REQ ref continuity failed: tip does not descend from the verified checkpoint",
         );
+        // Optional history work is exactly what a ticket under pressure
+        // must not start: the proof can always continue next pass from the
+        // durable checkpoint, but a deep fetch started now would consume
+        // the other withdrawal component's dispatch opportunity inside
+        // this one.
+        if storage.under_pressure() {
+            return Err(Error::HistoryPending);
+        }
         if !git_sync::is_shallow(git, root).map_err(read_error)? {
             if git_sync::rev_parse(git, root, tip)
                 .map_err(read_error)?
@@ -62,7 +70,7 @@ impl Continuity {
             // --deepen against an empty/full store can fetch full history.
             // Establish a shallow boundary for this freshly observed head.
             let observed =
-                git_sync::fetch_structural_tip(git, root, &url, BRANCH).map_err(read_error)?;
+                git_sync::fetch_structural_tip_within(git, root, &url, BRANCH, storage.io_budget(std::time::Duration::from_secs(20))).map_err(read_error)?;
             if observed != tip {
                 return Err(Error::RefMoved);
             }
@@ -74,7 +82,7 @@ impl Continuity {
             }
         }
         let observed =
-            git_sync::deepen_structural_tip(git, root, &url, BRANCH).map_err(read_error)?;
+            git_sync::deepen_structural_tip_within(git, root, &url, BRANCH, storage.io_budget(std::time::Duration::from_secs(20))).map_err(read_error)?;
         if observed != tip {
             return Err(Error::RefMoved);
         }
@@ -115,6 +123,14 @@ pub struct ExchangeStorage<'a> {
     /// equality. The wire handshake is valid only while both lanes attest
     /// this exact token.
     attestation: Revision,
+    /// Hard deadline for every network operation of a revocation session:
+    /// the end of the fresh-evidence ticket the withdrawal authority lives
+    /// in. Each fetch, deepen and push is clamped to the time actually
+    /// remaining, so a slow first direction or a slow continuity proof can
+    /// at worst defer itself — never consume the other direction's dispatch
+    /// opportunity. Consent sessions carry no deadline: their scheduling is
+    /// not ticket-bound.
+    deadline: Option<std::time::Instant>,
     authz: Authz<'a>,
     fetch_timeout: std::time::Duration,
     #[cfg(test)]
@@ -136,6 +152,7 @@ impl<'a> ExchangeStorage<'a> {
             writer,
             approval,
             attestation,
+            deadline: None,
             authz: Authz::Consent { discovery, evidence },
             fetch_timeout: git_sync::NET_TIMEOUT,
             #[cfg(test)]
@@ -151,6 +168,7 @@ impl<'a> ExchangeStorage<'a> {
         writer: &'a LocalWriter,
         approval: &'a Approval,
         attestation: Revision,
+        deadline: std::time::Instant,
     ) -> Result<Self> {
         approval.check_revocation(writer)?;
         Ok(Self {
@@ -158,6 +176,7 @@ impl<'a> ExchangeStorage<'a> {
             writer,
             approval,
             attestation,
+            deadline: Some(deadline),
             authz: Authz::Revocation,
             // Withdrawal authority lives inside one fresh-evidence ticket:
             // the snapshot fetch is bounded well below the generic network
@@ -167,6 +186,35 @@ impl<'a> ExchangeStorage<'a> {
             fetch_timeout: std::time::Duration::from_secs(20),
             #[cfg(test)]
             fixture_urls: None,
+        })
+    }
+
+    /// The network budget for one operation: the operation's own cap
+    /// clamped to the time actually remaining before the deadline. An
+    /// already expired deadline leaves a token slice — the operation fails
+    /// fast and the pass defers to the next ticket instead of blocking.
+    fn io_budget(&self, cap: std::time::Duration) -> std::time::Duration {
+        match self.deadline {
+            None => cap,
+            Some(deadline) => cap.min(
+                deadline
+                    .checked_duration_since(std::time::Instant::now())
+                    .unwrap_or(std::time::Duration::from_millis(250))
+                    .max(std::time::Duration::from_millis(250)),
+            ),
+        }
+    }
+
+    /// True when the remaining ticket cannot cover even one bounded
+    /// network round trip: optional history work must defer to the next
+    /// pass rather than consume the dispatch opportunity of the other
+    /// withdrawal component.
+    pub(crate) fn under_pressure(&self) -> bool {
+        self.deadline.is_some_and(|deadline| {
+            deadline
+                .checked_duration_since(std::time::Instant::now())
+                .unwrap_or_default()
+                < std::time::Duration::from_secs(10)
         })
     }
 
@@ -258,7 +306,8 @@ impl<'a> ExchangeStorage<'a> {
             .map_err(|_| read_error("cannot open an isolated bare cache".into()))?;
         let root = bare.path();
         command(self.git, root, &["init", "--bare", "--template="]).map_err(read_error)?;
-        let tip = match git_sync::fetch_structural_tip_within(self.git, root, &self.url(side), BRANCH, self.fetch_timeout) {
+        let fetch_budget = self.io_budget(self.fetch_timeout);
+        let tip = match git_sync::fetch_structural_tip_within(self.git, root, &self.url(side), BRANCH, fetch_budget) {
             Ok(tip) => Some(tip),
             // The exposed structural adapter renders NetError as
             // "<kind>: <operation>: <stderr>". Never treat GitHub's
@@ -366,12 +415,22 @@ impl<'a> ExchangeStorage<'a> {
             }
             at_spawn(cmd)
         };
-        let outcome = git_sync::push_refs_checked_at_spawn(
+        // Consent delivery keeps the generic network timeout — no ticket
+        // bounds it. The withdrawal authority is ticket-bound, so its push
+        // is capped like every other revocation operation and then clamped
+        // to the time actually remaining.
+        let push_cap = match self.authz {
+            Authz::Revocation => git_sync::REVOCATION_PUSH_TIMEOUT,
+            Authz::Consent { .. } => git_sync::NET_TIMEOUT,
+        };
+        let push_budget = self.io_budget(push_cap);
+        let outcome = git_sync::push_refs_checked_at_spawn_within(
             self.git,
             cache,
             &remote,
             &[(next, BRANCH, expected)],
             &mut recheck_then_spawn,
+            push_budget,
         );
         if let Some(e) = peer_error {
             return Err(e);

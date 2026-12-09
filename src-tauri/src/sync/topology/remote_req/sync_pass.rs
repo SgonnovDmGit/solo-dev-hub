@@ -728,6 +728,7 @@ fn withdraw_exchange_lane(
         writer,
         &route.approvals[i],
         registration::visibility_attestation(&route.audiences),
+        ticket.issued + FRESH,
     )
         .map_err(exchange_error)?;
     #[cfg(test)]
