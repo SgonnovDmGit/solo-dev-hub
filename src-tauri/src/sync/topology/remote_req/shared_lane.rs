@@ -293,7 +293,7 @@ pub(super) fn setup(
 /// required before completion may be reported.
 pub(super) fn deactivate(
     scope: &Scope,
-    owner: &crate::sync::shared::req_lanes::OwnerRef<'_>,
+    owner: &mut crate::sync::shared::req_lanes::OwnerRef<'_>,
     repo: &Repository,
     spawn: &mut crate::git_sync::PushSpawn<'_>,
 ) -> Result<(), String> {

@@ -487,10 +487,70 @@ fn revoke_cleanup_audience_drift_then_explicit_reapproval() {
     let reoffered = g(a.bare.path(), &["show", &format!("{}:{}/binding.json", exchange_ref(), lane(0))]);
     let reoffered: serde_json::Value = serde_json::from_str(&reoffered).unwrap();
     assert_eq!(reoffered["state"]["offer"]["withdrawn"], false, "{reoffered}");
-    // NOTE: end-to-end delivery of a newly approved revision after the
-    // renewal crossing is not asserted yet — the peer-side interaction of a
-    // renewed consent generation with the recipient's still-active route
-    // needs its own investigation (see the round-3 handoff).
+    // The scrubbed response is now bare on the wire, so the local copy is
+    // queued content under the new public scope and would need its own
+    // exact-bytes approval. The operator choice here is not to re-publish
+    // the draft at all: it was already delivered before the revocation.
+    fs::remove_file(parent_inbox.join("REQ-reverse.response.md")).unwrap();
+    // The recipient installation never changed audience: pumping both sides
+    // with the correct per-installation facts completes the renewed
+    // handshake, and a live (non-retired) acknowledgement stays on the wire.
+    for (db, project, fact) in [
+        (&ms, remote_project, &private_ms),
+        (&parent, p, &all_public),
+        (&ms, remote_project, &private_ms),
+    ] {
+        let issues = cleanup_pass(db, project, fact);
+        assert!(issues.is_empty(), "{issues:?}");
+    }
+    let reacked = g(b.bare.path(), &["show", &format!("{}:{}/binding.json", exchange_ref(), lane(0))]);
+    let reacked: serde_json::Value = serde_json::from_str(&reacked).unwrap();
+    let wire_ack = reacked["state"]["acknowledgement"]["consent"].as_str().unwrap();
+    let retired = reacked["state"]["revoked_consents"].as_array().unwrap();
+    assert!(
+        retired.iter().all(|c| c.as_str() != Some(wire_ack)),
+        "the wire acknowledgement must be a live consent, not a retired one"
+    );
+    // A newly written revision requires explicit approval of the exact
+    // public bytes, and then verifiably reaches the recipient.
+    fs::write(outbox.join("REQ-drift.md"), "renewed public revision").unwrap();
+    let _ = cleanup_pass(&parent, p, &all_public);
+    let routes = list(&parent, p).unwrap();
+    let (route_row, draft) = routes
+        .iter()
+        .filter_map(|r| {
+            r.requests
+                .iter()
+                .find(|req| req.filename == "REQ-drift.md" && req.public_candidate.is_some())
+                .map(|req| (r, req))
+        })
+        .next()
+        .expect("pending public draft for the renewed revision");
+    publish_public(
+        &parent,
+        &git(),
+        p,
+        &route_row.id,
+        "REQ-drift.md",
+        SERVER,
+        draft.public_candidate.clone().unwrap(),
+        draft.public_review.clone(),
+    )
+    .unwrap();
+    for (db, project, fact) in [
+        (&parent, p, &all_public),
+        (&ms, remote_project, &private_ms),
+        (&parent, p, &all_public),
+        (&ms, remote_project, &private_ms),
+    ] {
+        let issues = cleanup_pass(db, project, fact);
+        assert!(issues.is_empty(), "{issues:?}");
+    }
+    assert_eq!(g(a.bare.path(), &["show", &body]), "renewed public revision");
+    assert_eq!(
+        fs::read_to_string(b.work.path().join(&ms_local.inbox).join("REQ-drift.md")).unwrap(),
+        "renewed public revision"
+    );
 }
 
 

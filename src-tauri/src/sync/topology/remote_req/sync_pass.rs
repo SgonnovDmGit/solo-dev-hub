@@ -471,7 +471,7 @@ fn run_route(
         let source_needed = [false, true]
             .iter()
             .any(|r| !row.installed.revocation_source_done[usize::from(*r)]);
-        let owner = if source_needed {
+        let mut owner = if source_needed {
             crate::sync::shared::req_lanes::OwnerRef::fetch(db, git, &repo, root)
         } else {
             Ok(None)
@@ -483,7 +483,7 @@ fn run_route(
             let i = usize::from(reverse);
             let scope = shared_lane::Scope::new(&route, reverse);
             if scope.is_public() && !row.installed.revocation_source_done[i] {
-                match revoke_source_control(db, row, &route, &repo, reverse, &ticket, &owner) {
+                match revoke_source_control(db, row, &route, &repo, reverse, &ticket, &mut owner) {
                     Ok(()) => {
                         row.installed.revocation_source_done[i] = true;
                         if let Err(e) =
@@ -501,7 +501,7 @@ fn run_route(
         }
         for reverse in [false, true] {
             if let Err(e) =
-                run_direction_revoked(db, git, row, &route, &repo, &writer, reverse, &ticket, &owner)
+                run_direction_revoked(db, git, row, &route, &repo, &writer, reverse, &ticket, &mut owner)
             {
                 let pair = route.link.route(reverse);
                 problems.push(format!("{} → {}: {e}", pair.sender, pair.recipient));
@@ -587,7 +587,7 @@ fn run_direction_revoked(
     writer: &exchange::LocalWriter,
     reverse: bool,
     ticket: &Ticket,
-    owner: &Result<Option<crate::sync::shared::req_lanes::OwnerRef<'_>>, String>,
+    owner: &mut Result<Option<crate::sync::shared::req_lanes::OwnerRef<'_>>, String>,
 ) -> Result<(), String> {
     let i = usize::from(reverse);
     let root = Path::new(repo.local_path.as_deref().unwrap());
@@ -640,7 +640,7 @@ fn revoke_source_control(
     repo: &Repository,
     reverse: bool,
     ticket: &Ticket,
-    owner: &Result<Option<crate::sync::shared::req_lanes::OwnerRef<'_>>, String>,
+    owner: &mut Result<Option<crate::sync::shared::req_lanes::OwnerRef<'_>>, String>,
 ) -> Result<(), String> {
     let root = Path::new(repo.local_path.as_deref().unwrap());
     let scope = shared_lane::Scope::new(route, reverse);
