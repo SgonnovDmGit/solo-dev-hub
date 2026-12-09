@@ -146,6 +146,7 @@ struct ExchangeFixture {
     a_id: i64,
     peer: i64,
     base: [String; 2],
+    ms_link: String,
 }
 
 fn exchange_fixture() -> ExchangeFixture {
@@ -318,6 +319,7 @@ fn exchange_fixture_with_visibility(visibility: Visibility) -> ExchangeFixture {
         },
     )
     .unwrap();
+    let ms_link_source = link;
     let mut missing = facts("msowner", visibility);
     missing.repos.remove(0);
     assert!(topology::accept_evidence(&ms, review.request_id, missing));
@@ -328,14 +330,16 @@ fn exchange_fixture_with_visibility(visibility: Visibility) -> ExchangeFixture {
         Registration {
             project_id: remote_project,
             microservice_project_id: None,
-            link: Some(link),
+            link: Some(ms_link_source.clone()),
         },
     )
     .unwrap();
+    let saved_link = ms_link_source.clone();
     fresh(&ms, visibility);
     assert!(approve(&ms, &git(), review.request_id, public)
         .unwrap()
         .is_none());
+    let ms_link = saved_link;
     assert!(!ms.get_shared_state(b_id).unwrap().shared_mode);
     assert!(ms.get_repository_by_name(SERVER).is_err());
     assert!(assigned(
@@ -356,6 +360,7 @@ fn exchange_fixture_with_visibility(visibility: Visibility) -> ExchangeFixture {
         a_id,
         peer,
         base,
+        ms_link,
     }
 }
 
@@ -369,7 +374,7 @@ fn cleanup_pass(db: &AppDb, project: i64, facts: &Evidence) -> Vec<String> {
 
 #[test]
 fn revoke_cleanup_audience_drift_then_explicit_reapproval() {
-    let ExchangeFixture { a, b, parent, ms, p, m, remote_project, base, .. } = exchange_fixture();
+    let ExchangeFixture { a, b, parent, ms, p, m, remote_project, base, ms_link, .. } = exchange_fixture();
     let local = list(&parent, p).unwrap().remove(0);
     let outbox = a.work.path().join(&local.outbox);
     let private = "private body already on the old writer ref";
@@ -544,7 +549,7 @@ fn revoke_cleanup_audience_drift_then_explicit_reapproval() {
     }
     assert_eq!(rows(&ms).unwrap()[0].installed.status, "revoked");
     let review = prepare(&ms, &git(), Registration {
-        project_id: remote_project, microservice_project_id: None, link: None,
+        project_id: remote_project, microservice_project_id: None, link: Some(ms_link),
     }).unwrap();
     assert!(submit(&ms, review.request_id, &ms_public));
     approve(&ms, &git(), review.request_id, true).unwrap();
@@ -677,6 +682,7 @@ fn isolated_remote_launcher_two_installs() {
         a_id,
         peer,
         base,
+        ms_link: _,
     } = exchange_fixture();
     let out = a
         .work
