@@ -1224,6 +1224,18 @@ pub fn read_shared_import(db: &AppDb, repo_id: i64) -> SharedImport {
     parse_shared_import(db.get_shared_import(repo_id).ok().flatten().as_deref())
 }
 
+/// Strict read for authority decisions: a database error or unreadable
+/// evidence must surface as a retry-able failure, never default into an
+/// empty import that would certify "nothing was ever published".
+pub fn read_shared_import_strict(db: &AppDb, repo_id: i64) -> Result<SharedImport, String> {
+    let json = db.get_shared_import(repo_id).map_err(|e| e.to_string())?;
+    match json.as_deref() {
+        None => Ok(SharedImport::default()),
+        Some(text) => serde_json::from_str(text)
+            .map_err(|e| format!("unreadable shared import evidence: {e}")),
+    }
+}
+
 pub fn write_shared_import(db: &AppDb, repo_id: i64, v: &SharedImport) -> Result<(), String> {
     let json = serde_json::to_string(v).map_err(|e| e.to_string())?;
     db.set_shared_import(repo_id, Some(&json))

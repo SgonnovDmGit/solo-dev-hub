@@ -6,21 +6,17 @@ pub(super) const MAX_MANIFEST: u64 = 256 * 1024;
 pub(super) const MAX_MARKDOWN: u64 = 256 * 1024;
 pub(super) const MAX_FILES: usize = 256;
 const MAX_LANE_BYTES: usize = 4 * 1024 * 1024;
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Offer {
     binding: Binding,
-    #[serde(default)]
-    withdrawn: bool,
-    /// Causal generation of withdrawals on this lane: incremented exactly on
-    /// each active-to-withdrawn transition, never reset by a re-offer. Two
-    /// successive withdrawals can otherwise produce byte-identical tombstone
-    /// content, and a renewal authorization bound to one withdrawal must
-    /// never cross a later one.
-    #[serde(default)]
-    withdrawals: u64,
+    // Opaque consent generation of the sender grant, symmetric with the
+    // recipient acknowledgement: an already queued offer cannot restore a
+    // revoked grant, because withdrawal retires the consent itself in the
+    // lane's retired set rather than flipping a flag.
+    consent: uuid::Uuid,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -44,6 +40,7 @@ struct Manifest {
 enum Wire {
     Sender {
         offer: Offer,
+        revoked_consents: Vec<uuid::Uuid>,
         requests: Vec<Sent>,
     },
     Recipient {
@@ -97,9 +94,9 @@ impl Lane {
             Side::Sender => Wire::Sender {
                 offer: Offer {
                     binding: binding.clone(),
-                    withdrawn: false,
-                    withdrawals: 0,
+                    consent: approval.consent,
                 },
+                revoked_consents: Vec::new(),
                 requests: Vec::new(),
             },
             Side::Recipient => Wire::Recipient {
@@ -191,7 +188,17 @@ impl Lane {
         let mut files = BTreeSet::new();
         let mut prior: Option<&ReqName> = None;
         match &self.wire {
-            Wire::Sender { requests, .. } => {
+            Wire::Sender {
+                offer,
+                revoked_consents,
+                requests,
+            } => {
+                if offer.consent.is_nil()
+                    || revoked_consents.iter().any(uuid::Uuid::is_nil)
+                    || revoked_consents.windows(2).any(|pair| pair[0] >= pair[1])
+                {
+                    return Err(Error::Invalid("invalid REQ offer consent history"));
+                }
                 for row in requests {
                     check_name(&mut names, prior, &row.name)?;
                     prior = Some(&row.name);
@@ -291,40 +298,57 @@ impl Lane {
             .chain(received.iter().map(|r| &r.name))
     }
 
-    /// Causal generation of the withdrawal state on this lane: the sender
-    /// offer's withdrawal counter, or the recipient retired-consent count.
-    /// Monotone per lane; a fresh withdrawal always increases it.
+    /// Causal generation of the withdrawal state on this lane: the retired
+    /// consent count on either side. Monotone per lane; retiring a distinct
+    /// grant always increases it, even when the lane is already withdrawn.
     pub(super) fn withdrawal_generation(&self) -> u64 {
         match &self.wire {
-            Wire::Sender { offer, .. } => offer.withdrawals,
-            Wire::Recipient {
+            Wire::Sender {
+                revoked_consents, ..
+            }
+            | Wire::Recipient {
                 revoked_consents, ..
             } => revoked_consents.len() as u64,
         }
     }
 
+    /// Whether this exact consent is retired on the lane, sender or
+    /// recipient. Retirement of the grant, not the lane's appearance, is
+    /// what a still-active copy of the approval must never cross.
+    pub(super) fn retires(&self, consent: uuid::Uuid) -> bool {
+        let revoked = match &self.wire {
+            Wire::Sender {
+                revoked_consents, ..
+            }
+            | Wire::Recipient {
+                revoked_consents, ..
+            } => revoked_consents,
+        };
+        revoked.binary_search(&consent).is_ok()
+    }
+
     pub(super) fn active_consent(&self) -> Option<uuid::Uuid> {
         match &self.wire {
             Wire::Recipient {
-                acknowledgement,
-                revoked_consents,
-                ..
-            } if revoked_consents
-                .binary_search(&acknowledgement.consent)
-                .is_err() =>
-            {
-                Some(acknowledgement.consent)
-            }
-            _ => None,
+                acknowledgement, ..
+            } => Some(acknowledgement.consent),
+            Wire::Sender { offer, .. } => Some(offer.consent),
         }
+        .filter(|consent| !self.retires(*consent))
     }
 
     pub(super) fn approved_recipient(&self, approval: &Approval) -> bool {
         self.active_consent() == Some(approval.consent)
     }
 
+    /// Symmetric sender check: delivery on this lane is this approval's own
+    /// only when the standing offer names exactly its consent.
+    pub(super) fn approved_sender(&self, approval: &Approval) -> bool {
+        matches!(&self.wire, Wire::Sender { .. }) && self.active_consent() == Some(approval.consent)
+    }
+
     pub(super) fn active_offer(&self) -> bool {
-        matches!(&self.wire, Wire::Sender { offer, .. } if !offer.withdrawn)
+        matches!(&self.wire, Wire::Sender { .. }) && self.active_consent().is_some()
     }
 }
 
@@ -419,8 +443,25 @@ pub(super) fn apply(
     let binding = &approval.binding;
     let mut next = own.cloned().unwrap_or_else(|| Lane::new(approval));
     if matches!(action, Action::Offer) && side == Side::Sender {
-        if let Wire::Sender { offer, .. } = &mut next.wire {
-            offer.withdrawn = false;
+        if let Wire::Sender {
+            offer,
+            revoked_consents,
+            ..
+        } = &mut next.wire
+        {
+            if revoked_consents.binary_search(&approval.consent).is_ok() {
+                return Err(Error::Invalid(
+                    "revoked REQ offer requires renewed local consent",
+                ));
+            }
+            if offer.consent != approval.consent
+                && revoked_consents.binary_search(&offer.consent).is_err()
+            {
+                return Err(Error::Invalid(
+                    "REQ route already has a different active sender consent",
+                ));
+            }
+            offer.consent = approval.consent;
         }
         return Ok(next);
     }
@@ -429,28 +470,43 @@ pub(super) fn apply(
     // there, or a still-active copy of the approval could create the first
     // acknowledgement/offer later with an empty retired set.
     if matches!(action, Action::WithdrawOffer) && side == Side::Sender {
-        if let Wire::Sender { offer, requests } = &mut next.wire {
-            if !offer.withdrawn {
-                offer.withdrawals += 1;
+        if let Wire::Sender {
+            offer,
+            revoked_consents,
+            requests,
+        } = &mut next.wire
+        {
+            // Retire this approval's own grant durably, even when it never
+            // reached the wire or the lane is already withdrawn: a retry of
+            // the same withdrawal is idempotent, while a distinct renewed
+            // grant revoked before its first re-offer still moves the
+            // retired set, so an already-bound retry of another installation
+            // cannot reopen the lane afterwards.
+            if let Err(i) = revoked_consents.binary_search(&approval.consent) {
+                revoked_consents.insert(i, approval.consent);
             }
-            offer.withdrawn = true;
             // Withdrawal retires the consent, not the proof of what was
-            // already closed. Active bodies lose their delivery and retire
+            // already closed. The scrub happens exactly when the standing
+            // offer's consent is retired; a lane left active under a
+            // different consent keeps its rows, symmetric with the
+            // recipient side. Active bodies lose their delivery and retire
             // without teardown authority; the retired history keeps exact
             // close evidence so an offline recipient can still settle its
             // teardown once consent is renewed. Markdown itself never stays
             // served at the ref tip after revocation.
-            for row in requests.iter_mut() {
-                if let Some(body) = row.active.take() {
-                    if let Err(i) = row.retired.binary_search_by(|r| r.body.cmp(&body)) {
-                        row.retired.insert(i, Retired {
-                            body,
-                            closed_via: None,
-                        });
+            if revoked_consents.binary_search(&offer.consent).is_ok() {
+                for row in requests.iter_mut() {
+                    if let Some(body) = row.active.take() {
+                        if let Err(i) = row.retired.binary_search_by(|r| r.body.cmp(&body)) {
+                            row.retired.insert(i, Retired {
+                                body,
+                                closed_via: None,
+                            });
+                        }
                     }
                 }
+                next.markdown = BTreeMap::new();
             }
-            next.markdown = BTreeMap::new();
         }
         return Ok(next);
     }
@@ -529,6 +585,7 @@ pub(super) fn apply(
     if !sender.is_some_and(Lane::active_offer)
         || recipient.and_then(Lane::active_consent).is_none()
         || (side == Side::Recipient && !recipient.is_some_and(|r| r.approved_recipient(approval)))
+        || (side == Side::Sender && !sender.is_some_and(|r| r.approved_sender(approval)))
     {
         return Err(Error::Invalid("REQ route acknowledgement was revoked"));
     }

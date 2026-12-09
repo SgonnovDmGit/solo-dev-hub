@@ -770,33 +770,43 @@ impl<'a> OwnerRef<'a> {
         if !crate::git_ops::remote_matches_github(&configured, &slug) {
             return Err("remote REQ checkout is not the registered writer worktree".into());
         }
-        // The owner branch resolves from durable publication evidence, not
-        // from the contributor pin alone: the owner's own publication
-        // record, the contributor trust-on-first-use pin or the
-        // pending-disable marker all name the same owner dev branch.
-        // Conflicting evidence is an error, never a guess.
-        let import = crate::sync::shared_structure::read_shared_import(db, repo.id);
-        let mut evidence: Vec<&str> = Vec::new();
+        // The owner branch resolves strictly from evidence of owner
+        // publication: the owner's own publication record, the contributor
+        // trust-on-first-use pin, or — while sharing is still on — the
+        // enrolled owner's own autocommit branch, the same fallback the
+        // ordinary source path uses. The pending-disable marker is not
+        // evidence here: it can name a participant branch with a deletion
+        // push outstanding, not the owner ref. Evidence read failures are
+        // authority failures, never an empty answer. Conflicting evidence
+        // is an error, never a guess.
+        let import = crate::sync::shared_structure::read_shared_import_strict(db, repo.id)?;
+        let state = db.get_shared_state(repo.id).map_err(|e| e.to_string())?;
+        let mut evidence: Vec<String> = Vec::new();
         for candidate in [
-            import.published_owner_branch.as_deref(),
-            import.pinned_dev_branch.as_deref(),
-            import.disabling.as_deref(),
+            import.published_owner_branch.clone(),
+            import.pinned_dev_branch.clone(),
         ]
         .into_iter()
         .flatten()
         {
-            if !evidence.iter().any(|seen| same_branch(seen, candidate)) {
+            if !evidence.iter().any(|seen| same_branch(seen, &candidate)) {
                 evidence.push(candidate);
             }
         }
         let dev: String = match evidence.as_slice() {
-            [dev] => (*dev).to_owned(),
+            [dev] => dev.clone(),
             [] => {
-                let state = db.get_shared_state(repo.id).map_err(|e| e.to_string())?;
-                if state.shared_mode || !import.disabling_branches.is_empty() {
-                    return Err("shared enrollment has no trusted owner pin yet; retry".into());
+                if state.shared_mode {
+                    if let Some(branch) = super::own_branch_of(db, repo.id) {
+                        branch
+                    } else {
+                        return Err(
+                            "shared enrollment has no trusted owner pin yet; retry".into()
+                        );
+                    }
+                } else {
+                    return Ok(None);
                 }
-                return Ok(None);
             }
             _ => {
                 return Err(format!(
@@ -819,7 +829,9 @@ impl<'a> OwnerRef<'a> {
         }
         git_sync::fetch_one_head(git, root, "origin", &dev).map_err(|e| e.to_string())?;
         let Some(tip) = git_sync::rev_parse(git, root, &remote_ref(&dev))? else {
-            return Ok(None);
+            return Err(
+                "remote REQ owner branch advertised but missing after fetch; retry".into(),
+            );
         };
         Ok(Some(Self {
             git,

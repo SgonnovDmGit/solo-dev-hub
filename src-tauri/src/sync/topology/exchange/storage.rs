@@ -195,6 +195,7 @@ impl<'a> ExchangeStorage<'a> {
                 tip: None,
                 files: None,
                 lane: None,
+                blind_retired: false,
                 degraded: true,
             },
             Authz::Consent { .. } => self.read(other(self.approval.side))?,
@@ -257,11 +258,17 @@ impl<'a> ExchangeStorage<'a> {
             .as_ref()
             .map(|files| Lane::decode(&self.approval.binding, side, &key, files.clone()))
             .transpose()?;
+        let blind_retired = match &tip {
+            Some(tip) => blind_retired(self.git, root, tip, self.approval.consent)
+                .map_err(read_error)?,
+            None => false,
+        };
         Ok(Snapshot {
             bare,
             tip,
             files,
             lane,
+            blind_retired,
             degraded: false,
         })
     }
@@ -370,6 +377,11 @@ struct Snapshot {
     tip: Option<String>,
     files: Option<BTreeMap<String, Vec<u8>>>,
     lane: Option<Lane>,
+    /// A blind retirement marker for exactly this approval's consent exists
+    /// at the tip. The blind namespace carries no binding, anchor or
+    /// endpoint metadata: retiring consent that never reached the wire must
+    /// not be the act that first discloses the topology to a wider audience.
+    blind_retired: bool,
     /// The peer could not be read at all during revocation. This is unknown,
     /// not absence: no checkpoint or delivery decision may treat it as empty.
     degraded: bool,
@@ -388,26 +400,18 @@ impl Session<'_, '_> {
         self.own.lane.is_some()
     }
 
-    /// This writer's own lane exists but its consent is withdrawn: a sender
-    /// lane carries the withdrawal tombstone, a recipient lane's
-    /// acknowledgement is in the retired set. An active route meeting its
-    /// own tombstone must disarm locally; only a consent freshly renewed
-    /// through the explicit approval ceremony may cross it.
-    pub(crate) fn own_tombstoned(&self) -> bool {
-        let Some(lane) = &self.own.lane else {
-            return false;
-        };
-        match self.storage.approval.side {
-            Side::Sender => !lane.active_offer(),
-            Side::Recipient => lane.active_consent().is_none(),
-        }
-    }
-
-    /// Causal generation of this writer's own lane withdrawal state, when
-    /// the lane exists. A renewal authorization binds the exact generation
-    /// it may cross; a newer withdrawal voids it.
-    pub(crate) fn own_withdrawal_generation(&self) -> Option<u64> {
-        self.own.lane.as_ref().map(Lane::withdrawal_generation)
+    /// This writer's own lane retires exactly this approval's consent. An
+    /// active route meeting the retirement of its own grant must disarm
+    /// locally; a consent freshly renewed through the explicit approval
+    /// ceremony is simply not retired and re-offers without any crossing
+    /// permission.
+    pub(crate) fn own_consent_retired(&self) -> bool {
+        self.own.blind_retired
+            || self
+                .own
+                .lane
+                .as_ref()
+                .is_some_and(|lane| lane.retires(self.storage.approval.consent))
     }
 
     pub(in crate::sync::topology) fn has_peer_offer(&self) -> bool {
@@ -541,6 +545,83 @@ impl Session<'_, '_> {
             request: request.clone(),
             via,
         })
+    }
+
+    /// Retirement of exactly this approval's consent in the blind
+    /// namespace, for a lane that never existed: creating the lane itself
+    /// would publish the cleartext binding — anchor, endpoints, writer
+    /// identities — possibly to a wider audience than the revoked approval
+    /// ever authorized. The consent-keyed marker commits to nothing but the
+    /// grant it retires. Withdrawal-only authority, idempotent.
+    pub(in crate::sync::topology) fn publish_blind_retirement(
+        self,
+        at_spawn: &mut git_sync::PushSpawn<'_>,
+    ) -> Result<Outcome> {
+        self.storage.check()?;
+        if !matches!(self.storage.authz, Authz::Revocation) {
+            return Err(Error::Invalid(
+                "REQ blind retirement is withdrawal authority only",
+            ));
+        }
+        if self.own.blind_retired {
+            return Ok(Outcome::AlreadyCurrent);
+        }
+        if self.own.lane.is_some() {
+            return Err(Error::Invalid(
+                "REQ blind retirement does not replace an existing lane",
+            ));
+        }
+        let git = self.storage.git;
+        let bare = self.own.bare.path();
+        let writer = self.storage.writer.repo.clone();
+        let write_error = |detail| Error::Write {
+            repo: writer.clone(),
+            detail,
+        };
+        let sha = write_blob(git, bare, b"retired
+").map_err(write_error)?;
+        let change = FileChange {
+            rel_path: PathBuf::from(blind_path(self.storage.approval.consent)),
+            content: Some(FileContent::Blob {
+                sha,
+                mode: "100644".into(),
+            }),
+        };
+        let tip = match self.own.tip {
+            Some(tip) => tip,
+            None => {
+                let tree = command(git, bare, &["write-tree"]).map_err(write_error)?;
+                let root = command(
+                    git,
+                    bare,
+                    &[
+                        "-c",
+                        "user.name=Solo Dev Hub",
+                        "-c",
+                        "user.email=noreply@solodevhub.app",
+                        "-c",
+                        "commit.gpgsign=false",
+                        "commit-tree",
+                        &tree,
+                        "-m",
+                        "initialize SDH REQ exchange",
+                    ],
+                )
+                .map_err(write_error)?;
+                self.storage.push(bare, &root, None, None, at_spawn)?;
+                root
+            }
+        };
+        let next = commit_lane(git, bare, &tip, &[change]).map_err(write_error)?;
+        // Never push content the detached read-back cannot confirm: the
+        // blind path must be exactly the marker just written.
+        if !blind_retired(git, bare, &next, self.storage.approval.consent).map_err(write_error)? {
+            return Err(write_error(
+                "detached REQ blind retirement changed before push".into(),
+            ));
+        }
+        self.storage.push(bare, &next, Some(&tip), None, at_spawn)?;
+        Ok(Outcome::Published)
     }
 
     #[cfg(test)]
@@ -808,9 +889,12 @@ fn read_files(
         }
     }
     let routes = list(git, bare, &oid)?;
+    let blind_count = routes.iter().filter(|entry| entry.name == "blind").count();
     if routes.len() > MAX_ROUTES
+        || blind_count > 1
         || routes.iter().any(|entry| {
-            entry.mode != Mode::Tree || Revision::try_from(entry.name.clone()).is_err()
+            entry.mode != Mode::Tree
+                || (entry.name != "blind" && Revision::try_from(entry.name.clone()).is_err())
         })
     {
         return Err("invalid or excessive REQ route directories".into());
@@ -842,4 +926,45 @@ fn read_files(
         }
     }
     Ok(Some(files))
+}
+
+/// Blind retirement markers live one level below the route directories:
+/// `docs/InOutBox/req-exchange/blind/<consent-uuid>`. The path is the whole
+/// evidence — a random consent identifier commits to no anchor, endpoint or
+/// repository identity, so its publication discloses nothing to a wider
+/// audience. A still-active copy of the same approval knows its own consent
+/// and must check exactly this path before creating its lane.
+fn blind_path(consent: uuid::Uuid) -> String {
+    format!("{PREFIX}/blind/{}", consent.simple())
+}
+
+fn blind_retired(
+    git: &GitBinary,
+    bare: &Path,
+    tip: &str,
+    consent: uuid::Uuid,
+) -> std::result::Result<bool, String> {
+    object_size(git, bare, tip, MAX_COMMIT)?;
+    let out = command(
+        git,
+        bare,
+        &["ls-tree", tip, "--", &blind_path(consent)],
+    )?;
+    if out.is_empty() {
+        return Ok(false);
+    }
+    let mut words = out.split_whitespace();
+    let (Some("100644" | "100755"), Some("blob"), Some(oid)) =
+        (words.next(), words.next(), words.next())
+    else {
+        return Err("REQ blind retirement is not a regular file".into());
+    };
+    let bytes = git_sync::blob_capped(git, bare, oid, 4096)?;
+    // The marker is not a free-form note: excess or misleading content has
+    // no place in a namespace whose purpose is zero disclosure.
+    if bytes != b"retired
+" {
+        return Err("invalid REQ blind retirement content".into());
+    }
+    Ok(true)
 }

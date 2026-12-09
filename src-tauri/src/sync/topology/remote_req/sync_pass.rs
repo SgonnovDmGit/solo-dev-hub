@@ -693,10 +693,19 @@ fn withdraw_exchange_lane(
         .map_err(exchange_error)?;
     row.installed.refs[i] = checked;
     save_authorized(db, row, &ticket.credentials, Some(ticket), Some(root))?;
-    // Even a lane that never existed is published: consent approved
-    // locally but never reached on the wire must still be retired there,
-    // or a still-active copy of the approval could create the first
-    // acknowledgement or offer later against an empty retired set.
+    if !session.has_own_lane() {
+        // A lane that never existed is not created for its own withdrawal:
+        // the cleartext binding in it — anchor, endpoints, writer
+        // identities — could be the first disclosure of the topology to a
+        // wider audience than the revoked approval ever authorized. The
+        // blind retirement still stops a still-active copy of the approval
+        // from creating the first lane later, and commits to nothing but
+        // the consent it retires.
+        publish_checked(db, row, ticket, root, None, |spawn| {
+            session.publish_blind_retirement(spawn)
+        })?;
+        return Ok(());
+    }
     publish_checked(db, row, ticket, root, None, |spawn| {
         session.publish_at_spawn(
             if route.side(reverse) == Side::Recipient {
@@ -770,41 +779,18 @@ fn run_direction(
         .map_err(exchange_error)?;
     row.installed.refs[i] = checked;
     save_authorized(db, row, &ticket.credentials, Some(ticket), Some(root))?;
-    // A withdrawal tombstone on this writer's own lane is authoritative
-    // evidence that consent was revoked. An ordinary active pass never
-    // re-arms it: the route disarms locally and waits for an explicit
-    // re-approval. Only a consent freshly allocated by the approval
-    // ceremony itself may cross the tombstone, and only the exact causal
-    // withdrawal generation first observed after that ceremony: a newer
-    // withdrawal voids the authorization instead of being crossed, and an
-    // ambiguous publication is recoverable only against the identical
-    // generation — never as a second crossing.
-    let mut crossing = false;
-    if session.own_tombstoned() {
-        let generation = session.own_withdrawal_generation().unwrap_or(0);
-        let authorized = row.installed.reapproved[i]
-            && match row.installed.crossing_tip[i] {
-                None => true,
-                Some(bound) => bound == generation,
-            };
-        if !authorized {
-            row.installed.disarm();
-            save_authorized(db, row, &ticket.credentials, Some(ticket), Some(root))?;
-            return Err("remote REQ consent was withdrawn outside this installation; renewal requires an explicit re-approval".into());
-        }
-        if row.installed.crossing_tip[i].is_none() {
-            row.installed.crossing_tip[i] = Some(generation);
-            save_authorized(db, row, &ticket.credentials, Some(ticket), Some(root))?;
-        }
-        crossing = true;
-    } else if session.has_own_lane()
-        && (row.installed.reapproved[i] || row.installed.crossing_tip[i].is_some())
-    {
-        // An active lane recovers any ambiguous crossing publication
-        // without granting another one.
-        row.installed.reapproved[i] = false;
-        row.installed.crossing_tip[i] = None;
+    // Retirement of exactly this approval's consent on this writer's own
+    // lane is authoritative evidence that consent was revoked. An ordinary
+    // active pass never re-arms it: the route disarms locally and waits
+    // for an explicit re-approval. A consent freshly allocated by the
+    // approval ceremony is simply not retired, so a renewal re-offers
+    // without any crossing permission — the wire itself refuses to
+    // re-publish a retired grant, whoever tries and whenever the
+    // retirement landed.
+    if session.own_consent_retired() {
+        row.installed.disarm();
         save_authorized(db, row, &ticket.credentials, Some(ticket), Some(root))?;
+        return Err("remote REQ consent was withdrawn outside this installation; renewal requires an explicit re-approval".into());
     }
     let probe_name = ReqName::new("REQ-status.md").map_err(exchange_error)?;
     if !session
@@ -827,14 +813,6 @@ fn run_direction(
                 return Ok(true);
             }
             exchange::Outcome::Published => {}
-        }
-        if crossing {
-            // The permission to cross the tombstone is consumed by the
-            // crossing itself: any later revocation, however quickly it
-            // lands, is honoured instead of re-armed by this approval.
-            row.installed.reapproved[i] = false;
-            row.installed.crossing_tip[i] = None;
-            save_authorized(db, row, &ticket.credentials, Some(ticket), Some(root))?;
         }
         session = storage.snapshot().map_err(exchange_error)?;
         let checked = session

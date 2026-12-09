@@ -614,8 +614,6 @@ pub(crate) fn approve(
                     row.installed.consent_generation = Uuid::new_v4();
                     row.installed.renewed_private = audience == Audience::Private;
                     row.installed.public_documents = Default::default();
-                    row.installed.reapproved = [true, true];
-                    row.installed.crossing_tip = [None, None];
                     row.installed.revocation_source_done = [false, false];
                     row.installed.revocation_exchange_done = [false, false];
                     row.installed.audiences = audiences(&facts);
@@ -645,8 +643,6 @@ pub(crate) fn approve(
                     renewed_private: false,
                     revoked: false,
                     status: "queued".into(),
-                    reapproved: [false, false],
-                    crossing_tip: [None, None],
                     revocation_source_done: [false, false],
                     revocation_exchange_done: [false, false],
                     refs: Default::default(),

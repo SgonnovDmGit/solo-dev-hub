@@ -30,6 +30,12 @@ use std::time::{Duration, Instant};
 
 /// Default timeout for network commands (fetch / push).
 pub const NET_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bounded budget for the lightweight revocation-path observation. The
+/// advertisement transfers no objects and the single-ref fetch is small,
+/// so even two worst-case attempts leave the pending exchange cleanup a
+/// fresh, bounded opportunity inside the same fresh-evidence ticket
+/// instead of starving it on every retry.
+pub(crate) const REVOCATION_OBSERVE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Timeout for local commands. Local git ops finish in milliseconds; this only
 /// guards against a wedged process (e.g. a hook waiting on input).
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -682,6 +688,11 @@ fn fetch_structural_ref(
 
 /// Lightweight existence check of one remote branch: no object transfer.
 /// `Ok(None)` means the remote answered and the branch is not there.
+/// Redirects are refused the same way as in the structural fetch: an empty
+/// answer at a redirected destination is not evidence about the bound
+/// repository. The pattern argument can tail-match unrelated refs, so every
+/// record is parsed and only the exact ref answers; malformed or merely
+/// nonmatching output is a contradiction to retry, never an absence.
 pub(crate) fn ls_remote_branch(
     git: &GitBinary,
     repo: &Path,
@@ -693,24 +704,54 @@ pub(crate) fn ls_remote_branch(
         message,
     })?;
     let spec = format!("refs/heads/{branch}");
+    let mut args: Vec<&str> = Vec::new();
+    if !cfg!(test) {
+        args.extend([
+            "-c",
+            "http.followRedirects=false",
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "protocol.https.allow=always",
+        ]);
+    }
+    args.extend(["ls-remote", remote, &spec]);
     let out = run_git(
         git,
         repo,
-        &["ls-remote", remote, &spec],
-        &net_opts(&net_env(), NET_TIMEOUT),
+        &args,
+        &net_opts(&net_env(), REVOCATION_OBSERVE_TIMEOUT),
     )
     .map_err(net_error_from_run)?;
     if !out.status.success() {
         return Err(net_error_from_output("ls-remote", &out));
     }
     let text = stdout_text(&out);
-    let Some(line) = text.lines().next() else {
-        return Ok(None);
-    };
-    let Some((oid, name)) = line.split_once('\t') else {
-        return Ok(None);
-    };
-    Ok((name == spec).then(|| oid.to_owned()))
+    let mut found = None;
+    for line in text.lines() {
+        let Some((oid, name)) = line.split_once('\t') else {
+            return Err(NetError {
+                kind: NetErrorKind::Other,
+                message: "malformed ls-remote record".into(),
+            });
+        };
+        if name == spec {
+            if found.is_some() {
+                return Err(NetError {
+                    kind: NetErrorKind::Other,
+                    message: "ambiguous ls-remote answer".into(),
+                });
+            }
+            found = Some(oid.to_owned());
+        }
+    }
+    if found.is_none() && !text.is_empty() {
+        return Err(NetError {
+            kind: NetErrorKind::Other,
+            message: "ls-remote answered without the exact ref".into(),
+        });
+    }
+    Ok(found)
 }
 
 /// Fetch exactly one remote branch into its tracking ref. Unlike an
@@ -731,7 +772,7 @@ pub(crate) fn fetch_one_head(
         git,
         repo,
         remote,
-        NET_TIMEOUT,
+        REVOCATION_OBSERVE_TIMEOUT,
         &["--prune", "--no-tags", "--refmap=", &refspec],
         |_| {},
     )
@@ -813,6 +854,19 @@ fn fetch_args_observed(
     })?;
     let env = net_env();
     let mut args: Vec<&str> = LOW_SPEED_ARGS.to_vec();
+    if !cfg!(test) {
+        // Do not follow a redirect across owner/name anywhere in production:
+        // a rename or transfer must be proved by identity, and an answer at
+        // a redirected destination is not evidence about the bound repo.
+        args.extend([
+            "-c",
+            "http.followRedirects=false",
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "protocol.https.allow=always",
+        ]);
+    }
     args.extend(["fetch", remote]);
     args.extend_from_slice(extra);
     observe(&args);

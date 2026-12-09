@@ -191,12 +191,6 @@ struct Installed {
     renewed_private: bool,
     revoked: bool,
     status: String,
-    /// Per direction: the current approval came straight from the explicit
-    /// consent ceremony and has not yet re-armed its lane. This is the only
-    /// permission to cross a withdrawal tombstone; an ordinary active pass
-    /// that meets one disarms itself instead of resurrecting the consent.
-    #[serde(default)]
-    reapproved: [bool; 2],
     /// Per direction: the source control is remotely confirmed inactive or
     /// absent / the exchange withdrawal is verifiably published. Completion
     /// is tracked per component precisely because the two converge
@@ -205,13 +199,6 @@ struct Installed {
     revocation_source_done: [bool; 2],
     #[serde(default)]
     revocation_exchange_done: [bool; 2],
-    /// Per direction: the exact causal withdrawal generation of the
-    /// tombstone the current approval is authorized to cross, bound at
-    /// first observation after the ceremony. A retry may cross only that
-    /// identical generation; a newer withdrawal increases it and voids the
-    /// authorization, so no approval can ever cross two withdrawals.
-    #[serde(default)]
-    crossing_tip: [Option<u64>; 2],
     #[serde(default)]
     refs: [[Option<String>; 2]; 2],
     #[serde(default)]
@@ -319,10 +306,8 @@ impl Installed {
         self.consent_generation = Uuid::new_v4();
         self.status = "revocation queued".into();
         self.public_documents = Default::default();
-        self.reapproved = [false, false];
         self.revocation_source_done = [false, false];
         self.revocation_exchange_done = [false, false];
-        self.crossing_tip = [None, None];
     }
 
     /// Terminal revocation: every per-direction component — the remotely

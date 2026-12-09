@@ -421,6 +421,22 @@ fn revoke_cleanup_audience_drift_then_explicit_reapproval() {
     // before the revocation, not the pre-seeding snapshot.
     let before = rows(&parent).unwrap().remove(0).installed;
     let before_peer = branches(b.bare.path());
+    // Capture the exact wire-level consent identifiers before revocation:
+    // they are approval-level UUIDs, not the route's consent generation, so
+    // only the wire itself can tell them apart afterwards.
+    let wire_consent = |lane: &str, field: &str| {
+        let text = g(a.bare.path(), &["show", &format!("{}:{}/binding.json", exchange_ref(), lane)]);
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()["state"][field]["consent"]
+            .as_str().unwrap().to_owned()
+    };
+    let pre_offer_consent = wire_consent(&lane(0), "offer");
+    let pre_ack_consent = wire_consent(&lane(1), "acknowledgement");
+    let ms_wire_consent = |lane: &str, field: &str| {
+        let text = g(b.bare.path(), &["show", &format!("{}:{}/binding.json", exchange_ref(), lane)]);
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()["state"][field]["consent"]
+            .as_str().unwrap().to_owned()
+    };
+    let pre_ms_ack_consent = ms_wire_consent(&lane(0), "acknowledgement");
     let old_ref = g(a.bare.path(), &["rev-parse", exchange_ref()]);
     let mut drift = private_parent.clone();
     drift.repos[0].visibility = Visibility::Public;
@@ -447,7 +463,13 @@ fn revoke_cleanup_audience_drift_then_explicit_reapproval() {
         [lane(0), lane(1)].iter().any(|prefix| *path == format!("{prefix}/binding.json"))
     }), "{tree}");
     let offer = g(a.bare.path(), &["show", &format!("{}:{}/binding.json", exchange_ref(), lane(0))]);
-    assert_eq!(serde_json::from_str::<serde_json::Value>(&offer).unwrap()["state"]["offer"]["withdrawn"], true);
+    let offer: serde_json::Value = serde_json::from_str(&offer).unwrap();
+    let retired_consents = offer["state"]["revoked_consents"].as_array().unwrap();
+    assert!(
+        retired_consents.iter().any(|c| c.as_str() == Some(pre_offer_consent.as_str())),
+        "the pre-revocation offer consent must be retired on the sender lane: {offer}"
+    );
+    assert_eq!(offer["state"]["offer"]["consent"].as_str(), Some(pre_offer_consent.as_str()));
     let ack = g(a.bare.path(), &["show", &format!("{}:{}/binding.json", exchange_ref(), lane(1))]);
     let ack: serde_json::Value = serde_json::from_str(&ack).unwrap();
     assert_eq!(ack["state"]["requests"], serde_json::json!([]));
@@ -486,19 +508,53 @@ fn revoke_cleanup_audience_drift_then_explicit_reapproval() {
     // sender offer is active again...
     let reoffered = g(a.bare.path(), &["show", &format!("{}:{}/binding.json", exchange_ref(), lane(0))]);
     let reoffered: serde_json::Value = serde_json::from_str(&reoffered).unwrap();
-    assert_eq!(reoffered["state"]["offer"]["withdrawn"], false, "{reoffered}");
+    let live_consent = reoffered["state"]["offer"]["consent"].as_str().unwrap();
+    let retired_after: Vec<&str> = reoffered["state"]["revoked_consents"]
+        .as_array().unwrap().iter().filter_map(|c| c.as_str()).collect();
+    assert!(
+        !retired_after.contains(&live_consent),
+        "the re-armed offer consent must be live, not retired: {reoffered}"
+    );
+    assert_ne!(live_consent, pre_offer_consent, "renewal must allocate a fresh sender consent");
     // The scrubbed response is now bare on the wire, so the local copy is
     // queued content under the new public scope and would need its own
     // exact-bytes approval. The operator choice here is not to re-publish
     // the draft at all: it was already delivered before the revocation.
     fs::remove_file(parent_inbox.join("REQ-reverse.response.md")).unwrap();
-    // The recipient installation never changed audience: pumping both sides
-    // with the correct per-installation facts completes the renewed
-    // handshake, and a live (non-retired) acknowledgement stays on the wire.
+    // Both installations now see the same public visibility map. The
+    // privately enrolled recipient installation must hold at audience
+    // drift: its recorded audiences no longer match the evidence, and no
+    // delivery may resume on the pre-change acknowledgement.
+    let ms_public = facts("msowner", Visibility::Public);
+    let issues = cleanup_pass(&ms, remote_project, &ms_public);
+    assert!(
+        issues.iter().any(|issue| issue.contains("audience")),
+        "the recipient must hold at audience drift, got: {issues:?}"
+    );
+    // The recipient renews consent explicitly: revoke, publish the
+    // withdrawal, then re-approve under the now-public audience.
+    let ms_route = rows(&ms).unwrap().remove(0).installed;
+    set_revoked(&ms, remote_project, &ms_route.key().unwrap()).unwrap();
+    for _ in 0..12 {
+        let _ = cleanup_pass(&ms, remote_project, &ms_public);
+        let _ = cleanup_pass(&parent, p, &all_public);
+        if rows(&ms).unwrap()[0].installed.status == "revoked" {
+            break;
+        }
+    }
+    assert_eq!(rows(&ms).unwrap()[0].installed.status, "revoked");
+    let review = prepare(&ms, &git(), Registration {
+        project_id: remote_project, microservice_project_id: None, link: None,
+    }).unwrap();
+    assert!(submit(&ms, review.request_id, &ms_public));
+    approve(&ms, &git(), review.request_id, true).unwrap();
+    // With both sides renewed under the same public audience, pumping both
+    // completes the handshake; the wire acknowledgement is a NEW live
+    // consent, neither the pre-change one nor any retired grant.
     for (db, project, fact) in [
-        (&ms, remote_project, &private_ms),
+        (&ms, remote_project, &ms_public),
         (&parent, p, &all_public),
-        (&ms, remote_project, &private_ms),
+        (&ms, remote_project, &ms_public),
     ] {
         let issues = cleanup_pass(db, project, fact);
         assert!(issues.is_empty(), "{issues:?}");
@@ -510,6 +566,10 @@ fn revoke_cleanup_audience_drift_then_explicit_reapproval() {
     assert!(
         retired.iter().all(|c| c.as_str() != Some(wire_ack)),
         "the wire acknowledgement must be a live consent, not a retired one"
+    );
+    assert_ne!(
+        wire_ack, pre_ms_ack_consent,
+        "delivery after the visibility change must use a NEW recipient consent"
     );
     // A newly written revision requires explicit approval of the exact
     // public bytes, and then verifiably reaches the recipient.
@@ -539,9 +599,9 @@ fn revoke_cleanup_audience_drift_then_explicit_reapproval() {
     .unwrap();
     for (db, project, fact) in [
         (&parent, p, &all_public),
-        (&ms, remote_project, &private_ms),
+        (&ms, remote_project, &ms_public),
         (&parent, p, &all_public),
-        (&ms, remote_project, &private_ms),
+        (&ms, remote_project, &ms_public),
     ] {
         let issues = cleanup_pass(db, project, fact);
         assert!(issues.is_empty(), "{issues:?}");
@@ -596,7 +656,8 @@ fn revoke_cleanup_without_the_canonical_edge_or_peer_access() {
     let manifest = g(a.bare.path(), &["show", &format!(
         "{tip}:docs/InOutBox/req-exchange/{}/binding.json", route.approvals[0].binding().key().unwrap()
     )]);
-    assert_eq!(serde_json::from_str::<serde_json::Value>(&manifest).unwrap()["state"]["offer"]["withdrawn"], true);
+    let manifest_v: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+    assert_ne!(manifest_v["state"]["revoked_consents"], serde_json::json!([]), "{manifest}");
     assert_eq!(g(a.bare.path(), &["rev-parse", "dev"]), disconnected);
     assert!(git_sync::rev_parse(&git(), b.bare.path(), exchange_ref()).unwrap().is_none());
 }
