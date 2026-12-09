@@ -1754,7 +1754,7 @@ fn credential_generation_fences_existing_probe_on_another_connection() {
     let sync = AppDb::new(file).unwrap();
     on_login_change(&commands, "msowner").unwrap();
     let before = credentials(&sync.conn.lock().unwrap()).unwrap();
-    let probe = probe(&fixture_link(), 1, MICROSERVICE, &before);
+    let probe = probe(&fixture_link(), 1, MICROSERVICE, &before, false);
     let id = probe.req.request_id;
     let ticket = probe.ticket();
     sync.remote_req

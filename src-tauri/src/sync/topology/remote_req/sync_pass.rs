@@ -438,7 +438,10 @@ fn run_route(
     used_ticket: &mut Option<Ticket>,
 ) -> Result<String, String> {
     let route = row.installed.clone();
-    if route.revoked && route.status == "revoked" {
+    if route.revoked
+        && route.revocation_source_done == [true, true]
+        && route.revocation_exchange_done == [true, true]
+    {
         return Ok("revoked".into());
     }
     let (ticket, facts) = current_facts(db, row)?;
@@ -453,15 +456,36 @@ fn run_route(
         // delivery required: the peer endpoint, the audience map or the
         // canonical edge may already be gone. Fresh authentication and
         // verified administration of exactly the same writer authorize only
-        // the withdrawal/deactivation of this approval's own consent.
+        // the withdrawal/deactivation of this approval's own consent. The
+        // checkout state is deliberately not verified: a detached HEAD or a
+        // share being disabled must not strand active consent.
         let (repo, writer) =
             registration::revocation_writer(db, git, &route, &facts, ticket.issued)?;
-        sync::shared::verify_req_sender_checkout(
-            git,
-            Path::new(repo.local_path.as_deref().unwrap()),
-            &repo,
-        )?;
         let mut problems = Vec::new();
+        // Public source disclosure is fenced first in both directions,
+        // before the first exchange operation: it must not wait for the
+        // peer, the exchange ref or the other direction.
+        for reverse in [false, true] {
+            let i = usize::from(reverse);
+            let scope = shared_lane::Scope::new(&route, reverse);
+            if scope.is_public() && !row.installed.revocation_source_done[i] {
+                match revoke_source_control(db, git, row, &route, &repo, reverse, &ticket) {
+                    Ok(()) => {
+                        row.installed.revocation_source_done[i] = true;
+                        let root = Path::new(repo.local_path.as_deref().unwrap());
+                        if let Err(e) =
+                            save_authorized(db, row, &ticket.credentials, Some(&ticket), Some(root))
+                        {
+                            problems.push(e);
+                        }
+                    }
+                    Err(e) => {
+                        let pair = route.link.route(reverse);
+                        problems.push(format!("{} → {}: {e}", pair.sender, pair.recipient));
+                    }
+                }
+            }
+        }
         for reverse in [false, true] {
             if let Err(e) =
                 run_direction_revoked(db, git, row, &route, &repo, &writer, reverse, &ticket)
@@ -529,6 +553,9 @@ fn run_route(
 /// Revocation of one direction: deactivate the shared source control and
 /// withdraw exactly this approval's own consent on the writer's own exchange
 /// ref. No delivery, no peer dependence, no canonical or audience re-proof.
+/// The two components converge independently: a failure of one neither
+/// blocks nor reopens the other, and completion of each is recorded only
+/// after its remote confirmation.
 #[allow(clippy::too_many_arguments)]
 fn run_direction_revoked(
     db: &AppDb,
@@ -540,34 +567,84 @@ fn run_direction_revoked(
     reverse: bool,
     ticket: &Ticket,
 ) -> Result<(), String> {
+    let i = usize::from(reverse);
     let root = Path::new(repo.local_path.as_deref().unwrap());
     with_route(db, row, ticket, root, || Ok(()))?;
-    let shared = if shared_lane::installed(db, route)? {
-        Some(Snapshot::fetch(
-            db,
-            git,
-            repo,
-            root,
-            &ticket.credentials.login,
-        )?)
-    } else {
-        None
-    };
+    let mut problems = Vec::new();
     let scope = shared_lane::Scope::new(route, reverse);
-    let revoke_shared = |snap: &Snapshot<'_>, row: &Row| {
-        let mut spawn = |cmd: &mut std::process::Command| {
-            with_route(db, row, ticket, root, || cmd.spawn().map_err(io_error))
-        };
-        shared_lane::setup(&scope, snap, repo, &mut spawn)
-    };
-    // The participant's authority is the source control, not the peer's
-    // exchange tip. Fence public source disclosure first: it must not wait
-    // for any exchange operation, let alone the peer.
-    if scope.is_public() {
-        if let Some(snap) = &shared {
-            revoke_shared(snap, row)?;
+    // Public controls of both directions were already fenced before the
+    // first exchange operation; the private one is due here.
+    if !scope.is_public() && !row.installed.revocation_source_done[i] {
+        match revoke_source_control(db, git, row, route, repo, reverse, ticket) {
+            Ok(()) => {
+                row.installed.revocation_source_done[i] = true;
+                if let Err(e) = save_authorized(db, row, &ticket.credentials, Some(ticket), Some(root))
+                {
+                    problems.push(e);
+                }
+            }
+            Err(e) => problems.push(e),
         }
     }
+    if !row.installed.revocation_exchange_done[i] {
+        match withdraw_exchange_lane(db, git, row, route, writer, reverse, ticket, root) {
+            Ok(()) => {
+                row.installed.revocation_exchange_done[i] = true;
+                if let Err(e) = save_authorized(db, row, &ticket.credentials, Some(ticket), Some(root))
+                {
+                    problems.push(e);
+                }
+            }
+            Err(e) => problems.push(e),
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("; "))
+    }
+}
+
+/// Source withdrawal through the light owner authority: the DB-pinned
+/// trusted owner ref and the exact descriptor binding, with no chronology,
+/// branch, HEAD or participant document history in the way. `OwnerRef`
+/// yields no ref exactly when no control could ever have been published,
+/// which satisfies withdrawal; otherwise completion requires the checked
+/// inversion push (or a verified absent/inactive descriptor).
+fn revoke_source_control(
+    db: &AppDb,
+    git: &GitBinary,
+    row: &mut Row,
+    route: &Installed,
+    repo: &Repository,
+    reverse: bool,
+    ticket: &Ticket,
+) -> Result<(), String> {
+    let root = Path::new(repo.local_path.as_deref().unwrap());
+    let scope = shared_lane::Scope::new(route, reverse);
+    let Some(owner) = crate::sync::shared::req_lanes::OwnerRef::fetch(db, git, repo, root)? else {
+        return Ok(());
+    };
+    let mut spawn = |cmd: &mut std::process::Command| {
+        with_route(db, row, ticket, root, || cmd.spawn().map_err(io_error))
+    };
+    shared_lane::deactivate(&scope, &owner, repo, &mut spawn)
+}
+
+/// Withdrawal of exactly this approval's own consent on the writer's own
+/// exchange ref. The session never fetches the peer; its checkpoint is
+/// carried forward. A writer with no lane of its own never published
+/// consent there, which satisfies the withdrawal.
+fn withdraw_exchange_lane(
+    db: &AppDb,
+    git: &GitBinary,
+    row: &mut Row,
+    route: &Installed,
+    writer: &exchange::LocalWriter,
+    reverse: bool,
+    ticket: &Ticket,
+    root: &Path,
+) -> Result<(), String> {
     let i = usize::from(reverse);
     let storage = ExchangeStorage::for_revocation(git, writer, &route.approvals[i])
         .map_err(exchange_error)?;
@@ -591,11 +668,6 @@ fn run_direction_revoked(
         .map_err(exchange_error)?;
     row.installed.refs[i] = checked;
     save_authorized(db, row, &ticket.credentials, Some(ticket), Some(root))?;
-    if !scope.is_public() {
-        if let Some(snap) = shared.as_ref() {
-            revoke_shared(snap, row)?;
-        }
-    }
     if session.has_own_lane() {
         publish_checked(db, row, ticket, root, None, |spawn| {
             session.publish_at_spawn(
@@ -671,6 +743,21 @@ fn run_direction(
         .map_err(exchange_error)?;
     row.installed.refs[i] = checked;
     save_authorized(db, row, &ticket.credentials, Some(ticket), Some(root))?;
+    // A withdrawal tombstone on this writer's own lane is authoritative
+    // evidence that consent was revoked. An ordinary active pass never
+    // re-arms it: the route disarms locally and waits for an explicit
+    // re-approval. Only a consent freshly allocated by the approval
+    // ceremony itself may cross the tombstone, and exactly once.
+    let crossing = session.own_tombstoned() && row.installed.reapproved[i];
+    if session.own_tombstoned() && !row.installed.reapproved[i] {
+        row.installed.disarm();
+        save_authorized(db, row, &ticket.credentials, Some(ticket), Some(root))?;
+        return Err("remote REQ consent was withdrawn outside this installation; renewal requires an explicit re-approval".into());
+    }
+    if session.has_own_lane() && !session.own_tombstoned() && row.installed.reapproved[i] {
+        row.installed.reapproved[i] = false;
+        save_authorized(db, row, &ticket.credentials, Some(ticket), Some(root))?;
+    }
     let probe_name = ReqName::new("REQ-status.md").map_err(exchange_error)?;
     if !session
         .progress(&probe_name)
@@ -692,6 +779,13 @@ fn run_direction(
                 return Ok(true);
             }
             exchange::Outcome::Published => {}
+        }
+        if crossing {
+            // The permission to cross the tombstone is consumed by the
+            // crossing itself: any later revocation, however quickly it
+            // lands, is honoured instead of re-armed by this approval.
+            row.installed.reapproved[i] = false;
+            save_authorized(db, row, &ticket.credentials, Some(ticket), Some(root))?;
         }
         session = storage.snapshot().map_err(exchange_error)?;
         let checked = session
@@ -1604,10 +1698,7 @@ pub(crate) fn set_revoked(db: &AppDb, project_id: i64, id: &str) -> Result<(), S
         .map_err(db_error)?;
     let mut row = find_with(&tx, project_id, id)?;
     if !row.installed.revoked {
-        row.installed.revoked = true;
-        row.installed.consent_generation = Uuid::new_v4();
-        row.installed.status = "revocation queued".into();
-        row.installed.public_documents = Default::default();
+        row.installed.disarm();
         row.save(&tx)?;
         tx.commit().map_err(db_error)?;
         probes.retain(|key, probe| {

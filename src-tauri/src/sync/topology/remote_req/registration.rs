@@ -190,7 +190,7 @@ pub(crate) fn prepare(db: &AppDb, git: &GitBinary, input: Registration) -> Resul
             "too many pending remote REQ reviews; retry when an earlier review expires".into(),
         );
     }
-    let mut p = probe(&link, input.project_id, &local, &auth);
+    let mut p = probe(&link, input.project_id, &local, &auth, false);
     let id = p.req.request_id;
     let prior_generation =
         row_with(&conn, &key(&link, repo.id)?)?.map(|row| row.installed.consent_generation);
@@ -611,6 +611,9 @@ pub(crate) fn approve(
                     row.installed.consent_generation = Uuid::new_v4();
                     row.installed.renewed_private = audience == Audience::Private;
                     row.installed.public_documents = Default::default();
+                    row.installed.reapproved = [true, true];
+                    row.installed.revocation_source_done = [false, false];
+                    row.installed.revocation_exchange_done = [false, false];
                     row.installed.audiences = audiences(&facts);
                 } else if row
                     .installed
@@ -638,6 +641,9 @@ pub(crate) fn approve(
                     renewed_private: false,
                     revoked: false,
                     status: "queued".into(),
+                    reapproved: [true, true],
+                    revocation_source_done: [false, false],
+                    revocation_exchange_done: [false, false],
                     refs: Default::default(),
                     public_documents: Default::default(),
                     documents: Default::default(),
@@ -650,7 +656,7 @@ pub(crate) fn approve(
                 )
                 .map_err(db_error)?;
             }
-            let mut fact_probe = probe(&link, c.project_id, &destination, &ticket.credentials);
+            let mut fact_probe = probe(&link, c.project_id, &destination, &ticket.credentials, false);
             fact_probe.issued = ticket.issued;
             fact_probe.submitted = Some((Instant::now(), facts));
             pending.insert(route_key, fact_probe);

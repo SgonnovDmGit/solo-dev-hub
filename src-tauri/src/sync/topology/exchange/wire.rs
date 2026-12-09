@@ -283,7 +283,7 @@ impl Lane {
             .chain(received.iter().map(|r| &r.name))
     }
 
-    fn active_consent(&self) -> Option<uuid::Uuid> {
+    pub(super) fn active_consent(&self) -> Option<uuid::Uuid> {
         match &self.wire {
             Wire::Recipient {
                 acknowledgement,
@@ -405,10 +405,22 @@ pub(super) fn apply(
     if matches!(action, Action::WithdrawOffer) && side == Side::Sender && own.is_some() {
         if let Wire::Sender { offer, requests } = &mut next.wire {
             offer.withdrawn = true;
-            // Withdrawal retires the consent, not just the flag: published
-            // bodies do not stay served at the ref tip after revocation.
-            // The tombstone manifest remains as the protocol evidence.
-            *requests = Vec::new();
+            // Withdrawal retires the consent, not the proof of what was
+            // already closed. Active bodies lose their delivery and retire
+            // without teardown authority; the retired history keeps exact
+            // close evidence so an offline recipient can still settle its
+            // teardown once consent is renewed. Markdown itself never stays
+            // served at the ref tip after revocation.
+            for row in requests.iter_mut() {
+                if let Some(body) = row.active.take() {
+                    if let Err(i) = row.retired.binary_search_by(|r| r.body.cmp(&body)) {
+                        row.retired.insert(i, Retired {
+                            body,
+                            closed_via: None,
+                        });
+                    }
+                }
+            }
             next.markdown = BTreeMap::new();
         }
         return Ok(next);
@@ -448,27 +460,31 @@ pub(super) fn apply(
             requests,
         } = &mut next.wire
         {
+            // Record the revoked consent itself even when it never reached
+            // the wire (revoked again before the first renewed
+            // acknowledgement): a still-active copy of it must not
+            // acknowledge later. A different live acknowledgement belongs to
+            // its own approval and stays active; retiring this approval's
+            // consent neither needs nor touches it.
+            if let Err(i) = revoked_consents.binary_search(&approval.consent) {
+                revoked_consents.insert(i, approval.consent);
+            }
+            // Same retirement as the sender withdrawal: while the lane's
+            // acknowledgement is retired, no response Markdown stays served
+            // at the ref tip. Absence receipts are revision-bound evidence,
+            // not content; they survive so completed teardown stays provable
+            // after a renewal. A lane left active under a different consent
+            // keeps its rows.
             if revoked_consents
                 .binary_search(&acknowledgement.consent)
                 .is_ok()
             {
-                // The wire acknowledgement is already inactive: consent was
-                // revoked before a renewed acknowledgement ever reached the
-                // lane, so there is nothing left to withdraw.
-                return Ok(next);
+                requests.retain_mut(|row| {
+                    row.response = None;
+                    !row.absent.is_empty()
+                });
+                next.markdown = BTreeMap::new();
             }
-            if acknowledgement.consent != approval.consent {
-                return Err(Error::Invalid(
-                    "cannot revoke a different REQ recipient consent",
-                ));
-            }
-            if let Err(i) = revoked_consents.binary_search(&approval.consent) {
-                revoked_consents.insert(i, approval.consent);
-            }
-            // Same retirement as the sender withdrawal: no response Markdown
-            // remains served at the ref tip once consent is revoked.
-            *requests = Vec::new();
-            next.markdown = BTreeMap::new();
         }
         return Ok(next);
     }

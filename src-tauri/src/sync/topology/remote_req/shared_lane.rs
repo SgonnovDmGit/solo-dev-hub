@@ -253,6 +253,14 @@ pub(super) fn setup(
             return Ok(false);
         }
         old.valid_for(repo, &path)?;
+        // An already inactive, verified descriptor for this exact binding
+        // and direction satisfies the withdrawal whichever generation
+        // deactivated it: deactivation is monotone and never reactivates
+        // by itself.
+        if !scope.active && !old.active && old.binding == scope.binding && old.sender == scope.sender
+        {
+            return Ok(false);
+        }
         // The owner may renew exactly this binding after publishing its
         // deactivation, but cannot replace an active consent.
         if !scope.may_replace(&old) {
@@ -275,6 +283,39 @@ pub(super) fn setup(
         spawn,
     )
     .map(|published| published.is_some())
+}
+
+/// Revocation-mode source withdrawal through the light owner authority.
+/// Deactivation inverts `active` in the exact existing descriptor, which
+/// is idempotent by construction; an absent or already inactive verified
+/// descriptor satisfies the withdrawal whichever generation produced it.
+/// The checked push inside `publish_control` is the remote confirmation
+/// required before completion may be reported.
+pub(super) fn deactivate(
+    scope: &Scope,
+    owner: &crate::sync::shared::req_lanes::OwnerRef<'_>,
+    repo: &Repository,
+    spawn: &mut crate::git_sync::PushSpawn<'_>,
+) -> Result<(), String> {
+    let path = scope.control()?;
+    scope.valid_for(repo, &path)?;
+    let Some(bytes) = owner.read_blob(&path, 8192)? else {
+        return Ok(());
+    };
+    let mut old: Scope = serde_json::from_slice(&bytes).map_err(|err| format!("{path}: {err}"))?;
+    old.valid_for(repo, &path)?;
+    if old.binding != scope.binding || old.sender != scope.sender {
+        return Err("shared remote REQ control names a different consent or binding".into());
+    }
+    if !old.active {
+        return Ok(());
+    }
+    old.active = false;
+    owner.publish_control(
+        &path,
+        serde_json::to_vec(&old).map_err(|err| err.to_string())?,
+        spawn,
+    )
 }
 
 const CAP: u64 = 256 * 1024;

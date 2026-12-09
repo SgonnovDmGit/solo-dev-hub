@@ -180,24 +180,24 @@ impl<'a> ExchangeStorage<'a> {
             }
         }
         let own = self.read(self.approval.side)?;
-        let peer = match self.read(other(self.approval.side)) {
-            Ok(peer) => peer,
-            Err(e) => match self.authz {
-                // Withdrawal must not wait for the peer: consent is being
-                // revoked precisely when the peer may be unreachable. The
-                // unknown peer state is not absence; it advances nothing.
-                Authz::Revocation => match tempfile::tempdir() {
-                    Ok(bare) => Snapshot {
-                        bare,
-                        tip: None,
-                        files: None,
-                        lane: None,
-                        degraded: true,
-                    },
-                    Err(_) => return Err(e),
-                },
-                _ => return Err(e),
+        let peer = match self.authz {
+            // Withdrawal must not wait for the peer: consent is being
+            // revoked precisely when the peer may be unreachable, and no
+            // withdrawal operation reads the peer lane. Do not even contact
+            // it — a peer that answers only by network timeout would
+            // otherwise outlive the fresh-evidence window on every retry.
+            // The unknown peer state is not absence; it advances nothing.
+            Authz::Revocation => Snapshot {
+                bare: tempfile::tempdir().map_err(|_| Error::Read {
+                    repo: self.approval.binding.writer_repo(other(self.approval.side)).into(),
+                    detail: "cannot open an isolated bare cache".into(),
+                })?,
+                tip: None,
+                files: None,
+                lane: None,
+                degraded: true,
             },
+            Authz::Consent { .. } => self.read(other(self.approval.side))?,
         };
         Ok(Session {
             storage: self,
@@ -388,6 +388,21 @@ impl Session<'_, '_> {
         self.own.lane.is_some()
     }
 
+    /// This writer's own lane exists but its consent is withdrawn: a sender
+    /// lane carries the withdrawal tombstone, a recipient lane's
+    /// acknowledgement is in the retired set. An active route meeting its
+    /// own tombstone must disarm locally; only a consent freshly renewed
+    /// through the explicit approval ceremony may cross it.
+    pub(crate) fn own_tombstoned(&self) -> bool {
+        let Some(lane) = &self.own.lane else {
+            return false;
+        };
+        match self.storage.approval.side {
+            Side::Sender => !lane.active_offer(),
+            Side::Recipient => lane.active_consent().is_none(),
+        }
+    }
+
     pub(in crate::sync::topology) fn has_peer_offer(&self) -> bool {
         self.storage.approval.side == Side::Recipient
             && self.peer.lane.as_ref().is_some_and(Lane::active_offer)
@@ -532,6 +547,19 @@ impl Session<'_, '_> {
         at_spawn: &mut git_sync::PushSpawn<'_>,
     ) -> Result<Outcome> {
         self.storage.check()?;
+        // The revocation authority is withdrawal-only at the storage
+        // boundary, not just at its current caller: no delivery action and
+        // no consent re-arming ever passes it, however the lane looks.
+        if matches!(self.storage.authz, Authz::Revocation)
+            && !matches!(
+                action,
+                Action::WithdrawOffer | Action::RevokeAcknowledgement
+            )
+        {
+            return Err(Error::Invalid(
+                "REQ revocation session only withdraws this approval's consent",
+            ));
+        }
         let recheck_peer = !matches!(
             action,
             Action::Offer | Action::WithdrawOffer | Action::RevokeAcknowledgement

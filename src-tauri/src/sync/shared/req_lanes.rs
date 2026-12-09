@@ -732,3 +732,190 @@ impl<'a> Snapshot<'a> {
         ))
     }
 }
+
+
+/// Revocation-only owner authority: the DB-pinned trusted dev branch and
+/// its fetched remote tip. Source withdrawal never depends on compact
+/// chronology, participant document history, an enrolled checkout branch
+/// or HEAD, so a disabled share, an owner checkout on another branch or a
+/// missing compact chronology cannot strand active consent. The origin
+/// authority checks are preserved and the push is leased on the fetched
+/// tip, so a concurrent move of the owner ref is a retry, not a silent
+/// overwrite.
+pub(in crate::sync) struct OwnerRef<'a> {
+    git: &'a GitBinary,
+    root: &'a Path,
+    slug: String,
+    dev: String,
+    tip: String,
+}
+
+impl<'a> OwnerRef<'a> {
+    /// Returns `Ok(None)` when no control could ever have been published:
+    /// the repo never completed owner enrollment and is not enrolled now. A missing
+    /// dev ref after a successful fetch means the branch itself is gone,
+    /// which satisfies withdrawal the same way. An enrolled repo whose pin
+    /// is not written yet is a retry, never a silent skip.
+    pub fn fetch(
+        db: &AppDb,
+        git: &'a GitBinary,
+        repo: &Repository,
+        root: &'a Path,
+    ) -> Result<Option<Self>, String> {
+        let slug = repo
+            .github_name
+            .clone()
+            .ok_or("remote REQ writer has no GitHub identity")?;
+        let configured = git_sync::origin_url_of_worktree_root(git, root)?;
+        if !crate::git_ops::remote_matches_github(&configured, &slug) {
+            return Err("remote REQ checkout is not the registered writer worktree".into());
+        }
+        let pinned = crate::sync::shared_structure::read_shared_import(db, repo.id)
+            .pinned_dev_branch;
+        let dev = match pinned {
+            Some(dev) => dev,
+            None => {
+                let state = db.get_shared_state(repo.id).map_err(|e| e.to_string())?;
+                if state.shared_mode {
+                    return Err("shared enrollment has no trusted owner pin yet; retry".into());
+                }
+                return Ok(None);
+            }
+        };
+        maintenance::verify_bound_origin(git, root, &slug)?;
+        git_sync::fetch_shared_heads(git, root).map_err(|e| e.to_string())?;
+        let Some(tip) = git_sync::rev_parse(git, root, &remote_ref(&dev))? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            git,
+            root,
+            slug,
+            dev,
+            tip,
+        }))
+    }
+
+    fn check_tree_parents(&self, path: &str) -> Result<(), String> {
+        let parents: Vec<_> = path
+            .match_indices('/')
+            .map(|(i, _)| path[..i].to_owned())
+            .collect();
+        if parents.is_empty() {
+            return Err("remote REQ is not a scoped Git path".into());
+        }
+        let out = git_bytes(
+            self.git,
+            self.root,
+            &["--literal-pathspecs", "ls-tree", "-t", "-z", self.tip.as_str()],
+            &parents,
+        )?;
+        for record in split_nul(&out) {
+            let (meta, path) = record.split_once('\t').ok_or("invalid Git tree record")?;
+            if parents.iter().any(|p| p == path) && !meta.starts_with("040000 tree ") {
+                return Err(format!(
+                    "{path}: remote REQ Git ancestor is not a directory"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Exact bytes of one file at the pinned owner tip. `Ok(None)` when
+    /// absent: withdrawal is satisfied for that control.
+    pub fn read_blob(&self, path: &str, cap: u64) -> Result<Option<Vec<u8>>, String> {
+        self.check_tree_parents(path)?;
+        let output = git_bytes(
+            self.git,
+            self.root,
+            &["--literal-pathspecs", "ls-tree", "-z", self.tip.as_str()],
+            &[path.into()],
+        )?;
+        let listed = split_nul(&output);
+        let [record] = listed.as_slice() else {
+            return if listed.is_empty() {
+                Ok(None)
+            } else {
+                Err(format!("{path}: ambiguous Git path"))
+            };
+        };
+        let (meta, actual) = record.split_once('\t').ok_or("invalid Git tree record")?;
+        let mut words = meta.split(' ');
+        let (Some("100644" | "100755"), Some("blob"), Some(oid)) =
+            (words.next(), words.next(), words.next())
+        else {
+            return Err(format!("{path}: expected an exact regular Git file"));
+        };
+        if actual != path {
+            return Err(format!("{path}: expected an exact Git path"));
+        }
+        git_sync::blob_capped(self.git, self.root, oid, cap).map(Some)
+    }
+
+    /// Commit the replacement descriptor onto the pinned owner tip and push
+    /// it, leased on that tip. Origin authority and the unmoved owner ref
+    /// are re-verified inside the spawn fence, after which the checked push
+    /// result is the remote confirmation required for completion.
+    pub fn publish_control(
+        &self,
+        path: &str,
+        bytes: Vec<u8>,
+        spawn: &mut git_sync::PushSpawn<'_>,
+    ) -> Result<(), String> {
+        if !path
+            .strip_prefix(".sdh/remote-req/")
+            .and_then(|file| file.strip_suffix(".json"))
+            .is_some_and(|key| {
+                key.len() == 64 && key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+        {
+            return Err("attempted revocation publication outside the remote REQ control scope".into());
+        }
+        self.check_tree_parents(path)?;
+        let change = crate::git_sync::FileChange {
+            rel_path: path.into(),
+            content: Some(crate::git_sync::FileContent::Bytes(bytes)),
+        };
+        let Some(next) = git_sync::commit_files_onto_rev(
+            self.git,
+            self.root,
+            &self.tip,
+            &[change],
+            &format!("{SUBJECT}
+
+revoke remote req consent"),
+            SDH_COMMIT_NAME,
+            SDH_COMMIT_EMAIL,
+        )?
+        else {
+            return Ok(());
+        };
+        let tip = self.tip.clone();
+        let dev = self.dev.clone();
+        let slug = self.slug.clone();
+        let git = self.git;
+        let root = self.root;
+        let result = git_sync::push_refs_checked_at_spawn(
+            self.git,
+            self.root,
+            REMOTE,
+            &[(&next, &self.dev, Some(self.tip.as_str()))],
+            &mut |command| {
+                maintenance::verify_bound_origin(git, root, &slug)?;
+                if git_sync::rev_parse(git, root, &remote_ref(&dev))?.as_deref() != Some(tip.as_str()) {
+                    return Err("remote REQ owner authority moved during withdrawal; retry".into());
+                }
+                spawn(command)
+            },
+        )
+        .map_err(|(sent, err)| {
+            if sent {
+                format!("remote REQ withdrawal push already dispatched; refetch before retry: {err}")
+            } else {
+                err.to_string()
+            }
+        })?;
+        maintenance::check_push_results(1, &result)?;
+        Ok(())
+    }
+}

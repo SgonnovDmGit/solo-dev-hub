@@ -191,6 +191,20 @@ struct Installed {
     renewed_private: bool,
     revoked: bool,
     status: String,
+    /// Per direction: the current approval came straight from the explicit
+    /// consent ceremony and has not yet re-armed its lane. This is the only
+    /// permission to cross a withdrawal tombstone; an ordinary active pass
+    /// that meets one disarms itself instead of resurrecting the consent.
+    #[serde(default)]
+    reapproved: [bool; 2],
+    /// Per direction: the source control is remotely confirmed inactive or
+    /// absent / the exchange withdrawal is verifiably published. Completion
+    /// is tracked per component precisely because the two converge
+    /// independently; terminal revocation requires all four.
+    #[serde(default)]
+    revocation_source_done: [bool; 2],
+    #[serde(default)]
+    revocation_exchange_done: [bool; 2],
     #[serde(default)]
     refs: [[Option<String>; 2]; 2],
     #[serde(default)]
@@ -286,6 +300,21 @@ impl Installed {
 
     fn key(&self) -> Result<String, String> {
         key(&self.link, self.local_id)
+    }
+
+    /// Consent for this route is withdrawn, whether by the user's explicit
+    /// action or by the authoritative tombstone observed on this writer's
+    /// own lane. A fresh generation makes any later approval a distinct
+    /// renewal, the crossing permission is gone, and all completion
+    /// bookkeeping restarts.
+    fn disarm(&mut self) {
+        self.revoked = true;
+        self.consent_generation = Uuid::new_v4();
+        self.status = "revocation queued".into();
+        self.public_documents = Default::default();
+        self.reapproved = [false, false];
+        self.revocation_source_done = [false, false];
+        self.revocation_exchange_done = [false, false];
     }
 
     /// These files cannot share a basename-only directory with a legacy
@@ -516,7 +545,25 @@ impl Probe {
     }
 }
 
-fn probe(link: &Link, project_id: i64, local: &str, credentials: &Credentials) -> Probe {
+fn probe(
+    link: &Link,
+    project_id: i64,
+    local: &str,
+    credentials: &Credentials,
+    revocation_only: bool,
+) -> Probe {
+    // A revoked route needs exactly the writer fact: the peer endpoint may
+    // be gone precisely when revocation runs, and waiting for every other
+    // repository lookup would starve the withdrawal inside the freshness
+    // window. Active delivery still requires the full link evidence.
+    let repos = if revocation_only {
+        link.repos()
+            .into_iter()
+            .filter(|r| r.full_name.eq_ignore_ascii_case(local))
+            .collect()
+    } else {
+        link.repos()
+    };
     Probe {
         anchor: link.anchor.clone(),
         req: EvidenceRequest {
@@ -524,7 +571,7 @@ fn probe(link: &Link, project_id: i64, local: &str, credentials: &Credentials) -
             account: credentials.login.clone(),
             project_id,
             destination: local.into(),
-            repos: link.repos(),
+            repos,
             private_anchor_review: None,
         },
         credentials: credentials.clone(),
@@ -551,7 +598,7 @@ pub(super) fn requests(db: &AppDb) -> Vec<EvidenceRequest> {
                 if let Ok(key) = r.key() {
                     pending
                         .entry(key)
-                        .or_insert_with(|| probe(&r.link, r.project_id, r.local(), &auth));
+                        .or_insert_with(|| probe(&r.link, r.project_id, r.local(), &auth, r.revoked));
                 }
             }
         }
@@ -603,6 +650,7 @@ fn current_facts(db: &AppDb, row: &Row) -> Result<(Ticket, Evidence), String> {
             installed.project_id,
             installed.local(),
             &auth,
+            installed.revoked,
         )
     };
     let p = pending.entry(key).or_insert_with(make);
