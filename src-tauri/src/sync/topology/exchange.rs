@@ -17,7 +17,15 @@ pub(crate) use storage::{Continuity, ExchangeStorage, Session};
 
 pub const BRANCH: &str = "sdh/req-exchange";
 const REF: &str = "refs/heads/sdh/req-exchange";
+// Production freshness bounds how long one interactive verification of the
+// writer and endpoints may authorize wire operations. Test fixtures verify
+// once and then run multi-minute choreographies they cannot re-verify
+// inside, exactly like the evidence tickets in remote_req — and no test
+// derives meaning from wall-clock expiry itself.
+#[cfg(not(test))]
 const FRESH_SECONDS: u64 = 90;
+#[cfg(test)]
+const FRESH_SECONDS: u64 = 3600;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
