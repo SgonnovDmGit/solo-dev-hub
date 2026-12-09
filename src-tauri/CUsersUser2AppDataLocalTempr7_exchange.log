@@ -1,0 +1,31 @@
+running 16 tests
+test sync::topology::exchange::tests::endpoint_evidence_requires_fresh_authenticated_exact_distinct_repository_ids ... ok
+test sync::topology::exchange::tests::pre_attestation_lanes_hold_then_heal_on_republish ... ok
+test sync::topology::exchange::tests::rejects_unbound_wrong_writer_and_over_budget_wire ... ok
+test sync::topology::exchange::tests::foreign_tree_and_peer_read_failure_do_not_create_writer_ref ... ok
+test sync::topology::exchange::tests::blind_retirement_of_never_published_consent_stays_off_the_route_tree ... ok
+test sync::topology::exchange::tests::discovers_from_canonical_bare_objects_and_verifies_non_shared_writer_checkout_separately ... ok
+test sync::topology::exchange::tests::a_private_offer_cannot_complete_a_publicly_renewed_handshake has been running for over 60 seconds
+test sync::topology::exchange::tests::blind_retirement_at_the_route_limit_stays_readable has been running for over 60 seconds
+test sync::topology::exchange::tests::mismatched_scope_public_payload_or_revoked_ack_does_not_authorize_send has been running for over 60 seconds
+test sync::topology::exchange::tests::permitted_bare_read_does_not_mean_permitted_own_write has been running for over 60 seconds
+test sync::topology::exchange::tests::remote_req_proves_long_fast_forward_in_batches_but_rejects_rewind has been running for over 60 seconds
+test sync::topology::exchange::tests::remote_req_ref_race_stale_response_close_and_callback_cannot_regress has been running for over 60 seconds
+test sync::topology::exchange::tests::remote_req_round_trip_leaves_response_open_and_retains_exact_close_after_prune has been running for over 60 seconds
+test sync::topology::exchange::tests::reused_recipient_slug_cannot_adopt_old_exchange has been running for over 60 seconds
+test sync::topology::exchange::tests::revocation_session_publishes_only_withdrawal_actions has been running for over 60 seconds
+test sync::topology::exchange::tests::revoke_before_first_acknowledgement_retires_the_consent has been running for over 60 seconds
+test sync::topology::exchange::tests::reused_recipient_slug_cannot_adopt_old_exchange ... ok
+test sync::topology::exchange::tests::remote_req_proves_long_fast_forward_in_batches_but_rejects_rewind ... ok
+test sync::topology::exchange::tests::revocation_session_publishes_only_withdrawal_actions ... ok
+test sync::topology::exchange::tests::permitted_bare_read_does_not_mean_permitted_own_write ... ok
+test sync::topology::exchange::tests::revoke_before_first_acknowledgement_retires_the_consent ... ok
+test sync::topology::exchange::tests::mismatched_scope_public_payload_or_revoked_ack_does_not_authorize_send ... ok
+test sync::topology::exchange::tests::blind_retirement_at_the_route_limit_stays_readable ... ok
+test sync::topology::exchange::tests::remote_req_round_trip_leaves_response_open_and_retains_exact_close_after_prune ... ok
+test sync::topology::exchange::tests::a_private_offer_cannot_complete_a_publicly_renewed_handshake ... ok
+test sync::topology::exchange::tests::remote_req_ref_race_stale_response_close_and_callback_cannot_regress ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 1444 filtered out; finished in 154.37s
+
+EXCHANGE-DONE

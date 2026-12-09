@@ -193,7 +193,7 @@ impl<'a> ExchangeStorage<'a> {
     /// clamped to the time actually remaining before the deadline. An
     /// already expired deadline leaves a token slice — the operation fails
     /// fast and the pass defers to the next ticket instead of blocking.
-    fn io_budget(&self, cap: std::time::Duration) -> std::time::Duration {
+    pub(crate) fn io_budget(&self, cap: std::time::Duration) -> std::time::Duration {
         match self.deadline {
             None => cap,
             Some(deadline) => cap.min(

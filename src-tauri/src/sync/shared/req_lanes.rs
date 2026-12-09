@@ -852,6 +852,27 @@ impl<'a> OwnerRef<'a> {
         }))
     }
 
+    /// Integration-fixture constructor: the tests seed the owner branch in
+    /// an isolated local remote themselves and pin the exact tip the pass
+    /// would have fetched, including deliberately stale leases for the
+    /// two-installation convergence cases.
+    #[cfg(test)]
+    pub(in crate::sync) fn for_test(
+        git: &'a GitBinary,
+        root: &'a Path,
+        slug: &str,
+        dev: &str,
+        tip: &str,
+    ) -> Self {
+        Self {
+            git,
+            root,
+            slug: slug.into(),
+            dev: dev.into(),
+            tip: tip.into(),
+        }
+    }
+
     fn check_tree_parents(&self, path: &str) -> Result<(), String> {
         let parents: Vec<_> = path
             .match_indices('/')

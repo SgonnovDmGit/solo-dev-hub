@@ -760,6 +760,61 @@ fn rejects_unbound_wrong_writer_and_over_budget_wire() {
     }
 }
 
+/// The revocation deadline machinery under a controlled clock: a session
+/// whose ticket is nearly expired reports pressure and clamps every
+/// operation budget to the remaining slice, while a session with a full
+/// ticket keeps the generous caps. Under pressure the continuity proof
+/// defers optional history work instead of starting it.
+#[test]
+fn revocation_deadline_clamps_io_and_defers_under_pressure() {
+    let x = Fixture::new(Audience::Private);
+    let full = ExchangeStorage::for_revocation(
+        &x.git,
+        &x.writers[0],
+        &x.approvals[0],
+        x.attestation.clone(),
+        std::time::Instant::now() + std::time::Duration::from_secs(3600),
+    )
+    .unwrap();
+    assert!(!full.under_pressure());
+    assert_eq!(
+        full.io_budget(std::time::Duration::from_secs(20)),
+        std::time::Duration::from_secs(20)
+    );
+
+    let nearly = ExchangeStorage::for_revocation(
+        &x.git,
+        &x.writers[0],
+        &x.approvals[0],
+        x.attestation.clone(),
+        std::time::Instant::now() + std::time::Duration::from_secs(5),
+    )
+    .unwrap();
+    assert!(nearly.under_pressure());
+    let clamped = nearly.io_budget(std::time::Duration::from_secs(20));
+    assert!(
+        clamped <= std::time::Duration::from_secs(5),
+        "budget must clamp to the remaining ticket: {clamped:?}"
+    );
+    assert!(clamped >= std::time::Duration::from_millis(250));
+
+    // An already expired ticket still leaves a token slice: the operation
+    // fails fast and the pass defers, rather than blocking the thread.
+    let expired = ExchangeStorage::for_revocation(
+        &x.git,
+        &x.writers[0],
+        &x.approvals[0],
+        x.attestation.clone(),
+        std::time::Instant::now() - std::time::Duration::from_secs(1),
+    )
+    .unwrap();
+    assert!(expired.under_pressure());
+    assert_eq!(
+        expired.io_budget(std::time::Duration::from_secs(20)),
+        std::time::Duration::from_millis(250)
+    );
+}
+
 #[test]
 fn foreign_tree_and_peer_read_failure_do_not_create_writer_ref() {
     let x = Fixture::new(Audience::Private);

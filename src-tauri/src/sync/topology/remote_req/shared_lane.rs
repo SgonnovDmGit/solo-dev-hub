@@ -1453,4 +1453,200 @@ mod tests {
         assert!(fence.allows(&stale, b"new authored bytes"));
         assert!(!fence.allows(&marker, b"existing bytes"));
     }
+
+    // ------------------------------------------------------------------
+    // Two-installation integration coverage of source withdrawal against
+    // real Git fixtures: the owner ref lives in an isolated local remote,
+    // seeded per case, and the final remote tip is inspected byte-for-byte.
+    // ------------------------------------------------------------------
+
+    fn owner_git(path: &Path, args: &[&str]) -> String {
+        let out = git_sync::run_ok(&GitBinary(std::path::PathBuf::from("git")), path, args).unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    struct OwnerFixture {
+        _bare: tempfile::TempDir,
+        work: tempfile::TempDir,
+        bare_path: String,
+    }
+
+    fn owner_fixture() -> OwnerFixture {
+        let bare = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let bare_path = bare.path().to_str().unwrap().replace('\\', "/");
+        owner_git(bare.path(), &["init", "--bare", "-b", "dev"]);
+        owner_git(work.path(), &["init", "-b", "dev"]);
+        std::fs::write(work.path().join("README.md"), b"fixture").unwrap();
+        owner_git(work.path(), &["add", "README.md"]);
+        owner_git(
+            work.path(),
+            &[
+                "-c", "user.name=Fixture",
+                "-c", "user.email=fixture@example.invalid",
+                "-c", "commit.gpgsign=false",
+                "commit", "-m", "initial",
+            ],
+        );
+        owner_git(work.path(), &["remote", "add", "origin", &bare_path]);
+        owner_git(work.path(), &["push", "-u", "origin", "dev"]);
+        OwnerFixture { _bare: bare, work, bare_path }
+    }
+
+    impl OwnerFixture {
+        fn seed_control(&self, rel: &str, bytes: &[u8]) {
+            let full = self.work.path().join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, bytes).unwrap();
+            owner_git(self.work.path(), &["add", rel]);
+            owner_git(
+                self.work.path(),
+                &[
+                    "-c", "user.name=Fixture",
+                    "-c", "user.email=fixture@example.invalid",
+                    "-c", "commit.gpgsign=false",
+                    "commit", "-m", "seed control",
+                ],
+            );
+            owner_git(self.work.path(), &["push", "origin", "dev"]);
+        }
+
+        fn tip(&self) -> String {
+            owner_git(self.work.path(), &["rev-parse", "refs/remotes/origin/dev"])
+        }
+
+        fn owner<'a>(&'a self, git: &'a GitBinary, tip: &str) -> crate::sync::shared::req_lanes::OwnerRef<'a> {
+            crate::sync::shared::req_lanes::OwnerRef::for_test(
+                git,
+                self.work.path(),
+                "parentowner/parent-repo",
+                "dev",
+                tip,
+            )
+        }
+
+        fn remote_control(&self, rel: &str) -> Option<Vec<u8>> {
+            let git = GitBinary(std::path::PathBuf::from("git"));
+            let out = git_sync::run_ok(
+                &git,
+                Path::new(&self.bare_path),
+                &["show", &format!("dev:{rel}")],
+            );
+            out.ok().map(|o| o.stdout)
+        }
+    }
+
+    fn writer_repo_fixture() -> Repository {
+        Repository {
+            id: 1,
+            project_id: Some(1),
+            github_name: Some("parentowner/parent-repo".into()),
+            github_url: None,
+            role: Some("server".into()),
+            description: None,
+            language: None,
+            last_pushed_at: None,
+            added_at: String::new(),
+            updated_at: String::new(),
+            local_path: None,
+            github_id: Some(11),
+            deploy_target: None,
+        }
+    }
+
+    fn control_json(scope: &Scope) -> Vec<u8> {
+        serde_json::to_vec(scope).unwrap()
+    }
+
+    fn parse_retirement(bytes: &[u8]) -> BTreeSet<Uuid> {
+        // The final owner tip must carry the opaque record only: no binding,
+        // no endpoint identity, no anchor identity anywhere in the bytes.
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(
+            !text.contains("parentowner")
+                && !text.contains("msowner")
+                && !text.contains("parent-repo")
+                && !text.contains("ms-repo")
+                && !text.contains("binding"),
+            "retirement evidence leaked topology: {text}"
+        );
+        let Control::Retirement(retired) = parse_control(bytes, "x").unwrap() else {
+            panic!("final owner tip must carry the opaque retirement record: {text}");
+        };
+        retired
+    }
+
+    #[test]
+    fn withdrawal_integration_missing_matching_and_older_inactive() {
+        let git = GitBinary(std::path::PathBuf::from("git"));
+        let mut spawn = |cmd: &mut std::process::Command| cmd.spawn().map_err(|e| e.to_string());
+
+        // --- Case 1: the control was never published (missing). Withdrawal
+        // writes the opaque retirement fencing exactly the withdrawn
+        // generation, and nothing identifying reaches the owner branch.
+        let fixture = owner_fixture();
+        let scope = fixture_scope();
+        let withdrawn = scope.consent;
+        let path = scope.control().unwrap();
+        let repo = writer_repo_fixture();
+        let pre_tip = fixture.tip();
+        let mut owner = fixture.owner(&git, &pre_tip);
+        deactivate(&scope, Some(withdrawn), &mut owner, &repo, &mut spawn).unwrap();
+        let retired = parse_retirement(&fixture.remote_control(&path).expect("retirement record published"));
+        assert!(retired.contains(&withdrawn), "{retired:?}");
+        assert_eq!(retired.len(), 1);
+
+        // --- Two-installation convergence: a sibling whose lease still
+        // pins the pre-withdrawal tip cannot certify anything through the
+        // stale authority — the spawn fence refuses the dispatch...
+        let mut stale = fixture.owner(&git, &pre_tip);
+        let err = deactivate(&scope, Some(withdrawn), &mut stale, &repo, &mut spawn)
+            .expect_err("a stale lease must not dispatch");
+        assert!(err.contains("moved") || err.contains("retry"), "{err}");
+        // ...and a refetched installation completes idempotently against
+        // the already durable evidence.
+        let mut fresh = fixture.owner(&git, &fixture.tip());
+        deactivate(&scope, Some(withdrawn), &mut fresh, &repo, &mut spawn).unwrap();
+
+        // --- Case 2: a live descriptor of exactly the withdrawn generation
+        // (matching). The deactivation replaces it with the opaque record —
+        // the cleartext binding leaves the branch in the same write.
+        let fixture2 = owner_fixture();
+        let scope2 = fixture_scope();
+        let withdrawn2 = scope2.consent;
+        let path2 = scope2.control().unwrap();
+        fixture2.seed_control(&path2, &control_json(&scope2));
+        let mut owner2 = fixture2.owner(&git, &fixture2.tip());
+        deactivate(&scope2, Some(withdrawn2), &mut owner2, &repo, &mut spawn).unwrap();
+        let retired2 = parse_retirement(&fixture2.remote_control(&path2).expect("retirement replaces descriptor"));
+        assert!(retired2.contains(&withdrawn2));
+
+        // --- Case 3: a legacy inactive descriptor of an older generation A
+        // withdrawing generation B. The final evidence retires both: the
+        // inactive generation folds in, the withdrawal adds its own.
+        let fixture3 = owner_fixture();
+        let scope3 = fixture_scope();
+        let withdrawn3 = scope3.consent;
+        let mut legacy = scope3.clone();
+        legacy.consent = Uuid::new_v4();
+        legacy.active = false;
+        let older = legacy.consent;
+        let path3 = scope3.control().unwrap();
+        fixture3.seed_control(&path3, &control_json(&legacy));
+        let mut owner3 = fixture3.owner(&git, &fixture3.tip());
+        deactivate(&scope3, Some(withdrawn3), &mut owner3, &repo, &mut spawn).unwrap();
+        let retired3 = parse_retirement(&fixture3.remote_control(&path3).expect("merged retirement"));
+        assert!(retired3.contains(&older), "{retired3:?}");
+        assert!(retired3.contains(&withdrawn3), "{retired3:?}");
+
+        // --- Legacy unattributed rows never certify through any of these
+        // states: the cleanup must surface as unresolved.
+        let fixture4 = owner_fixture();
+        let scope4 = fixture_scope();
+        let mut owner4 = fixture4.owner(&git, &fixture4.tip());
+        let err = deactivate(&scope4, None, &mut owner4, &repo, &mut spawn)
+            .expect_err("unattributed withdrawal must not complete");
+        assert!(err.contains("unresolved"), "{err}");
+        assert!(fixture4.remote_control(&scope4.control().unwrap()).is_none());
+    }
 }
