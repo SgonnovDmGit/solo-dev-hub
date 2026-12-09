@@ -700,6 +700,10 @@ pub struct Progress {
     pub acknowledged: bool,
     pub open: Option<OpenRequest>,
     pub closed: Vec<ClosedRequest>,
+    /// Every retired revision of this name, however it retired. The wire
+    /// never re-activates these exact bytes, so scheduling them again only
+    /// starves later filenames: reconciliation treats them as terminal.
+    pub retired: Vec<Revision>,
 }
 
 /// Durable on-install compare-and-swap state for one exact route/name.

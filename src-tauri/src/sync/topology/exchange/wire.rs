@@ -14,6 +14,13 @@ struct Offer {
     binding: Binding,
     #[serde(default)]
     withdrawn: bool,
+    /// Causal generation of withdrawals on this lane: incremented exactly on
+    /// each active-to-withdrawn transition, never reset by a re-offer. Two
+    /// successive withdrawals can otherwise produce byte-identical tombstone
+    /// content, and a renewal authorization bound to one withdrawal must
+    /// never cross a later one.
+    #[serde(default)]
+    withdrawals: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -91,6 +98,7 @@ impl Lane {
                 offer: Offer {
                     binding: binding.clone(),
                     withdrawn: false,
+                    withdrawals: 0,
                 },
                 requests: Vec::new(),
             },
@@ -283,6 +291,18 @@ impl Lane {
             .chain(received.iter().map(|r| &r.name))
     }
 
+    /// Causal generation of the withdrawal state on this lane: the sender
+    /// offer's withdrawal counter, or the recipient retired-consent count.
+    /// Monotone per lane; a fresh withdrawal always increases it.
+    pub(super) fn withdrawal_generation(&self) -> u64 {
+        match &self.wire {
+            Wire::Sender { offer, .. } => offer.withdrawals,
+            Wire::Recipient {
+                revoked_consents, ..
+            } => revoked_consents.len() as u64,
+        }
+    }
+
     pub(super) fn active_consent(&self) -> Option<uuid::Uuid> {
         match &self.wire {
             Wire::Recipient {
@@ -367,6 +387,7 @@ pub(super) fn progress(
                 .map(|r| r.markdown.clone()),
         }
     });
+    let retired = sent.retired.iter().map(|r| r.body.clone()).collect();
     let closed = sent
         .retired
         .iter()
@@ -384,6 +405,7 @@ pub(super) fn progress(
         acknowledged,
         open,
         closed,
+        retired,
     }
 }
 
@@ -402,8 +424,15 @@ pub(super) fn apply(
         }
         return Ok(next);
     }
-    if matches!(action, Action::WithdrawOffer) && side == Side::Sender && own.is_some() {
+    // Withdrawal is not conditioned on a published lane: consent that was
+    // approved locally but never reached the wire must still be retired
+    // there, or a still-active copy of the approval could create the first
+    // acknowledgement/offer later with an empty retired set.
+    if matches!(action, Action::WithdrawOffer) && side == Side::Sender {
         if let Wire::Sender { offer, requests } = &mut next.wire {
+            if !offer.withdrawn {
+                offer.withdrawals += 1;
+            }
             offer.withdrawn = true;
             // Withdrawal retires the consent, not the proof of what was
             // already closed. Active bodies lose their delivery and retire
@@ -453,7 +482,7 @@ pub(super) fn apply(
         }
         return Ok(next);
     }
-    if matches!(action, Action::RevokeAcknowledgement) && side == Side::Recipient && own.is_some() {
+    if matches!(action, Action::RevokeAcknowledgement) && side == Side::Recipient {
         if let Wire::Recipient {
             acknowledgement,
             revoked_consents,

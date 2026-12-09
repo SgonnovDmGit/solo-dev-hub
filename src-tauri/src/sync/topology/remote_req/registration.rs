@@ -598,8 +598,11 @@ pub(crate) fn approve(
                 }
                 if row.installed.revoked {
                     // A revoked route must finish publishing the revoke under the
-                    // previous consent before new consent can activate it.
-                    if row.installed.status != "revoked" {
+                    // previous consent before new consent can activate it. The
+                    // predicate is the same completion bookkeeping the pass
+                    // uses, never the display status: a legacy row persisted
+                    // before completion tracking must reconcile first.
+                    if !row.installed.revocation_complete() {
                         return Err(
                             "finish the queued remote REQ revocation before renewing consent"
                                 .into(),
@@ -612,6 +615,7 @@ pub(crate) fn approve(
                     row.installed.renewed_private = audience == Audience::Private;
                     row.installed.public_documents = Default::default();
                     row.installed.reapproved = [true, true];
+                    row.installed.crossing_tip = [None, None];
                     row.installed.revocation_source_done = [false, false];
                     row.installed.revocation_exchange_done = [false, false];
                     row.installed.audiences = audiences(&facts);
@@ -641,7 +645,8 @@ pub(crate) fn approve(
                     renewed_private: false,
                     revoked: false,
                     status: "queued".into(),
-                    reapproved: [true, true],
+                    reapproved: [false, false],
+                    crossing_tip: [None, None],
                     revocation_source_done: [false, false],
                     revocation_exchange_done: [false, false],
                     refs: Default::default(),

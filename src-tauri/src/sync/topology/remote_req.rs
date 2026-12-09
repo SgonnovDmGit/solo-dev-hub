@@ -205,6 +205,13 @@ struct Installed {
     revocation_source_done: [bool; 2],
     #[serde(default)]
     revocation_exchange_done: [bool; 2],
+    /// Per direction: the exact causal withdrawal generation of the
+    /// tombstone the current approval is authorized to cross, bound at
+    /// first observation after the ceremony. A retry may cross only that
+    /// identical generation; a newer withdrawal increases it and voids the
+    /// authorization, so no approval can ever cross two withdrawals.
+    #[serde(default)]
+    crossing_tip: [Option<u64>; 2],
     #[serde(default)]
     refs: [[Option<String>; 2]; 2],
     #[serde(default)]
@@ -315,6 +322,17 @@ impl Installed {
         self.reapproved = [false, false];
         self.revocation_source_done = [false, false];
         self.revocation_exchange_done = [false, false];
+        self.crossing_tip = [None, None];
+    }
+
+    /// Terminal revocation: every per-direction component — the remotely
+    /// confirmed source control and the published exchange withdrawal — is
+    /// verifiably done. One predicate for the terminal skip, the renewal
+    /// gate and probe scheduling, so a legacy row without the arrays can
+    /// never slip through a status-string check.
+    pub(super) fn revocation_complete(&self) -> bool {
+        self.revocation_source_done == [true, true]
+            && self.revocation_exchange_done == [true, true]
     }
 
     /// These files cannot share a basename-only directory with a legacy
@@ -594,7 +612,7 @@ pub(super) fn requests(db: &AppDb) -> Vec<EvidenceRequest> {
     if let Ok(rows) = rows_with(&conn) {
         for row in rows {
             let r = row.installed;
-            if r.login == auth.login && !(r.revoked && r.status == "revoked") {
+            if r.login == auth.login && !(r.revoked && r.revocation_complete()) {
                 if let Ok(key) = r.key() {
                     pending
                         .entry(key)

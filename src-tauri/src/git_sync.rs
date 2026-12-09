@@ -680,6 +680,63 @@ fn fetch_structural_ref(
         .ok_or_else(|| "structural ref is absent".into())
 }
 
+/// Lightweight existence check of one remote branch: no object transfer.
+/// `Ok(None)` means the remote answered and the branch is not there.
+pub(crate) fn ls_remote_branch(
+    git: &GitBinary,
+    repo: &Path,
+    remote: &str,
+    branch: &str,
+) -> Result<Option<String>, NetError> {
+    validate_branch(branch).map_err(|message| NetError {
+        kind: NetErrorKind::Other,
+        message,
+    })?;
+    let spec = format!("refs/heads/{branch}");
+    let out = run_git(
+        git,
+        repo,
+        &["ls-remote", remote, &spec],
+        &net_opts(&net_env(), NET_TIMEOUT),
+    )
+    .map_err(net_error_from_run)?;
+    if !out.status.success() {
+        return Err(net_error_from_output("ls-remote", &out));
+    }
+    let text = stdout_text(&out);
+    let Some(line) = text.lines().next() else {
+        return Ok(None);
+    };
+    let Some((oid, name)) = line.split_once('\t') else {
+        return Ok(None);
+    };
+    Ok((name == spec).then(|| oid.to_owned()))
+}
+
+/// Fetch exactly one remote branch into its tracking ref. Unlike an
+/// all-heads fetch this costs one ref negotiation, so a revocation pass
+/// does not spend its authority window on unrelated refs.
+pub(crate) fn fetch_one_head(
+    git: &GitBinary,
+    repo: &Path,
+    remote: &str,
+    branch: &str,
+) -> Result<(), NetError> {
+    validate_branch(branch).map_err(|message| NetError {
+        kind: NetErrorKind::Other,
+        message,
+    })?;
+    let refspec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
+    fetch_args_observed(
+        git,
+        repo,
+        remote,
+        NET_TIMEOUT,
+        &["--prune", "--no-tags", "--refmap=", &refspec],
+        |_| {},
+    )
+}
+
 pub(crate) fn fetch_shared_heads_observed(
     git: &GitBinary,
     repo: &Path,

@@ -403,6 +403,13 @@ impl Session<'_, '_> {
         }
     }
 
+    /// Causal generation of this writer's own lane withdrawal state, when
+    /// the lane exists. A renewal authorization binds the exact generation
+    /// it may cross; a newer withdrawal voids it.
+    pub(crate) fn own_withdrawal_generation(&self) -> Option<u64> {
+        self.own.lane.as_ref().map(Lane::withdrawal_generation)
+    }
+
     pub(in crate::sync::topology) fn has_peer_offer(&self) -> bool {
         self.storage.approval.side == Side::Recipient
             && self.peer.lane.as_ref().is_some_and(Lane::active_offer)

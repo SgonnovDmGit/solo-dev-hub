@@ -462,6 +462,20 @@ fn run_route(
         let (repo, writer) =
             registration::revocation_writer(db, git, &route, &facts, ticket.issued)?;
         let mut problems = Vec::new();
+        // One shared source observation per pass: both directions read the
+        // same owner ref, and a slow all-heads fetch must not be paid twice
+        // inside one authority window. Once both source components are done
+        // no fetch happens at all; exchange cleanup is independent of the
+        // outcome either way.
+        let root = Path::new(repo.local_path.as_deref().unwrap());
+        let source_needed = [false, true]
+            .iter()
+            .any(|r| !row.installed.revocation_source_done[usize::from(*r)]);
+        let owner = if source_needed {
+            crate::sync::shared::req_lanes::OwnerRef::fetch(db, git, &repo, root)
+        } else {
+            Ok(None)
+        };
         // Public source disclosure is fenced first in both directions,
         // before the first exchange operation: it must not wait for the
         // peer, the exchange ref or the other direction.
@@ -469,10 +483,9 @@ fn run_route(
             let i = usize::from(reverse);
             let scope = shared_lane::Scope::new(&route, reverse);
             if scope.is_public() && !row.installed.revocation_source_done[i] {
-                match revoke_source_control(db, git, row, &route, &repo, reverse, &ticket) {
+                match revoke_source_control(db, row, &route, &repo, reverse, &ticket, &owner) {
                     Ok(()) => {
                         row.installed.revocation_source_done[i] = true;
-                        let root = Path::new(repo.local_path.as_deref().unwrap());
                         if let Err(e) =
                             save_authorized(db, row, &ticket.credentials, Some(&ticket), Some(root))
                         {
@@ -488,7 +501,7 @@ fn run_route(
         }
         for reverse in [false, true] {
             if let Err(e) =
-                run_direction_revoked(db, git, row, &route, &repo, &writer, reverse, &ticket)
+                run_direction_revoked(db, git, row, &route, &repo, &writer, reverse, &ticket, &owner)
             {
                 let pair = route.link.route(reverse);
                 problems.push(format!("{} → {}: {e}", pair.sender, pair.recipient));
@@ -535,7 +548,15 @@ fn run_route(
             Ok(needs_ack) => awaiting |= needs_ack,
             Err(e) => {
                 let pair = route.link.route(reverse);
-                problems.push(format!("{} → {}: {e}", pair.sender, pair.recipient));
+                let prefixed = format!("{} → {}: {e}", pair.sender, pair.recipient);
+                if row.installed.revoked {
+                    // The direction just disarmed this route: the pass must
+                    // not run the other direction with the cloned,
+                    // still-active approvals and grants — it could deliver
+                    // after revocation has already been persisted.
+                    return Err(prefixed);
+                }
+                problems.push(prefixed);
             }
         }
     }
@@ -566,6 +587,7 @@ fn run_direction_revoked(
     writer: &exchange::LocalWriter,
     reverse: bool,
     ticket: &Ticket,
+    owner: &Result<Option<crate::sync::shared::req_lanes::OwnerRef<'_>>, String>,
 ) -> Result<(), String> {
     let i = usize::from(reverse);
     let root = Path::new(repo.local_path.as_deref().unwrap());
@@ -575,7 +597,7 @@ fn run_direction_revoked(
     // Public controls of both directions were already fenced before the
     // first exchange operation; the private one is due here.
     if !scope.is_public() && !row.installed.revocation_source_done[i] {
-        match revoke_source_control(db, git, row, route, repo, reverse, ticket) {
+        match revoke_source_control(db, row, route, repo, reverse, ticket, owner) {
             Ok(()) => {
                 row.installed.revocation_source_done[i] = true;
                 if let Err(e) = save_authorized(db, row, &ticket.credentials, Some(ticket), Some(root))
@@ -613,22 +635,25 @@ fn run_direction_revoked(
 /// inversion push (or a verified absent/inactive descriptor).
 fn revoke_source_control(
     db: &AppDb,
-    git: &GitBinary,
     row: &mut Row,
     route: &Installed,
     repo: &Repository,
     reverse: bool,
     ticket: &Ticket,
+    owner: &Result<Option<crate::sync::shared::req_lanes::OwnerRef<'_>>, String>,
 ) -> Result<(), String> {
     let root = Path::new(repo.local_path.as_deref().unwrap());
     let scope = shared_lane::Scope::new(route, reverse);
-    let Some(owner) = crate::sync::shared::req_lanes::OwnerRef::fetch(db, git, repo, root)? else {
-        return Ok(());
+    let owner = match owner {
+        // No enrollment evidence of any kind: nothing was ever published.
+        Ok(None) => return Ok(()),
+        Ok(Some(owner)) => owner,
+        Err(e) => return Err(e.clone()),
     };
     let mut spawn = |cmd: &mut std::process::Command| {
         with_route(db, row, ticket, root, || cmd.spawn().map_err(io_error))
     };
-    shared_lane::deactivate(&scope, &owner, repo, &mut spawn)
+    shared_lane::deactivate(&scope, owner, repo, &mut spawn)
 }
 
 /// Withdrawal of exactly this approval's own consent on the writer's own
@@ -668,18 +693,20 @@ fn withdraw_exchange_lane(
         .map_err(exchange_error)?;
     row.installed.refs[i] = checked;
     save_authorized(db, row, &ticket.credentials, Some(ticket), Some(root))?;
-    if session.has_own_lane() {
-        publish_checked(db, row, ticket, root, None, |spawn| {
-            session.publish_at_spawn(
-                if route.side(reverse) == Side::Recipient {
-                    Action::RevokeAcknowledgement
-                } else {
-                    Action::WithdrawOffer
-                },
-                spawn,
-            )
-        })?;
-    }
+    // Even a lane that never existed is published: consent approved
+    // locally but never reached on the wire must still be retired there,
+    // or a still-active copy of the approval could create the first
+    // acknowledgement or offer later against an empty retired set.
+    publish_checked(db, row, ticket, root, None, |spawn| {
+        session.publish_at_spawn(
+            if route.side(reverse) == Side::Recipient {
+                Action::RevokeAcknowledgement
+            } else {
+                Action::WithdrawOffer
+            },
+            spawn,
+        )
+    })?;
     Ok(())
 }
 
@@ -747,15 +774,36 @@ fn run_direction(
     // evidence that consent was revoked. An ordinary active pass never
     // re-arms it: the route disarms locally and waits for an explicit
     // re-approval. Only a consent freshly allocated by the approval
-    // ceremony itself may cross the tombstone, and exactly once.
-    let crossing = session.own_tombstoned() && row.installed.reapproved[i];
-    if session.own_tombstoned() && !row.installed.reapproved[i] {
-        row.installed.disarm();
-        save_authorized(db, row, &ticket.credentials, Some(ticket), Some(root))?;
-        return Err("remote REQ consent was withdrawn outside this installation; renewal requires an explicit re-approval".into());
-    }
-    if session.has_own_lane() && !session.own_tombstoned() && row.installed.reapproved[i] {
+    // ceremony itself may cross the tombstone, and only the exact causal
+    // withdrawal generation first observed after that ceremony: a newer
+    // withdrawal voids the authorization instead of being crossed, and an
+    // ambiguous publication is recoverable only against the identical
+    // generation — never as a second crossing.
+    let mut crossing = false;
+    if session.own_tombstoned() {
+        let generation = session.own_withdrawal_generation().unwrap_or(0);
+        let authorized = row.installed.reapproved[i]
+            && match row.installed.crossing_tip[i] {
+                None => true,
+                Some(bound) => bound == generation,
+            };
+        if !authorized {
+            row.installed.disarm();
+            save_authorized(db, row, &ticket.credentials, Some(ticket), Some(root))?;
+            return Err("remote REQ consent was withdrawn outside this installation; renewal requires an explicit re-approval".into());
+        }
+        if row.installed.crossing_tip[i].is_none() {
+            row.installed.crossing_tip[i] = Some(generation);
+            save_authorized(db, row, &ticket.credentials, Some(ticket), Some(root))?;
+        }
+        crossing = true;
+    } else if session.has_own_lane()
+        && (row.installed.reapproved[i] || row.installed.crossing_tip[i].is_some())
+    {
+        // An active lane recovers any ambiguous crossing publication
+        // without granting another one.
         row.installed.reapproved[i] = false;
+        row.installed.crossing_tip[i] = None;
         save_authorized(db, row, &ticket.credentials, Some(ticket), Some(root))?;
     }
     let probe_name = ReqName::new("REQ-status.md").map_err(exchange_error)?;
@@ -785,6 +833,7 @@ fn run_direction(
             // crossing itself: any later revocation, however quickly it
             // lands, is honoured instead of re-armed by this approval.
             row.installed.reapproved[i] = false;
+            row.installed.crossing_tip[i] = None;
             save_authorized(db, row, &ticket.credentials, Some(ticket), Some(root))?;
         }
         session = storage.snapshot().map_err(exchange_error)?;
@@ -1483,6 +1532,16 @@ impl LaneDoc<'_> {
                     }
                     self.save()?;
                 } else if self.authored(Artifact::Body, &text)? {
+                    if progress
+                        .retired
+                        .iter()
+                        .any(|r| *r == Revision::of(text.as_bytes()))
+                    {
+                        // The wire never re-activates retired exact bytes:
+                        // scheduling them again would only starve every
+                        // later filename behind an AlreadyCurrent break.
+                        return Ok(None);
+                    }
                     return Ok(Some(Work::Send {
                         name: self.name.clone(),
                         expected: progress.open.map(|p| p.request.body),
