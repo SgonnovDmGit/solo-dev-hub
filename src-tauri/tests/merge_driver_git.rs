@@ -89,6 +89,142 @@ fn git_merge_uses_the_registered_driver() {
 const PATH: &str = "docs/todo.md";
 const LEDGER: &str = ".sdh/edit-clocks/docs--todo.md.json";
 
+#[test]
+fn real_drivers_merge_verified_compact_chronology() {
+    let dir = TempDir::new().unwrap();
+    let d = dir.path();
+    git(d, &["init", "-qb", "dev"]);
+    for (key, value) in [
+        ("user.name", "Test"),
+        ("user.email", "test@example.com"),
+        ("core.autocrlf", "false"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git(d, &["config", key, value]);
+    }
+    let exe = env!("CARGO_BIN_EXE_solo-dev-hub").replace('\\', "/");
+    for (name, flag) in [
+        ("sdh", "--merge-driver"),
+        ("sdhclocks", "--merge-driver-clocks"),
+    ] {
+        git(
+            d,
+            &[
+                "config",
+                &format!("merge.{name}.driver"),
+                &format!("echo invoked > .git/ran-{name}; \"{exe}\" {flag} %O %A %B %P %S %X %Y"),
+            ],
+        );
+    }
+    fs::create_dir(d.join(".sdh")).unwrap();
+    fs::write(
+        d.join(".gitattributes"),
+        format!("{PATH} merge=sdh\n{LEDGER} merge=sdhclocks\n"),
+    )
+    .unwrap();
+    fs::write(
+        d.join(".sdh/project.json"),
+        r#"{"format":1,"project":{"name":"Fixture","type":"standard"},"main":{"login":"owner","dev_branch":"dev"},"repos":[{"github":"owner/fixture","role":"server"}],"microservices":[],"participants":[{"login":"helper","branch":"incoming","band_start":500000}]}"#,
+    )
+    .unwrap();
+    git(d, &["add", "."]);
+    git(d, &["commit", "-qm", "owner structure"]);
+    let baseline = git(d, &["rev-parse", "HEAD"]);
+    fs::write(
+        d.join(".sdh/protocol.json"),
+        serde_json::json!({
+            "chronology": 3, "activated_at": "2026-10-01T00:00:00Z",
+            "baseline_commit": baseline,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    git(d, &["add", ".sdh/protocol.json"]);
+    git(
+        d,
+        &[
+            "commit",
+            "-qm",
+            "chore(sdh-sync): recover compact chronology",
+            "-m",
+            "SDH-Participant: owner",
+            "--author=Solo Dev Hub <noreply@solodevhub.app>",
+        ],
+    );
+    let origin = git(d, &["rev-parse", "HEAD"]);
+    git(d, &["update-ref", "refs/remotes/origin/dev", &origin]);
+    git(d, &["config", "sdh.chronologyAuthority", "owner dev"]);
+    let stamp = |key: &str, value: &str, seconds: i64| {
+        let hash = format!("{:x}", Sha256::digest(value.as_bytes()));
+        let time = seconds.to_be_bytes();
+        let mut src = Sha256::new();
+        src.update(b"sdh-manual-edit-v1\0");
+        for field in [
+            b"Test".as_slice(),
+            b"test@example.com",
+            &time,
+            PATH.as_bytes(),
+            key.as_bytes(),
+            hash.as_bytes(),
+            &[0],
+        ] {
+            src.update((field.len() as u64).to_be_bytes());
+            src.update(field);
+        }
+        serde_json::json!({"t":seconds,"h":hash,"src":format!("m:{:x}",src.finalize()),"del":false})
+    };
+    let commit = |title: &str, seconds: i64| {
+        fs::create_dir_all(d.join(".sdh/edit-clocks")).unwrap();
+        fs::create_dir_all(d.join("docs")).unwrap();
+        let text = doc(title);
+        let row = text.lines().last().unwrap();
+        let fields = ["T-000001", title, "1", "low", "open", "2026-10-01"];
+        let mut entries = serde_json::Map::new();
+        for (key, value) in [
+            ("h:v1", "## v1"),
+            ("__structure__", "H:v1\nE:T-000001\n"),
+            ("r:T-000001", row),
+            ("r:T-000001.s", "v1"),
+            ("r:T-000001.m", "- [ ] "),
+        ] {
+            entries.insert(key.into(), stamp(key, value, seconds));
+        }
+        for (index, value) in fields.iter().enumerate() {
+            let key = format!("r:T-000001.f{index}");
+            entries.insert(key.clone(), stamp(&key, value, seconds));
+        }
+        fs::write(d.join(PATH), &text).unwrap();
+        fs::write(
+            d.join(LEDGER),
+            serde_json::json!({"format":3,"file":PATH,"entries":entries}).to_string(),
+        )
+        .unwrap();
+        git(d, &["add", PATH, LEDGER]);
+        git(
+            d,
+            &["commit", "-qm", title, &format!("--date=@{seconds} +0000")],
+        );
+    };
+    git(d, &["switch", "-qc", "incoming"]);
+    commit("alpha", 1_790_812_830);
+    git(d, &["switch", "-q", "dev"]);
+    commit("zulu", 1_790_812_800);
+    assert_eq!(
+        git(d, &["check-attr", "merge", "--", PATH, LEDGER]),
+        format!("{PATH}: merge: sdh\n{LEDGER}: merge: sdhclocks"),
+    );
+    git(d, &["merge", "--no-edit", "incoming"]);
+    for name in ["sdh", "sdhclocks"] {
+        assert!(d.join(format!(".git/ran-{name}")).is_file());
+    }
+    assert_eq!(fs::read_to_string(d.join(PATH)).unwrap(), doc("alpha"));
+    let journal = |rev: &str| {
+        serde_json::from_str::<serde_json::Value>(&git(d, &["show", &format!("{rev}:{LEDGER}")]))
+            .unwrap()
+    };
+    assert_eq!(journal("HEAD"), journal("incoming"),);
+}
+
 struct Fork {
     dir: TempDir,
     ours: String,

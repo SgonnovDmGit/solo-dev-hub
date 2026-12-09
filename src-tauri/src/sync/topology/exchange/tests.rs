@@ -69,6 +69,7 @@ fn api_facts(login: &str, ids: [i64; 2], audience: Audience) -> Evidence {
                 can_administer: repo.split_once('/').unwrap().0 == login,
             })
             .collect(),
+        approve_private_anchor: false,
     }
 }
 
@@ -468,6 +469,69 @@ fn remote_req_round_trip_leaves_response_open_and_retains_exact_close_after_prun
         assert!(!manifest.contains("private body"));
         assert!(!manifest.contains("answer"));
     }
+}
+
+#[test]
+fn remote_req_proves_long_fast_forward_in_batches_but_rejects_rewind() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut fixture = Fixture::new(Audience::Private);
+    fixture.establish();
+    let origin = fixture.origin[0].path();
+    let original = g(origin, &["rev-parse", REF]);
+    let previous = [None, Some(original.clone())];
+    let mut input = format!("reset {REF}\nfrom {original}\n\n");
+    // Append many legitimate empty commits without spawning Git per commit.
+    for second in 1..=260 {
+        input.push_str(&format!(
+            "commit {REF}\ncommitter Fixture <fixture@example.invalid> {second} +0000\ndata 4\nnext\n\n"
+        ));
+    }
+    let mut import = Command::new(&fixture.git.0)
+        .current_dir(origin)
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    import
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    assert!(import.wait().unwrap().success());
+    let latest = g(origin, &["rev-parse", REF]);
+    assert_eq!(
+        g(
+            origin,
+            &["rev-list", "--count", &format!("{original}..{latest}")]
+        ),
+        "260"
+    );
+    let now = Instant::now();
+    fixture.discovery.checked = now;
+    fixture.writers[1].checked = now;
+    fixture.facts[1].checked = now;
+
+    let continuity = Continuity::default();
+    let store = fixture.storage(Side::Recipient);
+    let check = |prior| {
+        store
+            .snapshot()
+            .unwrap()
+            .checkpoint_refs(&continuity, prior)
+    };
+    assert_eq!(check(&previous), Err(Error::HistoryPending));
+    assert_eq!(check(&previous), Err(Error::HistoryPending));
+    let advanced = check(&previous).unwrap();
+    assert_eq!(advanced[1].as_deref(), Some(latest.as_str()));
+
+    g(origin, &["update-ref", REF, &original, &latest]);
+    assert!(matches!(
+        check(&advanced),
+        Err(Error::Invalid(_) | Error::RefMoved)
+    ));
 }
 
 #[test]

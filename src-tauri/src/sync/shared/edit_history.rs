@@ -1426,6 +1426,15 @@ fn recovery_plan(
         // with tombstones. Don't silently erase an unknown journal owner.
         for tree in &inventories {
             for (location, (_, oid)) in tree {
+                // Post-cutover remote REQ journals have their own checked
+                // publication scope. Do not sweep them into generic repair.
+                if compact && !known_ledgers.contains(location) {
+                    let bytes = super::git_sync::blob_capped(git, root, oid, MAX_BYTES as u64)?;
+                    let ledger = ClockLedger::parse_at(&bytes, location)?;
+                    if super::req_lanes::historical_delta(&ledger.file, [location]) {
+                        continue;
+                    }
+                }
                 let bytes = journals.get(oid).ok_or_else(|| {
                     format!("{location}: no proven document history for this journal")
                 })?;
@@ -1978,6 +1987,7 @@ impl HistoryCommit {
                     "chore(sdh-sync): sync shared files"
                         | super::ACTIVATION_SUBJECT
                         | super::HISTORY_REPAIR_SUBJECT
+                        | super::req_lanes::SUBJECT
                         | COMPACT_SUBJECT
                         | COMPACT_RECOVERY_SUBJECT
                 )
@@ -1985,17 +1995,22 @@ impl HistoryCommit {
                 return Err(format!("{path}: ambiguous SDH commit {}", self.oid));
             }
             let allowed = super::sdh_commit_paths(super::Role::Main, "", true);
-            if self
-                .changes
-                .keys()
-                .any(|changed| !path_in_specs(changed, &allowed))
-            {
+            if if self.subject == super::req_lanes::SUBJECT {
+                !super::req_lanes::historical_delta(path, self.changes.keys())
+            } else {
+                self.changes
+                    .keys()
+                    .any(|changed| !path_in_specs(changed, &allowed))
+            } {
                 return Err(format!(
                     "{path}: SDH commit {} has a change outside shared scope",
                     self.oid
                 ));
             }
-            if self.subject != "chore(sdh-sync): sync shared files" {
+            if !matches!(
+                self.subject.as_str(),
+                "chore(sdh-sync): sync shared files" | super::req_lanes::SUBJECT
+            ) {
                 return Ok(PathEdits::default());
             }
         }

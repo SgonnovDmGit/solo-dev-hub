@@ -882,10 +882,11 @@ fn sync_server_to_microservice(
         let parent_folder = srv.canonical_folder_name();
         let ms_req_parent = srv_base.join("docs").join("microservice-requirements");
         let ms_srv_parent = ms_base.join("docs").join("server-requirements");
+        let remote_req = sync::topology::remote_req::assigned(db, srv, &ms_server_repo);
 
         // F-033 Stage 1f Case B: rename server-side folder <project-name>/ → <ms_canonical>/
         // for existing installations (one-time migration; idempotent on subsequent syncs).
-        if ms_name != ms_canonical {
+        if !remote_req && ms_name != ms_canonical {
             let mut case_b_warnings = Vec::new();
             match sync::migrate_subfolder_rename(
                 &ms_req_parent,
@@ -907,7 +908,11 @@ fn sync_server_to_microservice(
         // T-000190: COLLISION survivors join the pair migration as extra
         // sides — the old dir's files still belong to this lane.
         let mut ms_req_collided: Vec<PathBuf> = Vec::new();
-        match db.list_renames_for_repo(ms_server_repo.id) {
+        match if remote_req {
+            Ok(Vec::new())
+        } else {
+            db.list_renames_for_repo(ms_server_repo.id)
+        } {
             Ok(renames) => {
                 for r in renames {
                     match sync::replay_rename_in_dir(
@@ -955,7 +960,11 @@ fn sync_server_to_microservice(
 
         // F-033 Stage 1e: replay server renames on ms side (server-requirements/).
         let mut srv_req_collided: Vec<PathBuf> = Vec::new();
-        match db.list_renames_for_repo(srv.id) {
+        match if remote_req {
+            Ok(Vec::new())
+        } else {
+            db.list_renames_for_repo(srv.id)
+        } {
             Ok(renames) => {
                 for r in renames {
                     match sync::replay_rename_in_dir(
@@ -990,6 +999,9 @@ fn sync_server_to_microservice(
         for parent_proj in &parents_for_ms {
             // server_repo_of_microservice works for any project_id — returns role=server repo.
             if let Ok(p_srv_repo) = db.server_repo_of_microservice(parent_proj.id) {
+                if sync::topology::remote_req::assigned(db, &p_srv_repo, &ms_server_repo) {
+                    continue;
+                }
                 if let Some(ref lp) = p_srv_repo.local_path {
                     let parent_req_dir = Path::new(lp)
                         .join("docs")
@@ -1040,20 +1052,39 @@ fn sync_server_to_microservice(
         }
         let mut mig_warnings = Vec::new();
         let held = close_before_req_migration(db, srv, &ms_server_repo, &sides, c);
-        match sync::migrate_local_req_pair(&sides, &mut mig_warnings, &held, true) {
-            Ok(o) => {
-                c.migrated += o.migrated;
-                if o.channel_ready {
-                    fold_channel(
-                        sync::sync_peer_pair_after_req_check(Some(db), srv, &ms_server_repo, &held),
-                        c,
-                    );
-                } else {
-                    let srv_label = srv.display_name();
-                    sync_req_pair_legacy(&srv_ms_dir, &ms_srv_dir, &srv_label, &ms_label, &held, c);
+        if remote_req {
+            fold_channel(
+                sync::sync_peer_pair_after_req_check(Some(db), srv, &ms_server_repo, &held),
+                c,
+            );
+        } else {
+            match sync::migrate_local_req_pair(&sides, &mut mig_warnings, &held, true) {
+                Ok(o) => {
+                    c.migrated += o.migrated;
+                    if o.channel_ready {
+                        fold_channel(
+                            sync::sync_peer_pair_after_req_check(
+                                Some(db),
+                                srv,
+                                &ms_server_repo,
+                                &held,
+                            ),
+                            c,
+                        );
+                    } else {
+                        let srv_label = srv.display_name();
+                        sync_req_pair_legacy(
+                            &srv_ms_dir,
+                            &ms_srv_dir,
+                            &srv_label,
+                            &ms_label,
+                            &held,
+                            c,
+                        );
+                    }
                 }
+                Err(e) => c.push(migration_issue(&ms_label, e)),
             }
-            Err(e) => c.push(migration_issue(&ms_label, e)),
         }
         c.extend(mig_warnings);
 
@@ -1275,32 +1306,44 @@ fn sync_microservice_to_parents(
                     (ms_parent_dir.as_path(), ms_in.as_path()),
                 ];
                 let held = close_before_req_migration(db, parent_server, ms_server, &sides, c);
-                match sync::migrate_local_req_pair(&sides, &mut mig_warnings, &held, true) {
-                    Ok(o) => {
-                        c.migrated += o.migrated;
-                        if o.channel_ready {
-                            fold_channel(
-                                sync::sync_peer_pair_after_req_check(
-                                    Some(db),
-                                    parent_server,
-                                    ms_server,
+                if sync::topology::remote_req::assigned(db, parent_server, ms_server) {
+                    fold_channel(
+                        sync::sync_peer_pair_after_req_check(
+                            Some(db),
+                            parent_server,
+                            ms_server,
+                            &held,
+                        ),
+                        c,
+                    );
+                } else {
+                    match sync::migrate_local_req_pair(&sides, &mut mig_warnings, &held, true) {
+                        Ok(o) => {
+                            c.migrated += o.migrated;
+                            if o.channel_ready {
+                                fold_channel(
+                                    sync::sync_peer_pair_after_req_check(
+                                        Some(db),
+                                        parent_server,
+                                        ms_server,
+                                        &held,
+                                    ),
+                                    c,
+                                );
+                            } else {
+                                let ms_label = ms_server.display_name();
+                                sync_req_pair_legacy(
+                                    &parent_ms_dir,
+                                    &ms_parent_dir,
+                                    &parent_label,
+                                    &ms_label,
                                     &held,
-                                ),
-                                c,
-                            );
-                        } else {
-                            let ms_label = ms_server.display_name();
-                            sync_req_pair_legacy(
-                                &parent_ms_dir,
-                                &ms_parent_dir,
-                                &parent_label,
-                                &ms_label,
-                                &held,
-                                c,
-                            );
+                                    c,
+                                );
+                            }
                         }
+                        Err(e) => c.push(migration_issue(&parent_label, e)),
                     }
-                    Err(e) => c.push(migration_issue(&parent_label, e)),
                 }
                 c.extend(mig_warnings);
 
@@ -1954,6 +1997,11 @@ pub(super) fn run_project_sync_with_activation(
     let handled = shared.handled.clone();
     finish_shared(db, git.as_ref(), shared, &mut c, auto_activate);
     if let Some(git) = git {
+        // The remote REQ lane may move an enrolled ref. Finish the
+        // ordinary shared pass first so it does not publish from stale pins.
+        for detail in sync::topology::remote_req::run_project(db, &git, project_id) {
+            c.push(SyncIssue::new(Code::PeerChannelFailed, "Remote REQ").detail(detail));
+        }
         autocommit_portfolio_repos(db, &git, &handled, &mut c);
     }
     for error in finish_rule_proposals(db, claude_dir.as_deref()).errors {

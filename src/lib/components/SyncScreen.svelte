@@ -6,6 +6,7 @@
   import { tStore } from '$lib/i18n';
   import { listProjectRequirements, confirmRequirement, listCodexEdges, listPeerChannels } from '$lib/api/tauri-commands';
   import { runProjectSync } from '$lib/sync-run';
+  import RemoteReqRequests from './RemoteReqRequests.svelte';
   import { getDisplayName, type RequirementInfo, type CodexEdgeInfo, type PeerChannelInfo } from '$lib/types';
 
   let requirements = $state<RequirementInfo[]>([]);
@@ -198,6 +199,7 @@
     </button>
   </div>
 
+  {#if projectId}<RemoteReqRequests {projectId} />{/if}
   {#if loading}
     <div class="loading">{$tStore('sync.syncing')}</div>
   {:else if requirements.length === 0 && codexEdges.length === 0 && peerChannels.length === 0}

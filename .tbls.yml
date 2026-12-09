@@ -75,6 +75,16 @@ comments:
     tableComment: >-
       Flat key/value application settings. Never holds secrets — the GitHub PAT
       and the encryption data key live in the OS credential store.
+    columnComments:
+      key: >-
+        remote_req.v1.<local repository ID>.<ordered route SHA-256> is a
+        private, installation-specific remote REQ ledger.
+      value: >-
+        For remote_req.v1 keys, versioned JSON holds the exact anchor and
+        endpoint IDs, explicit approvals, public revision grants, status,
+        per-direction checkpoints and file digests, pending disk effects
+        and exact close intents. Never stores file contents, PATs, or GitHub
+        facts; obtain those facts again after restart.
 
   - table: project_microservices
     tableComment: >-

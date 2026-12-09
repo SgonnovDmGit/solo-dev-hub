@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 mod activation_retry;
 mod maintenance;
+pub(super) mod req_lanes;
 #[cfg(test)]
 pub(crate) use maintenance::maintain_chronology;
 #[cfg(test)]
@@ -882,6 +883,36 @@ fn split_nul(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// Listing exact paths and directories is a union, so a large selection can
+/// be split without changing its meaning or hitting Windows' command limit.
+fn ls_tree_entries(
+    git: &GitBinary,
+    root: &Path,
+    rev: &str,
+    paths: &[String],
+) -> Result<Vec<u8>, String> {
+    const MAX_ARGS: usize = 24_000;
+    let args = ["ls-tree", "-r", "-z", rev];
+    if paths.iter().any(|path| path.starts_with(':')) {
+        // Do not separate non-literal pathspecs from the ones they qualify.
+        return git_bytes(git, root, &args, paths);
+    }
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut size = 0;
+    for (i, path) in paths.iter().enumerate() {
+        let cost = 2 * path.encode_utf16().count() + 3;
+        if size + cost > MAX_ARGS && start < i {
+            out.extend(git_bytes(git, root, &args, &paths[start..i])?);
+            start = i;
+            size = 0;
+        }
+        size += cost;
+    }
+    out.extend(git_bytes(git, root, &args, &paths[start..])?);
+    Ok(out)
+}
+
 /// `path -> blob sha` of every blob under `paths` at `rev`.
 pub(super) fn ls_tree(
     git: &GitBinary,
@@ -892,7 +923,7 @@ pub(super) fn ls_tree(
     if paths.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let out = git_bytes(git, root, &["ls-tree", "-r", "-z", rev], paths)?;
+    let out = ls_tree_entries(git, root, rev, paths)?;
     let mut map = BTreeMap::new();
     for rec in split_nul(&out) {
         // `<mode> SP <type> SP <sha> TAB <path>`
@@ -922,7 +953,7 @@ fn ls_tree_with_modes(
     if paths.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let out = git_bytes(git, root, &["ls-tree", "-r", "-z", rev], paths)?;
+    let out = ls_tree_entries(git, root, rev, paths)?;
     let mut map = BTreeMap::new();
     for rec in split_nul(&out) {
         let Some((meta, path)) = rec.split_once('\t') else {
@@ -1508,6 +1539,11 @@ fn stamp_worktree_with_layout(
             let head_clock =
                 git_sync::show_file_capped(git, root, &head, &clock, MAX_BYTES as u64)?;
             if ledger_only {
+                for bytes in [&wt_clock, &head_clock].into_iter().flatten() {
+                    if req_lanes::in_docs(&ClockLedger::parse_at(bytes, &clock)?.file) {
+                        return Err("remote REQ edit clocks require paired lane publication".into());
+                    }
+                }
                 if !migrate && clock.starts_with(&format!("{CLOCKS_DIR}/v2/")) {
                     return Err("encoded clock writes require compatible writers".into());
                 }
@@ -3438,6 +3474,15 @@ fn planned_clock(
         "destination",
         theirs_required,
     )?;
+    // The scoped remote REQ writer moves document and journal together.
+    // Generic publication must never replicate the journal by itself.
+    if [ours.as_ref(), theirs.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|ledger| req_lanes::in_docs(&ledger.file))
+    {
+        return Ok(None);
+    }
     let merged = match (ours, theirs) {
         (Some(lo), Some(lt)) if lo.file == lt.file => lo.merge(&lt),
         (Some(lo), Some(lt)) => {
@@ -5374,6 +5419,7 @@ fn classify_local_commits(
                     | DECISION_SUBJECT
                     | ACTIVATION_SUBJECT
                     | HISTORY_REPAIR_SUBJECT
+                    | req_lanes::SUBJECT
                     | edit_history::COMPACT_SUBJECT
                     | edit_history::COMPACT_RECOVERY_SUBJECT
             ) =>
@@ -5410,11 +5456,26 @@ fn classify_local_commits(
             &[],
         )?;
         let paths = split_nul(&files);
-        if paths
-            .iter()
-            .any(|f| !path_in_specs(f, &specs) || (f == PROTOCOL_PATH && !allow_owner_protocol))
-        {
-            return Ok(LocalCommits::Foreign);
+        if subject == req_lanes::SUBJECT {
+            if !req_lanes::transport_delta(git, root, commit, &paths)? {
+                return Ok(LocalCommits::Foreign);
+            }
+        } else {
+            for path in &paths {
+                if path == PROTOCOL_PATH && !allow_owner_protocol {
+                    return Ok(LocalCommits::Foreign);
+                }
+                if req_lanes::in_docs(path) {
+                    let [first, _] = parents.as_slice() else {
+                        return Ok(LocalCommits::Foreign);
+                    };
+                    if !req_lanes::inherited_transport_pair(git, root, commit, first, path)? {
+                        return Ok(LocalCommits::Foreign);
+                    }
+                } else if !path_in_specs(path, &specs) {
+                    return Ok(LocalCommits::Foreign);
+                }
+            }
         }
         if classify_parked
             && matches!(history, LocalCommits::Owned)
@@ -5454,7 +5515,11 @@ enum FetchMode {
 /// role-less foreign repos of the portfolio. `git` `None` (no git on this
 /// machine) yields an empty pass.
 pub fn run_phase_a(db: &AppDb, git: Option<&GitBinary>, project_id: Option<i64>) -> SharedSync {
-    run_phase_a_with(db, git, project_id, false, !cfg!(test))
+    #[cfg(test)]
+    let require_chronology = maintenance::FIXTURE_WRITER_VERSION.with(|v| v.borrow().is_some());
+    #[cfg(not(test))]
+    let require_chronology = true;
+    run_phase_a_with(db, git, project_id, false, require_chronology)
 }
 
 #[cfg(test)]
@@ -8774,6 +8839,18 @@ fn ff_current(
         return Ok(deferred);
     }
     verify_merge_inputs(git, root, expected, &local, remote, &incoming)?;
+    // Git's ordinary fast-forward may overwrite an ignored, untracked
+    // draft. This scope can become tracked while a checkout is offline.
+    // Do not relocate or overwrite such a draft as part of generic sync.
+    if req_lanes::changes_checkout_artifact(git, root, &local, &incoming)? {
+        return if git_sync::transport::install_current(git, root, expected, &local, &incoming)? {
+            Ok(FfResult::Clean)
+        } else {
+            Ok(FfResult::Refused {
+                reason: "remote REQ checkout changed before adoption".into(),
+            })
+        };
+    }
     match git_sync::merge_ff_only(git, root, &incoming)? {
         FfOutcome::Diverged => Ok(FfResult::Refused {
             reason: "diverged after the ancestry checks".to_string(),
@@ -8812,7 +8889,10 @@ fn merge_checked(
 ) -> Result<MergeAttempt, String> {
     verify_merge_inputs(git, root, branch, local, upstream, remote)?;
     let transport = msg.starts_with(TRANSPORT_MERGE_SUBJECT);
-    if corrections.is_empty() && !transport {
+    if corrections.is_empty()
+        && !transport
+        && !req_lanes::changes_checkout_artifact(git, root, local, remote)?
+    {
         return git_sync::merge_or_abort_msg(git, root, remote, Some(msg), Some(branch));
     }
     // ort would take the non-base side without invoking the driver. Correct
@@ -13145,6 +13225,15 @@ pub(crate) mod test_support {
     use std::process::Command;
     use tempfile::TempDir;
 
+    pub(in crate::sync) fn recognizes_transport_commit(
+        git: &GitBinary,
+        root: &Path,
+        parent: &str,
+        commit: &str,
+    ) -> bool {
+        commits_are_ours(git, root, commit, Some(parent), true, false).unwrap()
+    }
+
     pub fn gb() -> GitBinary {
         GitBinary(PathBuf::from("git"))
     }
@@ -13419,6 +13508,33 @@ mod tests {
     use super::*;
     use std::fs;
     use std::process::Command;
+
+    #[test]
+    fn tree_listing_handles_a_large_selection_without_including_neighbors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        g(root, &["init", "-q"]);
+        configure(root);
+        let expected = ["docs/selected/one.md", "docs/selected/two.md", "other.md"];
+        for path in expected.into_iter().chain(["docs/private.md"]) {
+            write(root, path, "fixture\n");
+        }
+        g(root, &["add", "."]);
+        g(root, &["commit", "-qm", "fixture"]);
+
+        let mut paths: Vec<_> = (0..400)
+            .map(|i| format!("docs/{}/{i}.md", "unmatched".repeat(16)))
+            .collect();
+        paths[0] = "docs/selected".into();
+        paths[200] = "docs/selected/two.md".into();
+        paths[399] = "other.md".into();
+        let pinned = g(root, &["rev-parse", "HEAD"]);
+        let actual = ls_tree_with_modes(&gb(), root, &pinned, &paths).unwrap();
+        assert_eq!(
+            actual.keys().map(String::as_str).collect::<Vec<_>>(),
+            expected
+        );
+    }
 
     // ----- T-000227: administrator checks and eligibility ---------------------
 

@@ -12,6 +12,8 @@ const FORMAT: u32 = 1;
 #[serde(deny_unknown_fields)]
 struct Offer {
     binding: Binding,
+    #[serde(default)]
+    withdrawn: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -88,6 +90,7 @@ impl Lane {
             Side::Sender => Wire::Sender {
                 offer: Offer {
                     binding: binding.clone(),
+                    withdrawn: false,
                 },
                 requests: Vec::new(),
             },
@@ -299,6 +302,10 @@ impl Lane {
     pub(super) fn approved_recipient(&self, approval: &Approval) -> bool {
         self.active_consent() == Some(approval.consent)
     }
+
+    pub(super) fn active_offer(&self) -> bool {
+        matches!(&self.wire, Wire::Sender { offer, .. } if !offer.withdrawn)
+    }
 }
 
 fn check_name(names: &mut BTreeSet<String>, prior: Option<&ReqName>, name: &ReqName) -> Result<()> {
@@ -331,7 +338,8 @@ pub(super) fn progress(
     recipient: Option<&Lane>,
     name: &ReqName,
 ) -> Progress {
-    let acknowledged = sender.is_some() && recipient.and_then(Lane::active_consent).is_some();
+    let acknowledged = sender.is_some_and(Lane::active_offer)
+        && recipient.and_then(Lane::active_consent).is_some();
     let Some((sender, sent)) = sender.and_then(|lane| Some((lane, lane.sent(name)?))) else {
         return Progress {
             acknowledged,
@@ -389,9 +397,26 @@ pub(super) fn apply(
     let binding = &approval.binding;
     let mut next = own.cloned().unwrap_or_else(|| Lane::new(approval));
     if matches!(action, Action::Offer) && side == Side::Sender {
+        if let Wire::Sender { offer, .. } = &mut next.wire {
+            offer.withdrawn = false;
+        }
         return Ok(next);
     }
-    if matches!(action, Action::Acknowledge) && side == Side::Recipient && peer.is_some() {
+    if matches!(action, Action::WithdrawOffer) && side == Side::Sender && own.is_some() {
+        if let Wire::Sender { offer, requests } = &mut next.wire {
+            offer.withdrawn = true;
+            // Withdrawal retires the consent, not just the flag: published
+            // bodies do not stay served at the ref tip after revocation.
+            // The tombstone manifest remains as the protocol evidence.
+            *requests = Vec::new();
+            next.markdown = BTreeMap::new();
+        }
+        return Ok(next);
+    }
+    if matches!(action, Action::Acknowledge)
+        && side == Side::Recipient
+        && peer.is_some_and(Lane::active_offer)
+    {
         if let Wire::Recipient {
             acknowledgement,
             revoked_consents,
@@ -420,9 +445,18 @@ pub(super) fn apply(
         if let Wire::Recipient {
             acknowledgement,
             revoked_consents,
-            ..
+            requests,
         } = &mut next.wire
         {
+            if revoked_consents
+                .binary_search(&acknowledgement.consent)
+                .is_ok()
+            {
+                // The wire acknowledgement is already inactive: consent was
+                // revoked before a renewed acknowledgement ever reached the
+                // lane, so there is nothing left to withdraw.
+                return Ok(next);
+            }
             if acknowledgement.consent != approval.consent {
                 return Err(Error::Invalid(
                     "cannot revoke a different REQ recipient consent",
@@ -431,6 +465,10 @@ pub(super) fn apply(
             if let Err(i) = revoked_consents.binary_search(&approval.consent) {
                 revoked_consents.insert(i, approval.consent);
             }
+            // Same retirement as the sender withdrawal: no response Markdown
+            // remains served at the ref tip once consent is revoked.
+            *requests = Vec::new();
+            next.markdown = BTreeMap::new();
         }
         return Ok(next);
     }
@@ -443,7 +481,8 @@ pub(super) fn apply(
         Side::Sender => (own, peer),
         Side::Recipient => (peer, own),
     };
-    if recipient.and_then(Lane::active_consent).is_none()
+    if !sender.is_some_and(Lane::active_offer)
+        || recipient.and_then(Lane::active_consent).is_none()
         || (side == Side::Recipient && !recipient.is_some_and(|r| r.approved_recipient(approval)))
     {
         return Err(Error::Invalid("REQ route acknowledgement was revoked"));

@@ -36,6 +36,7 @@ export interface TopologyEvidenceRequest {
   project_id: number;
   destination: string;
   repos: { full_name: string; github_id: number | null }[];
+  private_anchor_review?: { branch: string; non_public_repos: string[] };
 }
 
 export interface TopologyEvidence {
@@ -46,6 +47,7 @@ export interface TopologyEvidence {
     can_administer: boolean;
     visibility: 'public' | 'private' | 'internal' | 'unknown';
   }[];
+  approve_private_anchor?: boolean;
 }
 
 export function listTopologyEvidenceRequests(): Promise<TopologyEvidenceRequest[]> {
@@ -56,7 +58,7 @@ export function submitTopologyEvidence(requestId: string, evidence: TopologyEvid
   return invoke('submit_topology_evidence', { requestId, evidence });
 }
 
-export type TopologyPublicationStatus = 'checking' | 'unknown' | 'wider_audience';
+export type TopologyPublicationStatus = 'checking' | 'unknown' | 'wider_audience' | 'approval_required';
 
 export function topologyPublicationStatus(repoId: number | null, projectId: number | null): Promise<TopologyPublicationStatus | null> {
   return invoke('topology_publication_status', { repoId, projectId });

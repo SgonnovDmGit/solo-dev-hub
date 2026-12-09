@@ -5,6 +5,7 @@
   import { currentScreen, navigateTo, goBack } from '$lib/stores/ui';
   import { get } from 'svelte/store';
   import { loadSettings, pat } from '$lib/stores/settings';
+  import { startTopologyEvidence } from '$lib/stores/topology-evidence';
   import { initUiScale } from '$lib/ui-scale';
   import { loadProjects } from '$lib/stores/projects';
   import { startAutoSyncTimer } from '$lib/stores/autosync';
@@ -102,6 +103,7 @@
     startProposalsPolling();
     await initLocale();
     await loadSettings();
+    startTopologyEvidence();
     await initUiScale();
     await Promise.all([loadProjects(), loadAllRepos(), refreshShared()]);
     // T-000207: the startup rule delivery (after a seed that changed the bundle)

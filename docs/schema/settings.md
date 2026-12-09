@@ -18,10 +18,10 @@ CREATE TABLE settings (
 
 ## Columns
 
-| Name  | Type | Default | Nullable | Children | Parents | Comment |
-| ----- | ---- | ------- | -------- | -------- | ------- | ------- |
-| key   | TEXT |         | true     |          |         |         |
-| value | TEXT |         | true     |          |         |         |
+| Name  | Type | Default | Nullable | Children | Parents | Comment                                                                                                                                                                                                                                                                                                                  |
+| ----- | ---- | ------- | -------- | -------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| key   | TEXT |         | true     |          |         | remote_req.v1.\<local repository ID\>.\<ordered route SHA-256\> is a private, installation-specific remote REQ ledger.                                                                                                                                                                                                   |
+| value | TEXT |         | true     |          |         | For remote_req.v1 keys, versioned JSON holds the exact anchor and endpoint IDs, explicit approvals, public revision grants, status, per-direction checkpoints and file digests, pending disk effects and exact close intents. Never stores file contents, PATs, or GitHub facts; obtain those facts again after restart. |
 
 ## Constraints
 

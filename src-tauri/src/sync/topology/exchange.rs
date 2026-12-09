@@ -13,7 +13,7 @@ use std::{fmt, path::Path, time::Instant};
 
 mod storage;
 mod wire;
-pub(crate) use storage::{ExchangeStorage, Session};
+pub(crate) use storage::{Continuity, ExchangeStorage, Session};
 
 pub const BRANCH: &str = "sdh/req-exchange";
 const REF: &str = "refs/heads/sdh/req-exchange";
@@ -25,6 +25,7 @@ pub enum Error {
     Read { repo: String, detail: String },
     Write { repo: String, detail: String },
     RefMoved,
+    HistoryPending,
 }
 
 impl fmt::Display for Error {
@@ -34,6 +35,7 @@ impl fmt::Display for Error {
             Self::Read { repo, detail } => write!(f, "REQ read {repo}/{BRANCH}: {detail}"),
             Self::Write { repo, detail } => write!(f, "REQ write {repo}/{BRANCH}: {detail}"),
             Self::RefMoved => f.write_str("REQ exchange ref moved; refetch and retry"),
+            Self::HistoryPending => f.write_str("retrieving more REQ exchange history; retrying"),
         }
     }
 }
@@ -80,7 +82,7 @@ pub struct Binding {
 }
 
 impl Binding {
-    fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
         validate_identity(&self.anchor).map_err(|_| Error::Invalid("invalid REQ anchor"))?;
         if self.anchor.pointer.dev_ref.eq_ignore_ascii_case(BRANCH)
             || self.sender_writer.repo != self.endpoints.sender
@@ -143,7 +145,7 @@ impl Discovery {
         Self::from_anchor(verified, endpoints)
     }
 
-    fn from_anchor(verified: VerifiedAnchor, endpoints: &Route) -> Result<Self> {
+    pub(super) fn from_anchor(verified: VerifiedAnchor, endpoints: &Route) -> Result<Self> {
         if !verified.payload.routes.contains(endpoints) {
             return Err(Error::Invalid(
                 "canonical topology does not propose this ordered REQ route",
@@ -193,6 +195,80 @@ pub struct LocalWriter {
 
 impl LocalWriter {
     pub fn verify(db: &AppDb, git: &GitBinary, repo_id: i64) -> Result<Self> {
+        Self::verify_inner(db, git, repo_id, None)
+    }
+
+    pub(super) fn verify_with_evidence(
+        db: &AppDb,
+        git: &GitBinary,
+        repo_id: i64,
+        evidence: &EndpointEvidence,
+    ) -> Result<Self> {
+        Self::verify_inner(db, git, repo_id, Some(evidence))
+    }
+
+    /// Revocation-time writer verification. Fresh authenticated facts must
+    /// prove administration of exactly this registered writer; the peer
+    /// endpoint is deliberately not part of this evidence because consent is
+    /// being withdrawn precisely when it may no longer be reachable or
+    /// verifiable. Repository visibility is irrelevant to withdrawal.
+    pub(crate) fn verify_revocation(
+        db: &AppDb,
+        git: &GitBinary,
+        repo_id: i64,
+        facts: &Evidence,
+        observed_at: Instant,
+    ) -> Result<Self> {
+        let account = facts
+            .account
+            .as_ref()
+            .filter(|account| account.id > 0 && ss::is_valid_login(&account.login))
+            .ok_or(Error::Invalid(
+                "REQ revocation evidence has no authenticated GitHub account",
+            ))?;
+        if !is_fresh(observed_at) {
+            return Err(Error::Invalid("REQ revocation evidence is expired"));
+        }
+        let login = account.login.to_ascii_lowercase();
+        Self::verify_registered(db, git, repo_id, |(slug, registered, github_id)| {
+            registered == login
+                && facts.repos.iter().any(|fact| {
+                    fact.full_name.eq_ignore_ascii_case(slug)
+                        && fact.github_id == github_id
+                        && fact.can_administer
+                })
+        })
+    }
+
+    fn verify_inner(
+        db: &AppDb,
+        git: &GitBinary,
+        repo_id: i64,
+        evidence: Option<&EndpointEvidence>,
+    ) -> Result<Self> {
+        let authorized = |(slug, login, github_id): (&str, &str, i64)| {
+            if let Some(evidence) = evidence {
+                is_fresh(evidence.checked)
+                    && evidence.login == login
+                    && evidence
+                        .fact(slug)
+                        .is_ok_and(|f| f.github_id == github_id && f.can_administer)
+            } else {
+                ss::main_is_trusted(slug, login, &ss::AdminVerified::load(db))
+            }
+        };
+        Self::verify_registered(db, git, repo_id, authorized)
+    }
+
+    /// Registration and checkout consistency independent of how writer
+    /// administration is proven. `authorized` receives the exact registered
+    /// slug, login and repository ID and decides the administration claim.
+    fn verify_registered(
+        db: &AppDb,
+        git: &GitBinary,
+        repo_id: i64,
+        authorized: impl FnOnce((&str, &str, i64)) -> bool,
+    ) -> Result<Self> {
         let repo = db
             .get_repository(repo_id)
             .map_err(|_| Error::Invalid("REQ writer is not a registered repository"))?;
@@ -208,9 +284,7 @@ impl LocalWriter {
             .github_login()
             .ok_or(Error::Invalid("REQ writer has no verified login"))?
             .to_ascii_lowercase();
-        if !ss::is_valid_login(&login)
-            || !ss::main_is_trusted(&slug, &login, &ss::AdminVerified::load(db))
-        {
+        if !ss::is_valid_login(&login) || !authorized((&slug, &login, github_id)) {
             return Err(Error::Invalid(
                 "REQ writer requires the registered repo's owner or verified admin",
             ));
@@ -246,6 +320,7 @@ struct EndpointFact {
     repo: String,
     github_id: i64,
     visibility: Visibility,
+    can_administer: bool,
 }
 
 /// A fresh pair of facts for the current account, using the same account/repo
@@ -286,6 +361,7 @@ impl EndpointEvidence {
                 repo,
                 github_id: fact.github_id,
                 visibility: fact.visibility,
+                can_administer: fact.can_administer,
             })
         };
         let repos = [validate(first)?, validate(second)?];
@@ -359,6 +435,30 @@ impl Approval {
 
     pub fn binding(&self) -> &Binding {
         &self.binding
+    }
+
+    pub(super) fn audience(&self) -> Audience {
+        self.audience
+    }
+
+    /// Withdrawal of consent must not depend on what consent itself required:
+    /// the peer endpoint may be gone, the audience may have changed, and the
+    /// canonical edge may have been removed. The persisted approval still
+    /// authorizes removing exactly its own consent when the same writer is
+    /// freshly verified; nothing here authorizes delivery of any content.
+    fn check_revocation(&self, writer: &LocalWriter) -> Result<()> {
+        self.binding.validate()?;
+        if !is_fresh(writer.checked)
+            || self.consent.is_nil()
+            || self.binding.writer_repo(self.side) != writer.repo
+            || self.binding.writer_id(self.side) != writer.github_id
+            || self.login != writer.login
+        {
+            return Err(Error::Invalid(
+                "REQ revocation approval does not match the freshly verified writer",
+            ));
+        }
+        Ok(())
     }
 
     fn check(
@@ -544,6 +644,7 @@ pub enum Disclosure {
 
 pub enum Action<'a> {
     Offer,
+    WithdrawOffer,
     Acknowledge,
     RevokeAcknowledgement,
     Send {

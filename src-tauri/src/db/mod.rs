@@ -34,6 +34,7 @@ pub use rules::{conflict_note, parse_conflict_repo_ids, rule_event};
 pub struct AppDb {
     pub conn: Mutex<Connection>,
     pub(crate) topology_privacy: crate::sync::topology::Privacy,
+    pub(crate) remote_req: crate::sync::topology::remote_req::Runtime,
 }
 
 /// v0.16.0: UTC timestamp in RFC 3339 format ("2026-04-24T12:34:56.789+00:00").
@@ -90,6 +91,7 @@ impl AppDb {
         let db = AppDb {
             conn: Mutex::new(conn),
             topology_privacy: Default::default(),
+            remote_req: Default::default(),
         };
         db.run_migrations()?;
         // v0.17.0: synthesize bug_events for pre-v19 bugs on v18→v19 upgrade.

@@ -12,10 +12,11 @@ use std::{
 };
 use uuid::Uuid;
 
-// Standalone exchange core; no sync/UI consumer until route registration is wired.
-#[allow(dead_code, unused_imports)]
+// Transport and product registration have distinct trust boundaries.
 pub(crate) mod exchange;
 mod privacy;
+pub(crate) mod remote_req;
+pub(crate) use privacy::is_consent_setting;
 pub(crate) use privacy::{Evidence, EvidenceRequest, Privacy, PublicationStatus};
 use privacy::{RepoIdentity, Scope};
 
@@ -665,15 +666,21 @@ fn publication_scope(
 }
 
 pub(crate) fn evidence_requests(db: &AppDb) -> Vec<EvidenceRequest> {
-    db.github_login()
+    let mut requests = db
+        .github_login()
         .map(|l| db.topology_privacy.requests(&l.to_ascii_lowercase()))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    requests.extend(remote_req::requests(db));
+    requests
 }
 
 pub(crate) fn accept_evidence(db: &AppDb, request_id: Uuid, evidence: Evidence) -> bool {
+    if !evidence.approve_private_anchor && remote_req::submit(db, request_id, &evidence) {
+        return true;
+    }
     db.github_login().is_some_and(|l| {
         db.topology_privacy
-            .accept(&l.to_ascii_lowercase(), request_id, evidence)
+            .accept(db, &l.to_ascii_lowercase(), request_id, evidence)
     })
 }
 
@@ -960,15 +967,18 @@ mod tests {
             let row = db
                 .force_insert_github_repo(&self.slug, None, None, None, None, None)
                 .unwrap();
-            db.set_repo_local_path(row.id, self.work.path().to_str())
+            // Maintenance uses a portfolio-wide repo-ID guard, including
+            // when different tests exercise separate installation DBs.
+            let id = db.bump_repo_id(row.id);
+            db.set_repo_local_path(id, self.work.path().to_str())
                 .unwrap();
-            db.set_autocommit_branch(row.id, Some(if owner { "dev" } else { "helper" }))
+            db.set_autocommit_branch(id, Some(if owner { "dev" } else { "helper" }))
                 .unwrap();
             if owner {
-                db.set_shared_mode(row.id, true).unwrap();
-                db.set_shared_role(row.id, Some("main")).unwrap();
+                db.set_shared_mode(id, true).unwrap();
+                db.set_shared_role(id, Some("main")).unwrap();
             }
-            db.assign_repository(row.id, pid, role).unwrap()
+            db.assign_repository(id, pid, role).unwrap()
         }
 
         fn bind_consumer(&self, db: &AppDb, pid: i64, role: &str) -> (Repository, TempDir) {

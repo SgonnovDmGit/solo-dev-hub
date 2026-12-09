@@ -4,8 +4,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 
 ## [Unreleased]
 
+### Added
+- Contributors can view the owner's project parts and connections, including repositories that are not cloned locally, without changing their local project assignments or sync targets (F-000046).
+- Connected project servers can approve a remote-only REQ route in Connections and exchange requests, receipts, and sender-confirmed closures through their own `sdh/req-exchange` refs without cloning the other repository or enabling shared mode (F-000046).
+- A shared project owner can approve publication of the exact topology metadata to its verified private GitHub anchor in Connections, separately from REQ delivery (F-000046).
+- Enrolled contributors can review and approve exact REQ drafts and replies for a verified public shared route in Requirements. Unapproved edits stay local rather than entering public source history or the exchange (F-000046).
+
 ### Fixed
+- Shared sync preserves verified paragraph and section deletions, including a single occurrence of a duplicate heading, without discarding a later explicit re-add (T-000293, T-000296).
+- Shared sync keeps detached transport commits from replaying stale copies over newer edits. Equal journals no longer reject independently verified row edits or allow unverified changes to structure (T-000299).
 - Closing a local shared REQ removes only copies of the sender-confirmed revision and its verified replies and markers. Independent edits survive, and shared cleanup can retry after a rejected push (T-000298).
+- The Rules header distinguishes pending proposals, automatic decisions, and reasons requiring attention from rule-text conflicts, and opens the matching proposal view (T-000297).
 
 ### Changed
 - Shared repositories check and deliver verified UTC chronology in the background, independently of ordinary project auto-sync. The Participants tab reports the current outcome instead of offering a separate activation action (T-000295).

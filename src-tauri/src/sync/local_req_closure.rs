@@ -747,6 +747,9 @@ pub(crate) fn before_mirror(
     legacy: &[(&Path, &Path)],
     out: &mut PeerChannelOutcome,
 ) -> BTreeSet<String> {
+    if db.is_some_and(|db| super::topology::remote_req::assigned(db, sender, recipient)) {
+        return BTreeSet::new();
+    }
     let Some(mut lane) = Lane::new(db, sender, recipient, false) else {
         return BTreeSet::new();
     };
@@ -918,6 +921,9 @@ pub(crate) fn confirm(
     recipient: &Repository,
     filename: &str,
 ) -> Result<(), String> {
+    if super::topology::remote_req::assigned(db, sender, recipient) {
+        return Err("confirm this REQ in its exact remote exchange lane".into());
+    }
     let name = ReqName::parse(filename).ok_or("invalid REQ filename")?;
     let Some(lane) = Lane::new(Some(db), sender, recipient, true) else {
         return Ok(());

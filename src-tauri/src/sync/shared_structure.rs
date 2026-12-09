@@ -336,6 +336,7 @@ pub fn record_admin_verification(
     if !admin {
         db.mark_topology_admin_revoked(github_name, login)
             .map_err(|e| e.to_string())?;
+        super::topology::remote_req::invalidate_admin(db, github_name, login);
     }
     Ok(newly)
 }

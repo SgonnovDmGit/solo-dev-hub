@@ -1092,7 +1092,10 @@ pub(super) fn verify_bound_origin(
     Ok(())
 }
 
-fn check_push_results(n: usize, results: &[(String, PushOutcome)]) -> Result<(), String> {
+pub(super) fn check_push_results(
+    n: usize,
+    results: &[(String, PushOutcome)],
+) -> Result<(), String> {
     if results.len() == n
         && results
             .iter()

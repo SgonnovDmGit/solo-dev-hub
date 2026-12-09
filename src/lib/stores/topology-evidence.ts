@@ -1,6 +1,7 @@
 import { Octokit } from '@octokit/rest';
 import { get } from 'svelte/store';
 import { pat } from './settings';
+import { getPat } from '$lib/api/tauri-commands/misc';
 import {
   listTopologyEvidenceRequests, submitTopologyEvidence,
   type TopologyEvidence, type TopologyEvidenceRequest,
@@ -32,11 +33,7 @@ async function inspect(
   }
 }
 
-export async function refreshTopologyEvidence(): Promise<void> {
-  const token = get(pat);
-  if (!token) return;
-  const pending = await listTopologyEvidenceRequests();
-  if (!pending.length) return;
+async function authenticatedEvidence(token: string) {
   const client = new Octokit({
     auth: token,
     request: {
@@ -50,21 +47,52 @@ export async function refreshTopologyEvidence(): Promise<void> {
     const { data } = await client.users.getAuthenticated();
     account = { login: data.login, id: data.id };
   } catch { /* no authenticated evidence */ }
-  const cache = new Map<string, Fact | null>();
-  for (const request of pending) {
-    if (token !== get(pat)) return;
-    const repos: Fact[] = [];
-    if (account?.login.toLowerCase() === request.account) {
-      for (const expected of request.repos) {
-        const key = `${expected.full_name}:${expected.github_id}`;
-        if (!cache.has(key)) cache.set(key, await inspect(client, expected));
-        const fact = cache.get(key);
-        if (fact) repos.push(fact);
-      }
+  const cache = new Map<string, Promise<Fact | null>>();
+  const inspectOnce = (expected: TopologyEvidenceRequest['repos'][number]) => {
+    const key = `${expected.full_name}:${expected.github_id}`;
+    let request = cache.get(key);
+    if (!request) {
+      request = inspect(client, expected);
+      cache.set(key, request);
     }
+    return request;
+  };
+  return async (request: TopologyEvidenceRequest): Promise<TopologyEvidence> => {
+    const results = account?.login.toLowerCase() === request.account
+      ? await Promise.all(request.repos.map(inspectOnce))
+      : [];
+    return {
+      account,
+      repos: results.filter((fact): fact is Fact => fact !== null),
+    };
+  };
+}
+
+export async function refreshTopologyEvidence(): Promise<void> {
+  if (!get(pat)) return;
+  const pending = (await listTopologyEvidenceRequests()).filter(request => !request.private_anchor_review);
+  if (!pending.length) return;
+  // Read the keyring after taking the request IDs: a just-replaced PAT in a
+  // cached Svelte store cannot supply evidence for the new generation.
+  const token = await getPat();
+  if (!token || token !== get(pat)) return;
+  const evidenceFor = await authenticatedEvidence(token);
+  // A slow or expired owner publication probe must not block independent
+  // remote route consent. Background evidence never approves a disclosure.
+  await Promise.allSettled(pending.map(async request => {
     if (token !== get(pat)) return;
-    await submitTopologyEvidence(request.request_id, { account, repos });
-  }
+    const evidence = await evidenceFor(request);
+    if (token === get(pat)) await submitTopologyEvidence(request.request_id, evidence);
+  }));
+}
+
+export async function approvePrivateTopology(request: TopologyEvidenceRequest): Promise<void> {
+  const token = await getPat();
+  if (!token || token !== get(pat) || !request.private_anchor_review) throw new Error('No current private topology review');
+  const evidenceFor = await authenticatedEvidence(token);
+  const evidence = await evidenceFor(request);
+  if (token !== get(pat)) throw new Error('GitHub account changed during topology review');
+  await submitTopologyEvidence(request.request_id, { ...evidence, approve_private_anchor: true });
 }
 
 let timer: ReturnType<typeof setInterval> | undefined;

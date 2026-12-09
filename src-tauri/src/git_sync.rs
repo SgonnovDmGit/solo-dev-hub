@@ -23,7 +23,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -362,6 +362,18 @@ fn run_git<S: AsRef<OsStr>>(
     args: &[S],
     opts: &RunOpts,
 ) -> Result<Output, RunError> {
+    run_git_with_spawn(git, repo, args, opts, None)
+}
+
+pub(crate) type PushSpawn<'a> = dyn FnMut(&mut Command) -> Result<Child, String> + 'a;
+
+fn run_git_with_spawn<S: AsRef<OsStr>>(
+    git: &GitBinary,
+    repo: &Path,
+    args: &[S],
+    opts: &RunOpts,
+    at_spawn: Option<&mut PushSpawn<'_>>,
+) -> Result<Output, RunError> {
     let label = subcommand(args);
     // Relative paths would be ambiguous for `GIT_INDEX_FILE` and `current_dir`.
     if !repo.is_absolute() {
@@ -394,9 +406,12 @@ fn run_git<S: AsRef<OsStr>>(
     for (k, v) in opts.env {
         cmd.env(k, v);
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| RunError::Spawn(format!("git {} failed to start: {}", label, e)))?;
+    let mut child = match at_spawn {
+        Some(spawn) => spawn(&mut cmd).map_err(RunError::Spawn)?,
+        None => cmd
+            .spawn()
+            .map_err(|e| RunError::Spawn(format!("git {} failed to start: {}", label, e)))?,
+    };
 
     if let (Some(mut si), Some(data)) = (child.stdin.take(), opts.stdin) {
         let data = data.to_vec();
@@ -603,6 +618,25 @@ pub(crate) fn fetch_structural_tip(
     url: &str,
     branch: &str,
 ) -> Result<String, String> {
+    fetch_structural_ref(git, bare, url, branch, "--depth=1")
+}
+
+pub(crate) fn deepen_structural_tip(
+    git: &GitBinary,
+    bare: &Path,
+    url: &str,
+    branch: &str,
+) -> Result<String, String> {
+    fetch_structural_ref(git, bare, url, branch, "--deepen=128")
+}
+
+fn fetch_structural_ref(
+    git: &GitBinary,
+    bare: &Path,
+    url: &str,
+    branch: &str,
+    depth: &str,
+) -> Result<String, String> {
     validate_branch(branch)?;
     refuse_protected(branch)?;
     run_ok(git, bare, &["init", "--bare"])?;
@@ -610,7 +644,10 @@ pub(crate) fn fetch_structural_tip(
     if stdout_text(&expanded) != url {
         return Err("Git rewrote the bound structural origin".into());
     }
-    let refspec = format!("refs/heads/{branch}:refs/sdh/structural-tip");
+    // This ref only records a new observation in a disposable bare store.
+    // The caller must establish continuity against its accepted checkpoint;
+    // shallow Git cannot always compare the two observations itself.
+    let refspec = format!("+refs/heads/{branch}:refs/sdh/structural-tip");
     let env = net_env();
     let mut args = LOW_SPEED_ARGS.to_vec();
     if !cfg!(test) {
@@ -628,7 +665,7 @@ pub(crate) fn fetch_structural_tip(
     args.extend([
         "fetch",
         "--no-tags",
-        "--depth=1",
+        depth,
         "--no-recurse-submodules",
         "--",
         url,
@@ -1669,7 +1706,7 @@ pub fn push_refs(
     remote: &str,
     refs: &[(&str, &str)],
 ) -> Result<Vec<(String, PushOutcome)>, NetError> {
-    push_refspecs(git, repo, remote, refs, &[], false)
+    push_refspecs(git, repo, remote, refs, &[], false, None)
 }
 
 /// A lease is only a compare-and-swap here: we separately prove every
@@ -1680,7 +1717,26 @@ pub(crate) fn push_refs_checked(
     remote: &str,
     refs: &[(&str, &str, Option<&str>)],
 ) -> Result<Vec<(String, PushOutcome)>, NetError> {
-    push_refs_with_leases(git, repo, remote, refs, false)
+    push_refs_with_leases(git, repo, remote, refs, false, None)
+}
+
+/// Run the caller's authority fence at the actual process spawn, after all
+/// local validation. Once spawned, an error is not proof that the ref is unchanged.
+pub(crate) fn push_refs_checked_at_spawn(
+    git: &GitBinary,
+    repo: &Path,
+    remote: &str,
+    refs: &[(&str, &str, Option<&str>)],
+    spawn: &mut PushSpawn<'_>,
+) -> Result<Vec<(String, PushOutcome)>, (bool, NetError)> {
+    let mut dispatched = false;
+    let mut tracked = |cmd: &mut Command| {
+        let child = spawn(cmd)?;
+        dispatched = true;
+        Ok(child)
+    };
+    push_refs_with_leases(git, repo, remote, refs, false, Some(&mut tracked))
+        .map_err(|e| (dispatched, e))
 }
 
 pub(crate) fn push_refs_checked_atomic(
@@ -1689,7 +1745,7 @@ pub(crate) fn push_refs_checked_atomic(
     remote: &str,
     refs: &[(&str, &str, Option<&str>)],
 ) -> Result<Vec<(String, PushOutcome)>, NetError> {
-    push_refs_with_leases(git, repo, remote, refs, true)
+    push_refs_with_leases(git, repo, remote, refs, true, None)
 }
 
 fn push_refs_with_leases(
@@ -1698,6 +1754,7 @@ fn push_refs_with_leases(
     remote: &str,
     refs: &[(&str, &str, Option<&str>)],
     atomic: bool,
+    at_spawn: Option<&mut PushSpawn<'_>>,
 ) -> Result<Vec<(String, PushOutcome)>, NetError> {
     let mut pairs = Vec::with_capacity(refs.len());
     let mut leases = Vec::with_capacity(refs.len());
@@ -1721,7 +1778,7 @@ fn push_refs_with_leases(
             expected.unwrap_or("")
         ));
     }
-    push_refspecs(git, repo, remote, &pairs, &leases, atomic)
+    push_refspecs(git, repo, remote, &pairs, &leases, atomic, at_spawn)
 }
 
 fn push_refspecs(
@@ -1731,6 +1788,7 @@ fn push_refspecs(
     refs: &[(&str, &str)],
     leases: &[String],
     atomic: bool,
+    at_spawn: Option<&mut PushSpawn<'_>>,
 ) -> Result<Vec<(String, PushOutcome)>, NetError> {
     let refuse = |m: String| NetError {
         kind: NetErrorKind::Other,
@@ -1756,8 +1814,8 @@ fn push_refspecs(
         args.push(format!("{}:refs/heads/{}", src, b));
     }
     let env = net_env();
-    let out =
-        run_git(git, repo, &args, &net_opts(&env, NET_TIMEOUT)).map_err(net_error_from_run)?;
+    let out = run_git_with_spawn(git, repo, &args, &net_opts(&env, NET_TIMEOUT), at_spawn)
+        .map_err(net_error_from_run)?;
     let branches: Vec<&str> = refs.iter().map(|(_, b)| *b).collect();
     parse_push_output(
         &branches,

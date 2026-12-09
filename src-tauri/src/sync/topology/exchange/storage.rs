@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
     path::PathBuf,
+    sync::Mutex,
 };
 use tempfile::TempDir;
 
@@ -16,15 +17,93 @@ const MAX_LANE_BYTES: u64 = 4 * 1024 * 1024;
 const AUTHOR: &str = "Solo Dev Hub";
 const EMAIL: &str = "noreply@solodevhub.app";
 
+/// Keep partially retrieved history across passes without promoting a cached
+/// tip to authority. The durable checkpoint itself never leaves the DB.
+#[derive(Default)]
+pub(crate) struct Continuity(Mutex<BTreeMap<i64, TempDir>>);
+
+impl Continuity {
+    fn prove(&self, storage: &ExchangeStorage<'_>, side: Side, old: &str, tip: &str) -> Result<()> {
+        let git = storage.git;
+        let repo = storage.approval.binding.writer_repo(side);
+        let id = storage.approval.binding.writer_id(side);
+        let url = storage.url(side);
+        let read_error = |detail| Error::Read {
+            repo: repo.to_owned(),
+            detail,
+        };
+        let mut caches = self.0.lock().unwrap();
+        if !caches.contains_key(&id) {
+            let cache = tempfile::tempdir()
+                .map_err(|_| read_error("cannot open an isolated REQ history cache".into()))?;
+            command(git, cache.path(), &["init", "--bare", "--template="]).map_err(read_error)?;
+            caches.insert(id, cache);
+        }
+        let root = caches[&id].path();
+        let contains = || git_sync::is_ancestor(git, root, old, tip).unwrap_or(false);
+        if contains() {
+            return Ok(());
+        }
+        let rewound = Error::Invalid(
+            "remote REQ ref continuity failed: tip does not descend from the verified checkpoint",
+        );
+        if !git_sync::is_shallow(git, root).map_err(read_error)? {
+            if git_sync::rev_parse(git, root, tip)
+                .map_err(read_error)?
+                .is_some()
+            {
+                return Err(rewound);
+            }
+            // --deepen against an empty/full store can fetch full history.
+            // Establish a shallow boundary for this freshly observed head.
+            let observed =
+                git_sync::fetch_structural_tip(git, root, &url, BRANCH).map_err(read_error)?;
+            if observed != tip {
+                return Err(Error::RefMoved);
+            }
+            if contains() {
+                return Ok(());
+            }
+            if !git_sync::is_shallow(git, root).map_err(read_error)? {
+                return Err(rewound);
+            }
+        }
+        let observed =
+            git_sync::deepen_structural_tip(git, root, &url, BRANCH).map_err(read_error)?;
+        if observed != tip {
+            return Err(Error::RefMoved);
+        }
+        if contains() {
+            return Ok(());
+        }
+        if git_sync::is_shallow(git, root).map_err(read_error)? {
+            return Err(Error::HistoryPending);
+        }
+        Err(rewound)
+    }
+}
+
+/// What authorizes operations on this storage. Consent mode re-proves the
+/// full delivery eligibility on every use. Revocation mode is limited to
+/// withdrawing the approval's own consent: it never authorizes delivery and
+/// does not require the peer endpoint, the audience map or the canonical
+/// edge to still hold.
+enum Authz<'a> {
+    Consent {
+        discovery: &'a Discovery,
+        evidence: &'a EndpointEvidence,
+    },
+    Revocation,
+}
+
 /// One explicitly approved local writer; the other endpoint is read-only.
 /// Takes no user-clone path, raw URL, arbitrary destination ref or file path.
 /// Recreate per pass from current discovery, registration and audience facts.
 pub struct ExchangeStorage<'a> {
     git: &'a GitBinary,
-    discovery: &'a Discovery,
     writer: &'a LocalWriter,
-    evidence: &'a EndpointEvidence,
     approval: &'a Approval,
+    authz: Authz<'a>,
     #[cfg(test)]
     fixture_urls: Option<[String; 2]>,
 }
@@ -40,19 +119,39 @@ impl<'a> ExchangeStorage<'a> {
         approval.check(discovery, writer, evidence)?;
         Ok(Self {
             git,
-            discovery,
             writer,
-            evidence,
             approval,
+            authz: Authz::Consent { discovery, evidence },
+            #[cfg(test)]
+            fixture_urls: None,
+        })
+    }
+
+    /// Narrowly scoped withdrawal/deactivation access: the same freshly
+    /// verified writer removing exactly this approval's own consent. No
+    /// discovery, peer evidence or audience re-evaluation is part of it.
+    pub(crate) fn for_revocation(
+        git: &'a GitBinary,
+        writer: &'a LocalWriter,
+        approval: &'a Approval,
+    ) -> Result<Self> {
+        approval.check_revocation(writer)?;
+        Ok(Self {
+            git,
+            writer,
+            approval,
+            authz: Authz::Revocation,
             #[cfg(test)]
             fixture_urls: None,
         })
     }
 
     #[cfg(test)]
-    pub(super) fn fixture_urls(mut self, sender: &Path, recipient: &Path) -> Self {
+    pub(crate) fn fixture_urls(mut self, sender: &Path, recipient: &Path) -> Self {
         self.fixture_urls = Some([sender, recipient].map(|p| {
-            assert!(p.is_absolute() && p.is_dir());
+            // Absolute but not necessarily existing: negative fixtures map an
+            // endpoint to an unreachable repository on purpose.
+            assert!(p.is_absolute());
             p.to_str().unwrap().to_owned()
         }));
         self
@@ -81,7 +180,25 @@ impl<'a> ExchangeStorage<'a> {
             }
         }
         let own = self.read(self.approval.side)?;
-        let peer = self.read(other(self.approval.side))?;
+        let peer = match self.read(other(self.approval.side)) {
+            Ok(peer) => peer,
+            Err(e) => match self.authz {
+                // Withdrawal must not wait for the peer: consent is being
+                // revoked precisely when the peer may be unreachable. The
+                // unknown peer state is not absence; it advances nothing.
+                Authz::Revocation => match tempfile::tempdir() {
+                    Ok(bare) => Snapshot {
+                        bare,
+                        tip: None,
+                        files: None,
+                        lane: None,
+                        degraded: true,
+                    },
+                    Err(_) => return Err(e),
+                },
+                _ => return Err(e),
+            },
+        };
         Ok(Session {
             storage: self,
             own,
@@ -90,8 +207,12 @@ impl<'a> ExchangeStorage<'a> {
     }
 
     fn check(&self) -> Result<()> {
-        self.approval
-            .check(self.discovery, self.writer, self.evidence)
+        match self.authz {
+            Authz::Consent { discovery, evidence } => {
+                self.approval.check(discovery, self.writer, evidence)
+            }
+            Authz::Revocation => self.approval.check_revocation(self.writer),
+        }
     }
 
     fn url(&self, side: Side) -> String {
@@ -141,10 +262,18 @@ impl<'a> ExchangeStorage<'a> {
             tip,
             files,
             lane,
+            degraded: false,
         })
     }
 
-    fn push(&self, cache: &Path, next: &str, expected: Option<&str>) -> Result<()> {
+    fn push(
+        &self,
+        cache: &Path,
+        next: &str,
+        expected: Option<&str>,
+        peer_expected: Option<Option<&str>>,
+        at_spawn: &mut git_sync::PushSpawn<'_>,
+    ) -> Result<()> {
         self.check()?;
         let write_error = |detail| Error::Write {
             repo: self.writer.repo.clone(),
@@ -189,9 +318,40 @@ impl<'a> ExchangeStorage<'a> {
                 "Git rewrote the exact bound REQ push URL".into(),
             ));
         }
-        let outcome =
-            git_sync::push_refs_checked(self.git, cache, &remote, &[(next, BRANCH, expected)])
-                .map_err(|e| write_error(e.to_string()))?;
+        let mut peer_error = None;
+        let mut recheck_then_spawn = |cmd: &mut std::process::Command| {
+            if let Some(expected) = peer_expected {
+                let peer = self.read(other(self.approval.side)).and_then(|seen| {
+                    if seen.tip.as_deref() == expected {
+                        Ok(())
+                    } else {
+                        Err(Error::RefMoved)
+                    }
+                });
+                if let Err(e) = peer {
+                    peer_error = Some(e);
+                    return Err("peer ref not revalidated".into());
+                }
+            }
+            at_spawn(cmd)
+        };
+        let outcome = git_sync::push_refs_checked_at_spawn(
+            self.git,
+            cache,
+            &remote,
+            &[(next, BRANCH, expected)],
+            &mut recheck_then_spawn,
+        );
+        if let Some(e) = peer_error {
+            return Err(e);
+        }
+        let outcome = outcome.map_err(|(dispatched, error)| {
+            write_error(if dispatched {
+                format!("push dispatched; result unconfirmed, refetch before retry: {error}")
+            } else {
+                format!("push not dispatched: {error}")
+            })
+        })?;
         match outcome.as_slice() {
             [(branch, PushOutcome::Pushed | PushOutcome::UpToDate)] if branch == BRANCH => Ok(()),
             [(_, PushOutcome::RejectedNonFastForward)] => Err(Error::RefMoved),
@@ -199,7 +359,7 @@ impl<'a> ExchangeStorage<'a> {
                 Err(write_error(detail.clone()))
             }
             _ => Err(write_error(
-                "no checked push acknowledgement for REQ writer ref".into(),
+                "push dispatched without a checked acknowledgement; refetch before retry".into(),
             )),
         }
     }
@@ -210,6 +370,9 @@ struct Snapshot {
     tip: Option<String>,
     files: Option<BTreeMap<String, Vec<u8>>>,
     lane: Option<Lane>,
+    /// The peer could not be read at all during revocation. This is unknown,
+    /// not absence: no checkpoint or delivery decision may treat it as empty.
+    degraded: bool,
 }
 
 /// One-use publication plan, based on exact fetched Git tips. A ref race or
@@ -221,6 +384,15 @@ pub struct Session<'s, 'a> {
 }
 
 impl Session<'_, '_> {
+    pub(crate) fn has_own_lane(&self) -> bool {
+        self.own.lane.is_some()
+    }
+
+    pub(in crate::sync::topology) fn has_peer_offer(&self) -> bool {
+        self.storage.approval.side == Side::Recipient
+            && self.peer.lane.as_ref().is_some_and(Lane::active_offer)
+    }
+
     pub fn requests(&self) -> Vec<ReqName> {
         self.own
             .lane
@@ -265,6 +437,71 @@ impl Session<'_, '_> {
         )
     }
 
+    pub(in crate::sync::topology) fn ensure_remote_tips(&self) -> Result<()> {
+        self.storage.check()?;
+        let local = self.storage.approval.side;
+        for (side, expected) in [(local, &self.own.tip), (other(local), &self.peer.tip)] {
+            if &self.storage.read(side)?.tip != expected {
+                return Err(Error::RefMoved);
+            }
+        }
+        Ok(())
+    }
+
+    /// If the immediate parent cannot prove progression, retrieve one more
+    /// bounded history batch. Only fresh refs can advance the checkpoint.
+    /// Revocation never waits on this bookkeeping: an unreadable, missing or
+    /// unproven side keeps its prior checkpoint instead of blocking consent
+    /// withdrawal, and a later pass faces the same gap under full proof.
+    pub(in crate::sync::topology) fn checkpoint_refs(
+        &self,
+        continuity: &Continuity,
+        prior: &[Option<String>; 2],
+    ) -> Result<[Option<String>; 2]> {
+        let lenient = matches!(self.storage.authz, Authz::Revocation);
+        let local = self.storage.approval.side;
+        let mut result = [self.own.tip.clone(), self.peer.tip.clone()];
+        for (i, (side, snapshot)) in [(local, &self.own), (other(local), &self.peer)]
+            .into_iter()
+            .enumerate()
+        {
+            if snapshot.degraded {
+                result[i] = prior[i].clone();
+                continue;
+            }
+            let Some(old) = &prior[i] else { continue };
+            let Some(tip) = snapshot.tip.as_ref() else {
+                if lenient {
+                    result[i] = prior[i].clone();
+                    continue;
+                }
+                return Err(Error::RefMoved);
+            };
+            if old == tip {
+                continue;
+            }
+            let git = self.storage.git;
+            let cache = snapshot.bare.path();
+            let commit =
+                command(git, cache, &["cat-file", "commit", tip]).map_err(|_| Error::RefMoved)?;
+            if commit
+                .lines()
+                .take_while(|line| !line.is_empty())
+                .any(|line| line.strip_prefix("parent ") == Some(old.as_str()))
+            {
+                continue;
+            }
+            if lenient {
+                if continuity.prove(self.storage, side, old, tip).is_err() {
+                    result[i] = prior[i].clone();
+                }
+                continue;
+            }
+            continuity.prove(self.storage, side, old, tip)?;
+        }
+        Ok(result)
+    }
+
     /// Caller supplies a verified local sender action for this exact lane
     /// (e.g. claimed sender outbox marker or explicit confirmation event).
     pub fn close_intent(&self, request: &RequestRevision, via: CloseVia) -> Result<CloseIntent> {
@@ -284,9 +521,24 @@ impl Session<'_, '_> {
         })
     }
 
+    #[cfg(test)]
     pub fn publish(self, action: Action<'_>) -> Result<Outcome> {
+        self.publish_at_spawn(action, &mut |cmd| cmd.spawn().map_err(|e| e.to_string()))
+    }
+
+    pub(in crate::sync::topology) fn publish_at_spawn(
+        self,
+        action: Action<'_>,
+        at_spawn: &mut git_sync::PushSpawn<'_>,
+    ) -> Result<Outcome> {
         self.storage.check()?;
-        let recheck_peer = !matches!(action, Action::Offer | Action::RevokeAcknowledgement);
+        let recheck_peer = !matches!(
+            action,
+            Action::Offer | Action::WithdrawOffer | Action::RevokeAcknowledgement
+        );
+        // An own-ref CAS cannot protect the peer. Re-read it after local
+        // push preparation, just before the caller's authority/spawn fence.
+        let peer_expected = recheck_peer.then_some(self.peer.tip.as_deref());
         let own = self.own.lane.as_ref();
         let lane = wire::apply(self.storage.approval, own, self.peer.lane.as_ref(), action)?;
         if Some(&lane) == own {
@@ -342,7 +594,8 @@ impl Session<'_, '_> {
                     ],
                 )
                 .map_err(write_error)?;
-                self.storage.push(bare, &root, None)?;
+                self.storage
+                    .push(bare, &root, None, peer_expected, at_spawn)?;
                 root
             }
         };
@@ -362,15 +615,8 @@ impl Session<'_, '_> {
                 "detached REQ contents changed before push".into(),
             ));
         }
-        // A checked own push cannot detect a moved peer ref. Recheck the
-        // exact counterpart immediately before spending its acknowledgement
-        // or active revision. GitHub cannot CAS across two repositories.
-        if recheck_peer
-            && self.storage.read(other(self.storage.approval.side))?.tip != self.peer.tip
-        {
-            return Err(Error::RefMoved);
-        }
-        self.storage.push(bare, &next, Some(&tip))?;
+        self.storage
+            .push(bare, &next, Some(&tip), peer_expected, at_spawn)?;
         Ok(Outcome::Published)
     }
 }

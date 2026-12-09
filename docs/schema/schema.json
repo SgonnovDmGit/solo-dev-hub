@@ -70,12 +70,14 @@
         {
           "name": "key",
           "type": "TEXT",
-          "nullable": true
+          "nullable": true,
+          "comment": "remote_req.v1.\u003clocal repository ID\u003e.\u003cordered route SHA-256\u003e is a private, installation-specific remote REQ ledger."
         },
         {
           "name": "value",
           "type": "TEXT",
-          "nullable": true
+          "nullable": true,
+          "comment": "For remote_req.v1 keys, versioned JSON holds the exact anchor and endpoint IDs, explicit approvals, public revision grants, status, per-direction checkpoints and file digests, pending disk effects and exact close intents. Never stores file contents, PATs, or GitHub facts; obtain those facts again after restart."
         }
       ],
       "indexes": [
