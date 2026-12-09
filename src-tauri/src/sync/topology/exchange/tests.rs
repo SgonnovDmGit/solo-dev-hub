@@ -1044,6 +1044,139 @@ fn revoke_before_first_acknowledgement_retires_the_consent() {
     );
 }
 
+/// The recipient-first renewal ordering: after both repositories flip
+/// public, the recipient may renew before the sender. Its acknowledgement
+/// then answers the sender's still-standing private offer — the consent
+/// binding matches, but the audiences do not, and the handshake must not
+/// complete: delivery on the wire stays closed until the sender renews
+/// and the recipient acknowledges the renewed offer.
+#[test]
+fn a_private_offer_cannot_complete_a_publicly_renewed_handshake() {
+    let x = Fixture::new(Audience::Private);
+    x.establish();
+    let name = ReqName::new("REQ-001_a.md").unwrap();
+    assert_eq!(
+        x.publish(Side::Sender, send(&name, None, "private body")),
+        Ok(Outcome::Published)
+    );
+    let before = x.recorded(Side::Sender, &name);
+    assert!(before.acknowledged);
+    assert!(before.open.is_some());
+
+    // The recipient renews first under the now-public visibility: a fresh
+    // consent and an ApprovedPublic approval, acknowledging the sender's
+    // still-standing private offer.
+    let recipient_facts = evidence("another", [7, 8], Audience::ApprovedPublic);
+    let recipient_approval = Approval::approve_metadata(
+        &x.discovery,
+        &x.writers[1],
+        &recipient_facts,
+        Side::Recipient,
+        Audience::ApprovedPublic,
+    )
+    .unwrap();
+    let recipient_storage = ExchangeStorage::new(
+        &x.git,
+        &x.discovery,
+        &x.writers[1],
+        &recipient_facts,
+        &recipient_approval,
+    )
+    .unwrap()
+    .fixture_urls(x.origin[0].path(), x.origin[1].path());
+    // Renewal retires the consent it replaces before the renewed one may
+    // stand: the wire refuses a second live consent on one lane, exactly
+    // as in the production revoke-then-renew ceremony.
+    assert_eq!(
+        x.publish(Side::Recipient, Action::RevokeAcknowledgement),
+        Ok(Outcome::Published)
+    );
+    assert_eq!(
+        recipient_storage
+            .snapshot()
+            .unwrap()
+            .publish(Action::Acknowledge),
+        Ok(Outcome::Published)
+    );
+
+    // The acknowledgement answers the standing offer consent, yet the
+    // handshake must not complete across the audience mismatch: the
+    // already published body stays undeliverable. Read through the
+    // approvals that genuinely own each lane in this window — the
+    // not-yet-renewed sender and the renewed recipient — or the own-lane
+    // consent filter would hide the wire state the assertion is about.
+    for progress in [
+        x.recorded(Side::Sender, &name),
+        recipient_storage
+            .snapshot()
+            .unwrap()
+            .progress(&name)
+            .unwrap(),
+    ] {
+        assert!(!progress.acknowledged, "{progress:?}");
+        assert!(progress.open.is_none(), "{progress:?}");
+    }
+
+    // The sender's renewal re-offers under the matching public audience;
+    // the recipient's re-acknowledgement then completes the handshake and
+    // the outstanding body becomes deliverable with no further action.
+    let sender_facts = evidence("owner", [7, 8], Audience::ApprovedPublic);
+    let sender_approval = Approval::approve_metadata(
+        &x.discovery,
+        &x.writers[0],
+        &sender_facts,
+        Side::Sender,
+        Audience::ApprovedPublic,
+    )
+    .unwrap();
+    let sender_storage = ExchangeStorage::new(
+        &x.git,
+        &x.discovery,
+        &x.writers[0],
+        &sender_facts,
+        &sender_approval,
+    )
+    .unwrap()
+    .fixture_urls(x.origin[0].path(), x.origin[1].path());
+    assert_eq!(
+        x.publish(Side::Sender, Action::WithdrawOffer),
+        Ok(Outcome::Published)
+    );
+    assert_eq!(
+        sender_storage.snapshot().unwrap().publish(Action::Offer),
+        Ok(Outcome::Published)
+    );
+    assert_eq!(
+        recipient_storage
+            .snapshot()
+            .unwrap()
+            .publish(Action::Acknowledge),
+        Ok(Outcome::Published)
+    );
+    // The withdrawal of the sender's first consent scrubbed the original
+    // body from the wire, exactly as in production: after renewal the
+    // sender re-publishes it from its outbox, and delivery reopens.
+    assert_eq!(
+        sender_storage
+            .snapshot()
+            .unwrap()
+            .publish(Action::Send {
+                name: &name,
+                expected_active: None,
+                markdown: "republished body",
+                disclosure: Disclosure::ExplicitlyPublic,
+            }),
+        Ok(Outcome::Published)
+    );
+    let after = sender_storage
+        .snapshot()
+        .unwrap()
+        .progress(&name)
+        .unwrap();
+    assert!(after.acknowledged);
+    assert!(after.open.is_some());
+}
+
 #[test]
 fn blind_retirement_of_never_published_consent_stays_off_the_route_tree() {
     let mut x = Fixture::new(Audience::Private);
