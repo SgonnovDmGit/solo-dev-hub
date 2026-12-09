@@ -13,6 +13,11 @@ const DIRECTORIES: [&str; 3] = ["docs", "InOutBox", "req-exchange"];
 const MAX_TREE: u64 = 128 * 1024;
 const MAX_COMMIT: u64 = 64 * 1024;
 const MAX_ROUTES: usize = 512;
+/// Blind retirement markers are permanent evidence, one per retired
+/// never-published consent. They are bounded separately from the route
+/// directories: adding the first marker at the route limit must not push
+/// the ref past its own structural validation.
+const MAX_BLIND: usize = 1024;
 const MAX_LANE_BYTES: u64 = 4 * 1024 * 1024;
 const AUTHOR: &str = "Solo Dev Hub";
 const EMAIL: &str = "noreply@solodevhub.app";
@@ -435,8 +440,19 @@ impl Session<'_, '_> {
     /// `settle` with the last persisted checkpoint instead.
     pub fn progress(&self, name: &ReqName) -> Result<Progress> {
         self.storage.check()?;
+        // Both directions filter the own lane by this approval's exact
+        // consent: another installation of the same writer holds a different
+        // grant, and its standing offer or acknowledgement is never this
+        // installation's handshake — not for delivery progress, not for
+        // checkpoint settlement, not for local reconciliation.
         let (sender, recipient) = match self.storage.approval.side {
-            Side::Sender => (self.own.lane.as_ref(), self.peer.lane.as_ref()),
+            Side::Sender => (
+                self.own
+                    .lane
+                    .as_ref()
+                    .filter(|lane| lane.approved_sender(self.storage.approval)),
+                self.peer.lane.as_ref(),
+            ),
             Side::Recipient => (
                 self.peer.lane.as_ref(),
                 self.own
@@ -614,7 +630,10 @@ impl Session<'_, '_> {
         };
         let next = commit_lane(git, bare, &tip, &[change]).map_err(write_error)?;
         // Never push content the detached read-back cannot confirm: the
-        // blind path must be exactly the marker just written.
+        // blind path must be exactly the marker just written, and the
+        // candidate must pass the same structural validation a reader
+        // would apply — including the namespace bound at the route limit.
+        validate_candidate_blind(git, bare, &next).map_err(write_error)?;
         if !blind_retired(git, bare, &next, self.storage.approval.consent).map_err(write_error)? {
             return Err(write_error(
                 "detached REQ blind retirement changed before push".into(),
@@ -889,8 +908,9 @@ fn read_files(
         }
     }
     let routes = list(git, bare, &oid)?;
+    let route_count = routes.iter().filter(|entry| entry.name != "blind").count();
     let blind_count = routes.iter().filter(|entry| entry.name == "blind").count();
-    if routes.len() > MAX_ROUTES
+    if route_count > MAX_ROUTES
         || blind_count > 1
         || routes.iter().any(|entry| {
             entry.mode != Mode::Tree
@@ -898,6 +918,13 @@ fn read_files(
         })
     {
         return Err("invalid or excessive REQ route directories".into());
+    }
+    // The blind namespace is validated as a whole, under its own bound:
+    // every entry must be a regular file whose name is exactly one consent
+    // identifier. Foreign shapes here are as fatal as foreign routes.
+    if blind_count == 1 {
+        let blind = routes.iter().find(|entry| entry.name == "blind").unwrap();
+        validate_blind_tree(git, bare, &blind.oid)?;
     }
     let Some(route) = routes.iter().find(|entry| entry.name == key) else {
         return Ok(None);
@@ -938,6 +965,67 @@ fn blind_path(consent: uuid::Uuid) -> String {
     format!("{PREFIX}/blind/{}", consent.simple())
 }
 
+/// Structural validation of the whole blind namespace: bounded count,
+/// every entry a regular file named by exactly one consent identifier.
+/// Applied identically to refs being read and to candidate commits about
+/// to be pushed, so a write can never publish a tree the next reader
+/// would reject.
+/// Validate the blind namespace of a candidate commit exactly as a reader
+/// would: navigate the fixed prefix, then apply the whole-tree structural
+/// checks. A write must never publish a tree the next reader rejects.
+fn validate_candidate_blind(
+    git: &GitBinary,
+    bare: &Path,
+    commit: &str,
+) -> std::result::Result<(), String> {
+    let mut oid = command(
+        git,
+        bare,
+        &["rev-parse", "--verify", &format!("{commit}^{{tree}}")],
+    )?;
+    for name in DIRECTORIES {
+        let entries = list(git, bare, &oid)?;
+        match entries.as_slice() {
+            [entry] if entry.mode == Mode::Tree && entry.name == name => oid = entry.oid.clone(),
+            _ => return Err("REQ candidate contains foreign paths".into()),
+        }
+    }
+    let routes = list(git, bare, &oid)?;
+    let route_count = routes.iter().filter(|entry| entry.name != "blind").count();
+    if route_count > MAX_ROUTES
+        || routes.iter().filter(|entry| entry.name == "blind").count() > 1
+        || routes.iter().any(|entry| {
+            entry.mode != Mode::Tree
+                || (entry.name != "blind" && Revision::try_from(entry.name.clone()).is_err())
+        })
+    {
+        return Err("invalid or excessive REQ candidate route directories".into());
+    }
+    if let Some(blind) = routes.iter().find(|entry| entry.name == "blind") {
+        validate_blind_tree(git, bare, &blind.oid)?;
+    }
+    Ok(())
+}
+
+fn validate_blind_tree(
+    git: &GitBinary,
+    bare: &Path,
+    blind_oid: &str,
+) -> std::result::Result<(), String> {
+    let entries = list(git, bare, blind_oid)?;
+    if entries.len() > MAX_BLIND {
+        return Err("excessive REQ blind retirements".into());
+    }
+    for entry in entries {
+        let hex32 = entry.name.len() == 32
+            && entry.name.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+        if entry.mode != Mode::Blob || !hex32 {
+            return Err("invalid REQ blind retirement entry".into());
+        }
+    }
+    Ok(())
+}
+
 fn blind_retired(
     git: &GitBinary,
     bare: &Path,
@@ -954,7 +1042,7 @@ fn blind_retired(
         return Ok(false);
     }
     let mut words = out.split_whitespace();
-    let (Some("100644" | "100755"), Some("blob"), Some(oid)) =
+    let (Some("100644"), Some("blob"), Some(oid)) =
         (words.next(), words.next(), words.next())
     else {
         return Err("REQ blind retirement is not a regular file".into());

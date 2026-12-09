@@ -1043,3 +1043,121 @@ fn revoke_before_first_acknowledgement_retires_the_consent() {
         Ok(Outcome::Published)
     );
 }
+
+#[test]
+fn blind_retirement_of_never_published_consent_stays_off_the_route_tree() {
+    let mut x = Fixture::new(Audience::Private);
+    // No lanes are ever established: the consent never reaches the wire.
+    // Withdrawal publishes only the consent-keyed blind marker — the tree
+    // must not gain a route directory that would disclose the cleartext
+    // binding to the ref's audience.
+    let storage = ExchangeStorage::for_revocation(&x.git, &x.writers[0], &x.approvals[0])
+        .unwrap()
+        .fixture_urls(x.origin[0].path(), x.origin[1].path());
+    storage
+        .snapshot()
+        .unwrap()
+        .publish_blind_retirement(&mut |cmd| cmd.spawn().map_err(|e| e.to_string()))
+        .unwrap();
+    let tip = g(
+        x.origin[0].path(),
+        &["rev-parse", "refs/heads/sdh/req-exchange"],
+    );
+    let tree = g(
+        x.origin[0].path(),
+        &["ls-tree", "--name-only", &format!("{tip}:docs/InOutBox/req-exchange")],
+    );
+    assert_eq!(tree, "blind", "the marker-only tree must not disclose the route binding");
+    // A retry of the same withdrawal is idempotent.
+    let storage = ExchangeStorage::for_revocation(&x.git, &x.writers[0], &x.approvals[0])
+        .unwrap()
+        .fixture_urls(x.origin[0].path(), x.origin[1].path());
+    assert_eq!(
+        storage
+            .snapshot()
+            .unwrap()
+            .publish_blind_retirement(&mut |cmd| cmd.spawn().map_err(|e| e.to_string())),
+        Ok(Outcome::AlreadyCurrent)
+    );
+    // Stale-copy hold: a still-active copy of the retired approval observes
+    // its own consent as retired without any lane ever existing.
+    let check = x.storage(Side::Sender);
+    let session = check.snapshot().unwrap();
+    assert!(session.own_consent_retired());
+    assert!(!session.has_own_lane());
+    drop(session);
+    // A fresh grant is not blocked by the old marker: renewal creates the
+    // lane normally, and the ref still validates as a whole.
+    x.approvals[0] = Approval::approve_metadata(
+        &x.discovery,
+        &x.writers[0],
+        &x.facts[0],
+        Side::Sender,
+        Audience::Private,
+    )
+    .unwrap();
+    assert_eq!(
+        x.publish(Side::Sender, Action::Offer),
+        Ok(Outcome::Published)
+    );
+    let check = x.storage(Side::Sender);
+    let session = check.snapshot().unwrap();
+    assert!(session.has_own_lane());
+    assert!(!session.own_consent_retired());
+    let tree = g(
+        x.origin[0].path(),
+        &["ls-tree", "--name-only", &format!("{tip}:docs/InOutBox/req-exchange")],
+    );
+    assert!(tree.lines().any(|name| name == "blind"), "{tree}");
+    assert_eq!(tree.lines().count(), 2, "{tree}");
+}
+
+#[test]
+fn blind_retirement_at_the_route_limit_stays_readable() {
+    let x = Fixture::new(Audience::Private);
+    // Seed the sender ref with exactly the supported number of route
+    // directories: the blind namespace must not count against the route
+    // limit, or the first retirement at the boundary would publish a ref
+    // every subsequent reader rejects.
+    let bare = x.origin[0].path();
+    let tree = g(bare, &["write-tree"]);
+    let root = g(
+        bare,
+        &[
+            "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "-c", "commit.gpgsign=false",
+            "commit-tree", &tree, "-m", "seed",
+        ],
+    );
+    let mut changes = Vec::new();
+    for i in 0..512usize {
+        changes.push(git_sync::FileChange {
+            rel_path: PathBuf::from(format!(
+                "docs/InOutBox/req-exchange/{:064x}/binding.json", i
+            )),
+            content: Some(git_sync::FileContent::Bytes(b"seed".to_vec())),
+        });
+    }
+    let seeded = git_sync::commit_files_onto_rev(
+        &x.git, bare, &root, &changes, "seed routes", "Fixture", "fixture@example.invalid",
+    )
+    .unwrap()
+    .unwrap();
+    g(bare, &["update-ref", "refs/heads/sdh/req-exchange", &seeded, &root]);
+    // The first blind retirement at the boundary publishes fine...
+    let storage = ExchangeStorage::for_revocation(&x.git, &x.writers[0], &x.approvals[0])
+        .unwrap()
+        .fixture_urls(x.origin[0].path(), x.origin[1].path());
+    storage
+        .snapshot()
+        .unwrap()
+        .publish_blind_retirement(&mut |cmd| cmd.spawn().map_err(|e| e.to_string()))
+        .unwrap();
+    // ...and the ref still validates for an ordinary reader: routes count
+    // against their own limit, the blind namespace against its own.
+    let check = x.storage(Side::Sender);
+    let session = check.snapshot().unwrap();
+    assert!(session.own_consent_retired());
+    assert!(!session.has_own_lane());
+}
+

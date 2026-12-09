@@ -26,6 +26,14 @@ struct Acknowledgement {
     // Opaque consent generation so an already queued acknowledgement cannot
     // restore a revoked grant. No account metadata or project contents.
     consent: uuid::Uuid,
+    /// The exact offer consent this acknowledgement answers. A renewed
+    /// sender offer carries a fresh consent, so a pre-renewal
+    /// acknowledgement — however live its own grant — never satisfies the
+    /// new handshake: delivery waits for the recipient to acknowledge the
+    /// standing offer. Legacy lanes decode with the nil consent, which
+    /// matches nothing and heals on the recipient's next pass.
+    #[serde(default)]
+    offer: uuid::Uuid,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -103,6 +111,7 @@ impl Lane {
                 acknowledgement: Acknowledgement {
                     binding: binding.clone(),
                     consent: approval.consent,
+                    offer: uuid::Uuid::nil(),
                 },
                 revoked_consents: Vec::new(),
                 requests: Vec::new(),
@@ -347,6 +356,18 @@ impl Lane {
         matches!(&self.wire, Wire::Sender { .. }) && self.active_consent() == Some(approval.consent)
     }
 
+    /// Whether this lane's live acknowledgement answers exactly the standing
+    /// offer consent. The audience the recipient approved is bound
+    /// transitively: after a visibility change both sides must renew, the
+    /// renewed offer carries a fresh consent, and no earlier
+    /// acknowledgement can satisfy it.
+    pub(super) fn acknowledges(&self, offer: uuid::Uuid) -> bool {
+        !offer.is_nil()
+            && matches!(&self.wire, Wire::Recipient { acknowledgement, .. }
+                if acknowledgement.offer == offer)
+            && self.active_consent().is_some()
+    }
+
     pub(super) fn active_offer(&self) -> bool {
         matches!(&self.wire, Wire::Sender { .. }) && self.active_consent().is_some()
     }
@@ -382,8 +403,11 @@ pub(super) fn progress(
     recipient: Option<&Lane>,
     name: &ReqName,
 ) -> Progress {
-    let acknowledged = sender.is_some_and(Lane::active_offer)
-        && recipient.and_then(Lane::active_consent).is_some();
+    let offer_consent = sender
+        .filter(|lane| lane.active_offer())
+        .and_then(Lane::active_consent);
+    let acknowledged = offer_consent
+        .is_some_and(|consent| recipient.is_some_and(|lane| lane.acknowledges(consent)));
     let Some((sender, sent)) = sender.and_then(|lane| Some((lane, lane.sent(name)?))) else {
         return Progress {
             acknowledged,
@@ -514,6 +538,7 @@ pub(super) fn apply(
         && side == Side::Recipient
         && peer.is_some_and(Lane::active_offer)
     {
+        let standing_offer = peer.and_then(Lane::active_consent);
         if let Wire::Recipient {
             acknowledgement,
             revoked_consents,
@@ -535,6 +560,12 @@ pub(super) fn apply(
                 ));
             }
             acknowledgement.consent = approval.consent;
+            // Bind the answer to the exact standing offer: a later renewal
+            // of the sender consent invalidates this acknowledgement for
+            // handshake purposes until it is re-published.
+            if let Some(consent) = standing_offer {
+                acknowledgement.offer = consent;
+            }
         }
         return Ok(next);
     }
@@ -582,8 +613,11 @@ pub(super) fn apply(
         Side::Sender => (own, peer),
         Side::Recipient => (peer, own),
     };
-    if !sender.is_some_and(Lane::active_offer)
-        || recipient.and_then(Lane::active_consent).is_none()
+    let gate_offer = sender
+        .filter(|lane| lane.active_offer())
+        .and_then(Lane::active_consent);
+    if gate_offer.is_none()
+        || !gate_offer.is_some_and(|consent| recipient.is_some_and(|lane| lane.acknowledges(consent)))
         || (side == Side::Recipient && !recipient.is_some_and(|r| r.approved_recipient(approval)))
         || (side == Side::Sender && !sender.is_some_and(|r| r.approved_sender(approval)))
     {

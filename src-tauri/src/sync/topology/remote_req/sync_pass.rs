@@ -482,7 +482,7 @@ fn run_route(
         for reverse in [false, true] {
             let i = usize::from(reverse);
             let scope = shared_lane::Scope::new(&route, reverse);
-            if scope.is_public() && !row.installed.revocation_source_done[i] {
+            if scope.is_public() && !row.installed.revocation_source_done[i] && source_budget_allows(&ticket) {
                 match revoke_source_control(db, row, &route, &repo, reverse, &ticket, &mut owner) {
                     Ok(()) => {
                         row.installed.revocation_source_done[i] = true;
@@ -578,6 +578,20 @@ fn run_route(
 /// blocks nor reopens the other, and completion of each is recorded only
 /// after its remote confirmation.
 #[allow(clippy::too_many_arguments)]
+/// Source operations of a revoked route start only while this much of the
+/// fresh-evidence ticket is still unused. The remainder is the exchange
+/// cleanup's reserved dispatch opportunity: with the observation and push
+/// budgets bounded, a degraded network can at worst defer source work to
+/// the next pass, but can never again starve the exchange half of the
+/// withdrawal inside the same ticket. The public-control ordering is kept
+/// whenever the budget allows — the reserve only ever activates under
+/// degradation, where the alternative is neither half progressing at all.
+const SOURCE_RESERVE: std::time::Duration = std::time::Duration::from_secs(45);
+
+fn source_budget_allows(ticket: &Ticket) -> bool {
+    ticket.issued.elapsed() < SOURCE_RESERVE
+}
+
 fn run_direction_revoked(
     db: &AppDb,
     git: &GitBinary,
@@ -595,8 +609,10 @@ fn run_direction_revoked(
     let mut problems = Vec::new();
     let scope = shared_lane::Scope::new(route, reverse);
     // Public controls of both directions were already fenced before the
-    // first exchange operation; the private one is due here.
-    if !scope.is_public() && !row.installed.revocation_source_done[i] {
+    // first exchange operation; the private one is due here. Under budget
+    // pressure it defers to the next pass rather than starving the exchange
+    // withdrawal below; completion flags stay false and retry normally.
+    if !scope.is_public() && !row.installed.revocation_source_done[i] && source_budget_allows(ticket) {
         match revoke_source_control(db, row, route, repo, reverse, ticket, owner) {
             Ok(()) => {
                 row.installed.revocation_source_done[i] = true;
@@ -653,7 +669,7 @@ fn revoke_source_control(
     let mut spawn = |cmd: &mut std::process::Command| {
         with_route(db, row, ticket, root, || cmd.spawn().map_err(io_error))
     };
-    shared_lane::deactivate(&scope, owner, repo, &mut spawn)
+    shared_lane::deactivate(&scope, route.withdrawn_generation, owner, repo, &mut spawn)
 }
 
 /// Withdrawal of exactly this approval's own consent on the writer's own

@@ -640,6 +640,7 @@ pub(crate) fn approve(
                     audiences: audiences(&facts),
                     approvals: approvals.try_into().map_err(|_| "missing REQ approval")?,
                     consent_generation: Uuid::new_v4(),
+                    withdrawn_generation: None,
                     renewed_private: false,
                     revoked: false,
                     status: "queued".into(),

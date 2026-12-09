@@ -36,6 +36,11 @@ pub const NET_TIMEOUT: Duration = Duration::from_secs(60);
 /// fresh, bounded opportunity inside the same fresh-evidence ticket
 /// instead of starving it on every retry.
 pub(crate) const REVOCATION_OBSERVE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bounded wait for a revocation control push. The write carries a few
+/// hundred bytes; a push that outlives this budget is a degraded network
+/// to retry on the next pass, not a reason to starve the pending exchange
+/// cleanup inside the same fresh-evidence ticket.
+pub(crate) const REVOCATION_PUSH_TIMEOUT: Duration = Duration::from_secs(25);
 /// Timeout for local commands. Local git ops finish in milliseconds; this only
 /// guards against a wedged process (e.g. a hook waiting on input).
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -706,14 +711,11 @@ pub(crate) fn ls_remote_branch(
     let spec = format!("refs/heads/{branch}");
     let mut args: Vec<&str> = Vec::new();
     if !cfg!(test) {
-        args.extend([
-            "-c",
-            "http.followRedirects=false",
-            "-c",
-            "protocol.allow=never",
-            "-c",
-            "protocol.https.allow=always",
-        ]);
+        // The owner-ref policy is the redirect refusal: an empty answer at a
+        // redirected destination is not evidence about the bound repository.
+        // The origin itself may legitimately be SSH, so transports are not
+        // restricted here — only HTTP redirect following is disabled.
+        args.extend(["-c", "http.followRedirects=false"]);
     }
     args.extend(["ls-remote", remote, &spec]);
     let out = run_git(
@@ -768,14 +770,43 @@ pub(crate) fn fetch_one_head(
         message,
     })?;
     let refspec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
-    fetch_args_observed(
-        git,
-        repo,
-        remote,
-        REVOCATION_OBSERVE_TIMEOUT,
-        &["--prune", "--no-tags", "--refmap=", &refspec],
-        |_| {},
-    )
+    if cfg!(test) {
+        return fetch_args_observed(
+            git,
+            repo,
+            remote,
+            REVOCATION_OBSERVE_TIMEOUT,
+            &["--prune", "--no-tags", "--refmap=", &refspec],
+            |_| {},
+        );
+    }
+    // Production observations of the owner evidence ref are repository-bound:
+    // a redirect across owner/name is never followed, so an answer at a
+    // redirected destination cannot be mistaken for evidence about the bound
+    // repository. SSH origins stay fully supported.
+    let env = net_env();
+    let spec = refspec.as_str();
+    let args: Vec<&str> = LOW_SPEED_ARGS
+        .iter()
+        .copied()
+        .chain([
+            "-c",
+            "http.followRedirects=false",
+            "fetch",
+            remote,
+            "--prune",
+            "--no-tags",
+            "--refmap=",
+            spec,
+        ].into_iter())
+        .collect();
+    let out = run_git(git, repo, &args, &net_opts(&env, REVOCATION_OBSERVE_TIMEOUT))
+        .map_err(net_error_from_run)?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(net_error_from_output("fetch", &out))
+    }
 }
 
 pub(crate) fn fetch_shared_heads_observed(
@@ -853,22 +884,12 @@ fn fetch_args_observed(
         message: m,
     })?;
     let env = net_env();
-    let mut args: Vec<&str> = LOW_SPEED_ARGS.to_vec();
-    if !cfg!(test) {
-        // Do not follow a redirect across owner/name anywhere in production:
-        // a rename or transfer must be proved by identity, and an answer at
-        // a redirected destination is not evidence about the bound repo.
-        args.extend([
-            "-c",
-            "http.followRedirects=false",
-            "-c",
-            "protocol.allow=never",
-            "-c",
-            "protocol.https.allow=always",
-        ]);
-    }
-    args.extend(["fetch", remote]);
-    args.extend_from_slice(extra);
+    let args: Vec<&str> = LOW_SPEED_ARGS
+        .iter()
+        .copied()
+        .chain(["fetch", remote].into_iter())
+        .chain(extra.iter().copied())
+        .collect();
     observe(&args);
     let out = run_git(git, repo, &args, &net_opts(&env, timeout)).map_err(net_error_from_run)?;
     if out.status.success() {
@@ -1817,7 +1838,7 @@ pub fn push_refs(
     remote: &str,
     refs: &[(&str, &str)],
 ) -> Result<Vec<(String, PushOutcome)>, NetError> {
-    push_refspecs(git, repo, remote, refs, &[], false, None)
+    push_refspecs(git, repo, remote, refs, &[], false, None, NET_TIMEOUT)
 }
 
 /// A lease is only a compare-and-swap here: we separately prove every
@@ -1840,13 +1861,28 @@ pub(crate) fn push_refs_checked_at_spawn(
     refs: &[(&str, &str, Option<&str>)],
     spawn: &mut PushSpawn<'_>,
 ) -> Result<Vec<(String, PushOutcome)>, (bool, NetError)> {
+    push_refs_checked_at_spawn_within(git, repo, remote, refs, spawn, NET_TIMEOUT)
+}
+
+/// Same spawn-fenced push with a bounded wait: revocation control writes
+/// carry a few hundred bytes, so a push that cannot complete in this budget
+/// is a degraded network to retry next pass — it must not eat the pending
+/// exchange cleanup's fresh authority window.
+pub(crate) fn push_refs_checked_at_spawn_within(
+    git: &GitBinary,
+    repo: &Path,
+    remote: &str,
+    refs: &[(&str, &str, Option<&str>)],
+    spawn: &mut PushSpawn<'_>,
+    timeout: Duration,
+) -> Result<Vec<(String, PushOutcome)>, (bool, NetError)> {
     let mut dispatched = false;
     let mut tracked = |cmd: &mut Command| {
         let child = spawn(cmd)?;
         dispatched = true;
         Ok(child)
     };
-    push_refs_with_leases(git, repo, remote, refs, false, Some(&mut tracked))
+    push_refs_with_leases_within(git, repo, remote, refs, false, Some(&mut tracked), timeout)
         .map_err(|e| (dispatched, e))
 }
 
@@ -1866,6 +1902,18 @@ fn push_refs_with_leases(
     refs: &[(&str, &str, Option<&str>)],
     atomic: bool,
     at_spawn: Option<&mut PushSpawn<'_>>,
+) -> Result<Vec<(String, PushOutcome)>, NetError> {
+    push_refs_with_leases_within(git, repo, remote, refs, atomic, at_spawn, NET_TIMEOUT)
+}
+
+fn push_refs_with_leases_within(
+    git: &GitBinary,
+    repo: &Path,
+    remote: &str,
+    refs: &[(&str, &str, Option<&str>)],
+    atomic: bool,
+    at_spawn: Option<&mut PushSpawn<'_>>,
+    timeout: Duration,
 ) -> Result<Vec<(String, PushOutcome)>, NetError> {
     let mut pairs = Vec::with_capacity(refs.len());
     let mut leases = Vec::with_capacity(refs.len());
@@ -1889,7 +1937,7 @@ fn push_refs_with_leases(
             expected.unwrap_or("")
         ));
     }
-    push_refspecs(git, repo, remote, &pairs, &leases, atomic, at_spawn)
+    push_refspecs(git, repo, remote, &pairs, &leases, atomic, at_spawn, timeout)
 }
 
 fn push_refspecs(
@@ -1900,6 +1948,7 @@ fn push_refspecs(
     leases: &[String],
     atomic: bool,
     at_spawn: Option<&mut PushSpawn<'_>>,
+    timeout: Duration,
 ) -> Result<Vec<(String, PushOutcome)>, NetError> {
     let refuse = |m: String| NetError {
         kind: NetErrorKind::Other,
@@ -1915,6 +1964,13 @@ fn push_refspecs(
         return Ok(Vec::new());
     }
     let mut args: Vec<String> = LOW_SPEED_ARGS.iter().map(|a| a.to_string()).collect();
+    if !cfg!(test) {
+        // A push must certify against the bound repository only: a redirect
+        // across owner/name is never followed, so a moved repository cannot
+        // answer for the configured origin. This is HTTP-specific and leaves
+        // SSH pushes fully supported.
+        args.extend(["-c".into(), "http.followRedirects=false".into()]);
+    }
     args.extend(["push".into(), "--porcelain".into()]);
     if atomic {
         args.push("--atomic".into());
@@ -1925,7 +1981,7 @@ fn push_refspecs(
         args.push(format!("{}:refs/heads/{}", src, b));
     }
     let env = net_env();
-    let out = run_git_with_spawn(git, repo, &args, &net_opts(&env, NET_TIMEOUT), at_spawn)
+    let out = run_git_with_spawn(git, repo, &args, &net_opts(&env, timeout), at_spawn)
         .map_err(net_error_from_run)?;
     let branches: Vec<&str> = refs.iter().map(|(_, b)| *b).collect();
     parse_push_output(

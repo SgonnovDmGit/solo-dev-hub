@@ -186,6 +186,13 @@ struct Installed {
     approvals: [Approval; 2],
     #[serde(default)]
     consent_generation: Uuid,
+    /// The source generation being withdrawn by the current revocation,
+    /// preserved across the disarm that replaces the live one. The shared
+    /// descriptor of a *different* live generation belongs to a newer
+    /// grant and is outside this withdrawal entirely. Absent only in rows
+    /// persisted before generation-preserving revocation.
+    #[serde(default)]
+    pub(super) withdrawn_generation: Option<Uuid>,
     /// A renewed private checkout must not infer new intent from existing files.
     #[serde(default)]
     renewed_private: bool,
@@ -303,6 +310,7 @@ impl Installed {
     /// bookkeeping restarts.
     fn disarm(&mut self) {
         self.revoked = true;
+        self.withdrawn_generation = Some(self.consent_generation);
         self.consent_generation = Uuid::new_v4();
         self.status = "revocation queued".into();
         self.public_documents = Default::default();

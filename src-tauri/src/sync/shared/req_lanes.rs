@@ -804,6 +804,16 @@ impl<'a> OwnerRef<'a> {
                             "shared enrollment has no trusted owner pin yet; retry".into()
                         );
                     }
+                } else if import.disabling.is_some() || !import.disabling_branches.is_empty() {
+                    // A pending-disable marker is direct evidence of
+                    // outstanding remote cleanup: switch-off clears the mode
+                    // before the deletion push lands, so an owner branch may
+                    // still exist remotely even though local publication
+                    // evidence is already gone. Absence here would certify a
+                    // withdrawal that was never observed — retry instead.
+                    return Err(
+                        "shared disable is still pending remote cleanup; retry".into()
+                    );
                 } else {
                     return Ok(None);
                 }
@@ -941,7 +951,7 @@ revoke remote req consent"),
         let slug = self.slug.clone();
         let git = self.git;
         let root = self.root;
-        let result = git_sync::push_refs_checked_at_spawn(
+        let result = git_sync::push_refs_checked_at_spawn_within(
             self.git,
             self.root,
             REMOTE,
@@ -953,6 +963,7 @@ revoke remote req consent"),
                 }
                 spawn(command)
             },
+            crate::git_sync::REVOCATION_PUSH_TIMEOUT,
         )
         .map_err(|(sent, err)| {
             if sent {

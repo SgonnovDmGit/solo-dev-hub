@@ -478,7 +478,11 @@ fn revoke_cleanup_audience_drift_then_explicit_reapproval() {
     let ack = g(a.bare.path(), &["show", &format!("{}:{}/binding.json", exchange_ref(), lane(1))]);
     let ack: serde_json::Value = serde_json::from_str(&ack).unwrap();
     assert_eq!(ack["state"]["requests"], serde_json::json!([]));
-    assert_ne!(ack["state"]["revoked_consents"], serde_json::json!([]));
+    let ack_retired = ack["state"]["revoked_consents"].as_array().unwrap();
+    assert!(
+        ack_retired.iter().any(|c| c.as_str() == Some(pre_ack_consent.as_str())),
+        "the pre-revocation ack consent must be retired on the recipient lane: {ack}"
+    );
     // The seeded recipient response is scrubbed with the retirement: no
     // response Markdown stays served at the ref tip.
     assert!(git_sync::run_ok(&git(), a.bare.path(), &["show", &resp]).is_err());
@@ -536,6 +540,51 @@ fn revoke_cleanup_audience_drift_then_explicit_reapproval() {
         issues.iter().any(|issue| issue.contains("audience")),
         "the recipient must hold at audience drift, got: {issues:?}"
     );
+    // While the recipient is still holding, the sender queues and explicitly
+    // approves the exact public bytes of a new revision. The pre-renewal
+    // private acknowledgement must not satisfy the renewed public offer:
+    // pumping both sides leaves the revision off the wire and out of the
+    // recipient inbox — publication waits for the recipient's own renewal.
+    fs::write(outbox.join("REQ-drift.md"), "renewed public revision").unwrap();
+    let _ = cleanup_pass(&parent, p, &all_public);
+    let routes = list(&parent, p).unwrap();
+    let (route_row, draft) = routes
+        .iter()
+        .filter_map(|r| {
+            r.requests
+                .iter()
+                .find(|req| req.filename == "REQ-drift.md" && req.public_candidate.is_some())
+                .map(|req| (r, req))
+        })
+        .next()
+        .expect("pending public draft for the renewed revision");
+    publish_public(
+        &parent,
+        &git(),
+        p,
+        &route_row.id,
+        "REQ-drift.md",
+        SERVER,
+        draft.public_candidate.clone().unwrap(),
+        draft.public_review.clone(),
+    )
+    .unwrap();
+    for (db, project, fact) in [
+        (&parent, p, &all_public),
+        (&ms, remote_project, &ms_public),
+        (&parent, p, &all_public),
+    ] {
+        let _ = cleanup_pass(db, project, fact);
+    }
+    assert!(
+        git_sync::run_ok(&git(), a.bare.path(), &["show", &body]).is_err(),
+        "the approved revision must stay off the wire while the recipient holds"
+    );
+    assert!(
+        !b.work.path().join(&ms_local.inbox).join("REQ-drift.md").exists()
+            || fs::read_to_string(b.work.path().join(&ms_local.inbox).join("REQ-drift.md")).unwrap() != "renewed public revision",
+        "the approved revision must not reach the holding recipient"
+    );
     // The recipient renews consent explicitly: revoke, publish the
     // withdrawal, then re-approve under the now-public audience.
     let ms_route = rows(&ms).unwrap().remove(0).installed;
@@ -576,32 +625,9 @@ fn revoke_cleanup_audience_drift_then_explicit_reapproval() {
         wire_ack, pre_ms_ack_consent,
         "delivery after the visibility change must use a NEW recipient consent"
     );
-    // A newly written revision requires explicit approval of the exact
-    // public bytes, and then verifiably reaches the recipient.
-    fs::write(outbox.join("REQ-drift.md"), "renewed public revision").unwrap();
-    let _ = cleanup_pass(&parent, p, &all_public);
-    let routes = list(&parent, p).unwrap();
-    let (route_row, draft) = routes
-        .iter()
-        .filter_map(|r| {
-            r.requests
-                .iter()
-                .find(|req| req.filename == "REQ-drift.md" && req.public_candidate.is_some())
-                .map(|req| (r, req))
-        })
-        .next()
-        .expect("pending public draft for the renewed revision");
-    publish_public(
-        &parent,
-        &git(),
-        p,
-        &route_row.id,
-        "REQ-drift.md",
-        SERVER,
-        draft.public_candidate.clone().unwrap(),
-        draft.public_review.clone(),
-    )
-    .unwrap();
+    // The revision approved during the hold still carries its exact-bytes
+    // approval; once both sides have renewed, pumping delivers it without
+    // any further operator action.
     for (db, project, fact) in [
         (&parent, p, &all_public),
         (&ms, remote_project, &ms_public),

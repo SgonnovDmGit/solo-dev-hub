@@ -285,6 +285,17 @@ pub(super) fn setup(
     .map(|published| published.is_some())
 }
 
+/// The live descriptor carries the generation of the installation that
+/// activated it — an active descriptor cannot be overwritten, so this
+/// attribution is reliable. A withdrawal whose preserved generation does
+/// not match is cleaning up an older grant: the live descriptor belongs to
+/// a newer activation and is outside this withdrawal entirely. Rows
+/// persisted before generation-preserving revocation have no evidence to
+/// compare and fall back to the binding-only behaviour.
+fn withdrawal_covers(live: uuid::Uuid, withdrawn: Option<uuid::Uuid>) -> bool {
+    withdrawn.is_none_or(|generation| generation == live)
+}
+
 /// Revocation-mode source withdrawal through the light owner authority.
 /// Deactivation inverts `active` in the exact existing descriptor, which
 /// is idempotent by construction; an absent or already inactive verified
@@ -293,6 +304,7 @@ pub(super) fn setup(
 /// required before completion may be reported.
 pub(super) fn deactivate(
     scope: &Scope,
+    withdrawn_generation: Option<uuid::Uuid>,
     owner: &mut crate::sync::shared::req_lanes::OwnerRef<'_>,
     repo: &Repository,
     spawn: &mut crate::git_sync::PushSpawn<'_>,
@@ -308,6 +320,9 @@ pub(super) fn deactivate(
         return Err("shared remote REQ control names a different consent or binding".into());
     }
     if !old.active {
+        return Ok(());
+    }
+    if !withdrawal_covers(old.consent, withdrawn_generation) {
         return Ok(());
     }
     old.active = false;
@@ -1227,5 +1242,19 @@ mod tests {
         assert!(!fence.allows(&stale, b"existing bytes"));
         assert!(fence.allows(&stale, b"new authored bytes"));
         assert!(!fence.allows(&marker, b"existing bytes"));
+    }
+
+    #[test]
+    fn withdrawal_covers_only_the_matching_live_generation() {
+        let live = Uuid::new_v4();
+        let newer = Uuid::new_v4();
+        // The withdrawal's own descriptor is deactivated...
+        assert!(withdrawal_covers(live, Some(live)));
+        // ...a newer activation is outside the stale withdrawal...
+        assert!(!withdrawal_covers(newer, Some(live)));
+        // ...and a legacy row without preserved evidence falls back to the
+        // binding-only behaviour.
+        assert!(withdrawal_covers(live, None));
+        assert!(withdrawal_covers(newer, None));
     }
 }
