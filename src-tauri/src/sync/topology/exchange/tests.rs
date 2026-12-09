@@ -973,3 +973,73 @@ fn discovers_from_canonical_bare_objects_and_verifies_non_shared_writer_checkout
         Ok(Outcome::Published)
     );
 }
+
+#[test]
+fn revocation_session_publishes_only_withdrawal_actions() {
+    let x = Fixture::new(Audience::Private);
+    x.establish();
+    let name = ReqName::new("REQ-001.md").unwrap();
+    let revoke_publish = |side: Side, action: Action<'_>| {
+        let i = index(side);
+        ExchangeStorage::for_revocation(&x.git, &x.writers[i], &x.approvals[i])
+            .unwrap()
+            .fixture_urls(x.origin[0].path(), x.origin[1].path())
+            .snapshot()
+            .unwrap()
+            .publish(action)
+    };
+    // No delivery action and no consent re-arming passes the storage
+    // boundary of a revocation session, however the lane looks.
+    for side in [Side::Sender, Side::Recipient] {
+        assert!(revoke_publish(side, send(&name, None, "body")).is_err());
+        assert!(revoke_publish(side, Action::Offer).is_err());
+        assert!(revoke_publish(side, Action::Acknowledge).is_err());
+    }
+    // Exactly the two withdrawal actions pass the same boundary.
+    assert_eq!(
+        revoke_publish(Side::Sender, Action::WithdrawOffer),
+        Ok(Outcome::Published)
+    );
+    assert_eq!(
+        revoke_publish(Side::Recipient, Action::RevokeAcknowledgement),
+        Ok(Outcome::Published)
+    );
+}
+
+#[test]
+fn revoke_before_first_acknowledgement_retires_the_consent() {
+    let mut x = Fixture::new(Audience::Private);
+    x.establish();
+    // The wire already records approval A as revoked.
+    assert_eq!(
+        x.publish(Side::Recipient, Action::RevokeAcknowledgement),
+        Ok(Outcome::Published)
+    );
+    // Approval B is allocated but revoked before its first acknowledgement:
+    // the retired set must not be left with a live copy of B able to
+    // acknowledge later.
+    x.approvals[1] = Approval::approve_metadata(
+        &x.discovery,
+        &x.writers[1],
+        &x.facts[1],
+        Side::Recipient,
+        Audience::Private,
+    )
+    .unwrap();
+    x.publish(Side::Recipient, Action::RevokeAcknowledgement)
+        .unwrap();
+    assert!(x.publish(Side::Recipient, Action::Acknowledge).is_err());
+    // A genuinely fresh renewal approval may still cross the tombstone.
+    x.approvals[1] = Approval::approve_metadata(
+        &x.discovery,
+        &x.writers[1],
+        &x.facts[1],
+        Side::Recipient,
+        Audience::Private,
+    )
+    .unwrap();
+    assert_eq!(
+        x.publish(Side::Recipient, Action::Acknowledge),
+        Ok(Outcome::Published)
+    );
+}
