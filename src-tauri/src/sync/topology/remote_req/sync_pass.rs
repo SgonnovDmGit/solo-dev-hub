@@ -723,7 +723,12 @@ fn withdraw_exchange_lane(
     root: &Path,
 ) -> Result<(), String> {
     let i = usize::from(reverse);
-    let storage = ExchangeStorage::for_revocation(git, writer, &route.approvals[i])
+    let storage = ExchangeStorage::for_revocation(
+        git,
+        writer,
+        &route.approvals[i],
+        registration::visibility_attestation(&route.audiences),
+    )
         .map_err(exchange_error)?;
     #[cfg(test)]
     let storage = super::super::TEST_ORIGINS
@@ -808,7 +813,14 @@ fn run_direction(
     let i = usize::from(reverse);
     let discovery = exchange::Discovery::from_anchor(anchor.clone(), &route.link.route(reverse))
         .map_err(exchange_error)?;
-    let storage = ExchangeStorage::new(git, &discovery, writer, evidence, &route.approvals[i])
+    let storage = ExchangeStorage::new(
+        git,
+        &discovery,
+        writer,
+        evidence,
+        &route.approvals[i],
+        registration::visibility_attestation(&route.audiences),
+    )
         .map_err(exchange_error)?;
     #[cfg(test)]
     let storage = super::super::TEST_ORIGINS

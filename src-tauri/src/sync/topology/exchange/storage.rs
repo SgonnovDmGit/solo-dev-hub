@@ -108,6 +108,13 @@ pub struct ExchangeStorage<'a> {
     git: &'a GitBinary,
     writer: &'a LocalWriter,
     approval: &'a Approval,
+    /// Opaque equality token attesting the exact visibility posture the
+    /// local approval consented under — anchor and both endpoint
+    /// visibilities together. Computed by the caller from the route's
+    /// reviewed audience map; the storage only compares presence and
+    /// equality. The wire handshake is valid only while both lanes attest
+    /// this exact token.
+    attestation: Revision,
     authz: Authz<'a>,
     fetch_timeout: std::time::Duration,
     #[cfg(test)]
@@ -121,12 +128,14 @@ impl<'a> ExchangeStorage<'a> {
         writer: &'a LocalWriter,
         evidence: &'a EndpointEvidence,
         approval: &'a Approval,
+        attestation: Revision,
     ) -> Result<Self> {
         approval.check(discovery, writer, evidence)?;
         Ok(Self {
             git,
             writer,
             approval,
+            attestation,
             authz: Authz::Consent { discovery, evidence },
             fetch_timeout: git_sync::NET_TIMEOUT,
             #[cfg(test)]
@@ -141,12 +150,14 @@ impl<'a> ExchangeStorage<'a> {
         git: &'a GitBinary,
         writer: &'a LocalWriter,
         approval: &'a Approval,
+        attestation: Revision,
     ) -> Result<Self> {
         approval.check_revocation(writer)?;
         Ok(Self {
             git,
             writer,
             approval,
+            attestation,
             authz: Authz::Revocation,
             // Withdrawal authority lives inside one fresh-evidence ticket:
             // the snapshot fetch is bounded well below the generic network
@@ -469,7 +480,12 @@ impl Session<'_, '_> {
                     .filter(|lane| lane.approved_recipient(self.storage.approval)),
             ),
         };
-        Ok(wire::progress(sender, recipient, name))
+        Ok(wire::progress(
+            sender,
+            recipient,
+            &self.storage.attestation,
+            name,
+        ))
     }
 
     /// Settle an observation at the generation captured when the pass began.
@@ -683,7 +699,13 @@ impl Session<'_, '_> {
         // push preparation, just before the caller's authority/spawn fence.
         let peer_expected = recheck_peer.then_some(self.peer.tip.as_deref());
         let own = self.own.lane.as_ref();
-        let lane = wire::apply(self.storage.approval, own, self.peer.lane.as_ref(), action)?;
+        let lane = wire::apply(
+            self.storage.approval,
+            &self.storage.attestation,
+            own,
+            self.peer.lane.as_ref(),
+            action,
+        )?;
         if Some(&lane) == own {
             return Ok(Outcome::AlreadyCurrent);
         }
@@ -1030,13 +1052,8 @@ fn validate_blind_tree(
     // by every later writer. The canonical blob id is computed locally in
     // this repository's own object format — one hash-object call, no blob
     // download — and every entry must be exactly that object.
-    let canonical = git_sync::hash_object_compute(
-        git,
-        bare,
-        std::path::Path::new(&blind_path(uuid::Uuid::nil())),
-        b"retired
-",
-    )
+    let canonical = git_sync::hash_object_compute_raw(git, bare, b"retired
+")
     .map_err(|_| "cannot derive the canonical REQ blind marker".to_string())?;
     for entry in entries {
         let hex32 = entry.name.len() == 32

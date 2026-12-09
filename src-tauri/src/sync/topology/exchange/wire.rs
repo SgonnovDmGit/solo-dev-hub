@@ -17,13 +17,22 @@ struct Offer {
     // revoked grant, because withdrawal retires the consent itself in the
     // lane's retired set rather than flipping a flag.
     consent: uuid::Uuid,
-    /// The audience the sender approved when publishing this offer. The
-    /// consent UUID alone does not encode it: after a visibility change
-    /// the recipient may renew first, and acknowledging the sender's
-    /// still-standing private offer must not resume delivery the sender
-    /// never re-consented for the wider audience.
-    #[serde(default)]
-    audience: Audience,
+    /// Opaque token attesting the exact visibility posture the sender
+    /// consented under — anchor and both endpoint visibilities together,
+    /// not just the writer's own. Absent in lanes written before the
+    /// attestation binding: absence is UNKNOWN, never a private consent,
+    /// so an upgraded pair cannot complete a handshake until both writers
+    /// attest, and one attestation that predates a re-approval cannot
+    /// satisfy the local writer's gate either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attestation: Option<Revision>,
+    /// Accepted on decode so a pre-attestation lane still parses, never
+    /// read: the legacy writer-visibility enum is not evidence of the
+    /// reviewed posture, so every legacy lane attests nothing whatever
+    /// this field claims, and heals on the owning writer's next pass.
+    #[serde(default, skip_serializing, rename = "audience")]
+    #[allow(dead_code)]
+    legacy_audience: Option<Audience>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -41,11 +50,16 @@ struct Acknowledgement {
     /// matches nothing and heals on the recipient's next pass.
     #[serde(default)]
     offer: uuid::Uuid,
-    /// The audience the recipient approved when publishing this
-    /// acknowledgement. Symmetric with the offer: the handshake is valid
-    /// only while both sides consented under the same audience.
-    #[serde(default)]
-    audience: Audience,
+    /// Symmetric attestation of the recipient's consented visibility
+    /// posture. The handshake is valid only while both attestations are
+    /// present, equal to each other and equal to the evaluating writer's
+    /// own current approved posture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attestation: Option<Revision>,
+    /// Same legacy acceptance as the offer: parsed, never trusted.
+    #[serde(default, skip_serializing, rename = "audience")]
+    #[allow(dead_code)]
+    legacy_audience: Option<Audience>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -108,14 +122,15 @@ pub(super) struct Lane {
 }
 
 impl Lane {
-    pub(super) fn new(approval: &Approval) -> Self {
+    pub(super) fn new(approval: &Approval, attestation: Revision) -> Self {
         let binding = &approval.binding;
         let wire = match approval.side {
             Side::Sender => Wire::Sender {
                 offer: Offer {
                     binding: binding.clone(),
                     consent: approval.consent,
-                    audience: approval.audience,
+                    attestation: Some(attestation),
+                    legacy_audience: None,
                 },
                 revoked_consents: Vec::new(),
                 requests: Vec::new(),
@@ -125,7 +140,8 @@ impl Lane {
                     binding: binding.clone(),
                     consent: approval.consent,
                     offer: uuid::Uuid::nil(),
-                    audience: approval.audience,
+                    attestation: Some(attestation),
+                    legacy_audience: None,
                 },
                 revoked_consents: Vec::new(),
                 requests: Vec::new(),
@@ -350,16 +366,37 @@ impl Lane {
         revoked.binary_search(&consent).is_ok()
     }
 
-    /// The audience the lane's standing offer or acknowledgement was
-    /// published under. The handshake compares the two sides: only equal
-    /// audiences mean both operators consented under the same visibility
-    /// posture.
-    pub(super) fn wire_audience(&self) -> Audience {
+    /// The attestation the lane's standing offer or acknowledgement was
+    /// published under, or None when a pre-attestation lane is decoded.
+    /// The handshake compares the two sides and the local approval: only
+    /// present, mutually equal and locally current attestations mean both
+    /// operators consented under the same visibility posture.
+    pub(super) fn attestation(&self) -> Option<Revision> {
         match &self.wire {
-            Wire::Sender { offer, .. } => offer.audience,
+            Wire::Sender { offer, .. } => offer.attestation.clone(),
             Wire::Recipient {
                 acknowledgement, ..
-            } => acknowledgement.audience,
+            } => acknowledgement.attestation.clone(),
+        }
+    }
+
+    /// Handshake validity of a pair of attestations as seen by the
+    /// evaluating writer: both present, equal to each other, and equal to
+    /// the writer's own currently approved posture. Anything less —
+    /// a pre-attestation legacy lane, one side not yet republished after
+    /// a visibility drift, or a posture the local approval never
+    /// consented to — fails closed.
+    pub(super) fn attestations_match(
+        sender: Option<&Lane>,
+        recipient: Option<&Lane>,
+        local: &Revision,
+    ) -> bool {
+        let (Some(s), Some(r)) = (sender, recipient) else {
+            return false;
+        };
+        match (s.attestation(), r.attestation()) {
+            (Some(sw), Some(rw)) => sw == rw && sw == *local,
+            _ => false,
         }
     }
 
@@ -428,6 +465,7 @@ impl Wire {
 pub(super) fn progress(
     sender: Option<&Lane>,
     recipient: Option<&Lane>,
+    attestation: &Revision,
     name: &ReqName,
 ) -> Progress {
     let offer_consent = sender
@@ -435,9 +473,7 @@ pub(super) fn progress(
         .and_then(Lane::active_consent);
     let acknowledged = offer_consent
         .is_some_and(|consent| recipient.is_some_and(|lane| lane.acknowledges(consent)))
-        && sender.is_some_and(|s| {
-            recipient.is_some_and(|r| s.wire_audience() == r.wire_audience())
-        });
+        && Lane::attestations_match(sender, recipient, attestation);
     let Some((sender, sent)) = sender.and_then(|lane| Some((lane, lane.sent(name)?))) else {
         return Progress {
             acknowledged,
@@ -489,13 +525,16 @@ pub(super) fn progress(
 
 pub(super) fn apply(
     approval: &Approval,
+    attestation: &Revision,
     own: Option<&Lane>,
     peer: Option<&Lane>,
     action: Action<'_>,
 ) -> Result<Lane> {
     let side = approval.side;
     let binding = &approval.binding;
-    let mut next = own.cloned().unwrap_or_else(|| Lane::new(approval));
+    let mut next = own
+        .cloned()
+        .unwrap_or_else(|| Lane::new(approval, attestation.clone()));
     if matches!(action, Action::Offer) && side == Side::Sender {
         if let Wire::Sender {
             offer,
@@ -516,7 +555,8 @@ pub(super) fn apply(
                 ));
             }
             offer.consent = approval.consent;
-            offer.audience = approval.audience;
+            offer.attestation = Some(attestation.clone());
+            offer.legacy_audience = None;
         }
         return Ok(next);
     }
@@ -591,7 +631,8 @@ pub(super) fn apply(
                 ));
             }
             acknowledgement.consent = approval.consent;
-            acknowledgement.audience = approval.audience;
+            acknowledgement.attestation = Some(attestation.clone());
+            acknowledgement.legacy_audience = None;
             // Bind the answer to the exact standing offer: a later renewal
             // of the sender consent invalidates this acknowledgement for
             // handshake purposes until it is re-published.
@@ -650,9 +691,7 @@ pub(super) fn apply(
         .and_then(Lane::active_consent);
     if gate_offer.is_none()
         || !gate_offer.is_some_and(|consent| recipient.is_some_and(|lane| lane.acknowledges(consent)))
-        || !sender.is_some_and(|s| {
-            recipient.is_some_and(|r| s.wire_audience() == r.wire_audience())
-        })
+        || !Lane::attestations_match(sender, recipient, attestation)
         || (side == Side::Recipient && !recipient.is_some_and(|r| r.approved_recipient(approval)))
         || (side == Side::Sender && !sender.is_some_and(|r| r.approved_sender(approval)))
     {
@@ -707,7 +746,7 @@ pub(super) fn apply(
             },
         ) => {
             permit_markdown(approval, markdown, disclosure)?;
-            let current = progress(sender, recipient, &request.name);
+            let current = progress(sender, recipient, attestation, &request.name);
             let open = current
                 .open
                 .filter(|r| &r.request == request)
@@ -763,7 +802,7 @@ pub(super) fn apply(
         }
         (Wire::Recipient { requests, .. }, Action::RecordAbsence(closure)) => {
             let request = &closure.request;
-            if !progress(sender, recipient, &request.name)
+            if !progress(sender, recipient, attestation, &request.name)
                 .closed
                 .iter()
                 .any(|r| &r.closure == closure)

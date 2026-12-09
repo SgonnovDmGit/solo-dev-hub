@@ -8,7 +8,7 @@ use crate::sync::shared::{
     req_lanes::{Snapshot, CONTROL, DOCS},
 };
 use crate::sync::topology::exchange::Audience;
-use std::{path::Path, process::Command};
+use std::{collections::BTreeSet, path::Path, process::Command};
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,6 +19,12 @@ pub(super) struct Scope {
     active: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     renewed: bool,
+    // Every generation of this binding retired so far, carried forward by
+    // each activation so the memory survives renewals. Pure fencing
+    // evidence: random consent UUIDs disclose no topology. Skipped in the
+    // wire comparison — it is cumulative evidence, not lane identity.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    retired: BTreeSet<Uuid>,
     // Absent in the existing private wire format. The explicit public
     // metadata review covers this anchor and both endpoint identities.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -59,6 +65,7 @@ impl Scope {
             consent: route.consent_generation,
             active: !route.revoked,
             renewed: route.renewed_private,
+            retired: BTreeSet::new(),
             public,
         }
     }
@@ -71,15 +78,25 @@ impl Scope {
         (self.renewed || self.is_public()).then_some(self.consent)
     }
 
-    /// Exactly one deactivation must separate distinct active consents.
-    fn may_replace(&self, old: &Self) -> bool {
+    /// The lane identity is everything but the cumulative retirement
+    /// evidence: two descriptors of the same consent, binding and
+    /// direction are the same lane however much fencing memory they carry.
+    fn same_lane(&self, old: &Self) -> bool {
         self.binding == old.binding
             && self.sender == old.sender
-            && match (old.active, self.active) {
-                (true, false) => self.public == old.public,
-                (false, true) => (self.renewed || self.is_public()) && self.consent != old.consent,
-                _ => false,
-            }
+            && self.consent == old.consent
+            && self.active == old.active
+            && self.renewed == old.renewed
+            && self.public == old.public
+    }
+
+    /// Activation over retirement evidence is allowed exactly when this
+    /// consent was never retired: a fresh first registration of a new
+    /// grant passes as freely as an explicit renewal, while a stale
+    /// installation re-publishing a retired consent is fenced by the set
+    /// regardless of how many renewal generations intervened.
+    fn may_activate(&self, retired: &BTreeSet<Uuid>) -> bool {
+        self.active && !retired.contains(&self.consent)
     }
 
     fn side(&self) -> Side {
@@ -247,26 +264,47 @@ pub(super) fn setup(
     }
     let path = scope.control()?;
     scope.valid_for(repo, &path)?;
+    let mut scope = scope.clone();
     if let Some(bytes) = snap.read_blob(snap.owner_tip(), &path, 8192)? {
-        let old: Scope = serde_json::from_slice(&bytes).map_err(|err| format!("{path}: {err}"))?;
-        if old == *scope {
-            return Ok(false);
-        }
-        old.valid_for(repo, &path)?;
-        // An already inactive, verified descriptor for this exact binding
-        // and direction satisfies the withdrawal whichever generation
-        // deactivated it: deactivation is monotone and never reactivates
-        // by itself.
-        if !scope.active && !old.active && old.binding == scope.binding && old.sender == scope.sender
-        {
-            return Ok(false);
-        }
-        // The owner may renew exactly this binding after publishing its
-        // deactivation, but cannot replace an active consent.
-        if !scope.may_replace(&old) {
-            return Err(
-                "existing shared remote REQ lane has a different consent or binding".into(),
-            );
+        match parse_control(&bytes, &path)? {
+            Control::Retirement(retired) => {
+                if !scope.may_activate(&retired) {
+                    return Err(
+                        "shared remote REQ consent was retired and cannot be reactivated".into(),
+                    );
+                }
+                scope.retired = retired;
+            }
+            Control::Descriptor(old) => {
+                old.valid_for(repo, &path)?;
+                if old.binding != scope.binding || old.sender != scope.sender {
+                    return Err(
+                        "existing shared remote REQ lane has a different consent or binding"
+                            .into(),
+                    );
+                }
+                if old.active {
+                    // An active consent is never overwritten: the same lane
+                    // is already installed, anything else is a conflict.
+                    if old.same_lane(&scope) {
+                        return Ok(false);
+                    }
+                    return Err(
+                        "existing shared remote REQ lane has a different consent or binding"
+                            .into(),
+                    );
+                }
+                // A legacy inactive descriptor retires exactly its own
+                // generation; nothing else is recoverable from it.
+                let mut retired = old.retired.clone();
+                retired.insert(old.consent);
+                if !scope.may_activate(&retired) {
+                    return Err(
+                        "shared remote REQ consent was retired and cannot be reactivated".into(),
+                    );
+                }
+                scope.retired = retired;
+            }
         }
     } else if !scope.active {
         return Ok(false);
@@ -275,7 +313,7 @@ pub(super) fn setup(
         &[crate::git_sync::FileChange {
             rel_path: path.into(),
             content: Some(crate::git_sync::FileContent::Bytes(
-                serde_json::to_vec(scope).map_err(|err| err.to_string())?,
+                serde_json::to_vec(&scope).map_err(|err| err.to_string())?,
             )),
         }],
         Vec::new(),
@@ -285,47 +323,84 @@ pub(super) fn setup(
     .map(|published| published.is_some())
 }
 
-/// The live descriptor carries the generation of the installation that
-/// activated it — an active descriptor cannot be overwritten, so this
-/// attribution is reliable. A withdrawal whose preserved generation does
-/// not match is cleaning up an older grant: the live descriptor belongs to
-/// a newer activation and is outside this withdrawal entirely. Rows
-/// persisted before generation-preserving revocation have no evidence to
-/// compare and fall back to the binding-only behaviour.
-/// What a withdrawal may do with a live descriptor of the same binding.
-#[derive(Debug, Eq, PartialEq)]
-enum Withdrawal {
-    /// The preserved withdrawal generation matches the live descriptor:
-    /// deactivating it retires exactly the consent being withdrawn.
-    Covers,
-    /// The live descriptor carries a different generation, which can only
-    /// belong to a newer activation — an active descriptor cannot be
-    /// overwritten, so the live generation is never the withdrawn one.
-    /// The withdrawal is complete without touching it.
-    ForeignGeneration,
-    /// A withdrawal queued before generation-preserving revocation carries
-    /// no attribution. Deactivating on binding alone could retire a
-    /// sibling's independently renewed grant; completing without
-    /// deactivating could strand the withdrawal's own active control.
-    /// Neither is decidable locally, so the cleanup must surface as
-    /// unresolved instead of guessing in either direction.
-    Unattributed,
+/// The cumulative opaque retirement record. The binding is implicit in
+/// the control path — a preimage-resistant hash of the exact binding — so
+/// the file carries nothing but random consent UUIDs: no peer identity,
+/// no anchor identity, no topology. Every activation reads this evidence
+/// and carries it forward inside the descriptor, so the memory survives
+/// arbitrarily many renewal generations.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Retirement {
+    format: u32,
+    retired: BTreeSet<Uuid>,
 }
 
-fn withdrawal_decision(live: uuid::Uuid, withdrawn: Option<uuid::Uuid>) -> Withdrawal {
-    match withdrawn {
-        None => Withdrawal::Unattributed,
-        Some(generation) if generation == live => Withdrawal::Covers,
-        Some(_) => Withdrawal::ForeignGeneration,
+/// Generations one binding can retire before the evidence file itself
+/// needs operator attention. Far beyond any realistic revocation churn;
+/// the cap exists so the control file stays small and a corrupt writer
+/// cannot grow it without bound.
+const RETIREMENT_CAP: usize = 256;
+
+enum Control {
+    Descriptor(Scope),
+    Retirement(BTreeSet<Uuid>),
+}
+
+fn parse_control(bytes: &[u8], path: &str) -> Result<Control, String> {
+    if let Ok(retirement) = serde_json::from_slice::<Retirement>(bytes) {
+        if retirement.format != 1
+            || retirement.retired.is_empty()
+            || retirement.retired.len() > RETIREMENT_CAP
+        {
+            return Err(format!("{path}: invalid remote REQ retirement record"));
+        }
+        return Ok(Control::Retirement(retirement.retired));
+    }
+    let scope: Scope = serde_json::from_slice(bytes).map_err(|err| format!("{path}: {err}"))?;
+    if scope.retired.len() > RETIREMENT_CAP {
+        return Err(format!("{path}: invalid remote REQ retirement evidence"));
+    }
+    Ok(Control::Descriptor(scope))
+}
+
+fn serialize_retirement(retired: &BTreeSet<Uuid>, path: &str) -> Result<Vec<u8>, String> {
+    if retired.len() > RETIREMENT_CAP {
+        return Err(format!(
+            "{path}: remote REQ retirement evidence exceeds the format cap"
+        ));
+    }
+    serde_json::to_vec(&Retirement {
+        format: 1,
+        retired: retired.clone(),
+    })
+    .map_err(|err| err.to_string())
+}
+
+/// Retirement evidence accumulated from whatever currently occupies the
+/// control path. A live descriptor contributes only what it carries
+/// forward; a legacy inactive one retires its own generation on top.
+fn retired_of(control: &Control) -> BTreeSet<Uuid> {
+    match control {
+        Control::Retirement(retired) => retired.clone(),
+        Control::Descriptor(scope) if !scope.active => {
+            let mut retired = scope.retired.clone();
+            retired.insert(scope.consent);
+            retired
+        }
+        Control::Descriptor(scope) => scope.retired.clone(),
     }
 }
 
 /// Revocation-mode source withdrawal through the light owner authority.
-/// Deactivation inverts `active` in the exact existing descriptor, which
-/// is idempotent by construction; an absent or already inactive verified
-/// descriptor satisfies the withdrawal whichever generation produced it.
-/// The checked push inside `publish_control` is the remote confirmation
-/// required before completion may be reported.
+/// Completion requires durable, generation-specific retirement evidence
+/// on the owner ref itself — the same serialization domain the creation
+/// uses — so an in-flight first setup of the exact withdrawn generation
+/// lease-serializes against the retirement and loses whichever order the
+/// pushes land. The evidence is the opaque cumulative record: withdrawing
+/// a never-published control publishes no binding, no peer identity and
+/// no anchor identity even onto a public owner branch, and deactivating a
+/// live descriptor scrubs its cleartext in the same write.
 pub(super) fn deactivate(
     scope: &Scope,
     withdrawn_generation: Option<uuid::Uuid>,
@@ -333,59 +408,70 @@ pub(super) fn deactivate(
     repo: &Repository,
     spawn: &mut crate::git_sync::PushSpawn<'_>,
 ) -> Result<(), String> {
+    const UNRESOLVED: &str = "shared remote REQ control cleanup is unresolved: the withdrawal predates generation attribution, and the control cannot be safely assigned to either grant";
     let path = scope.control()?;
     scope.valid_for(repo, &path)?;
-    let Some(bytes) = owner.read_blob(&path, 8192)? else {
-        // Absence is not durable evidence: a sibling installation holding
-        // the same grant can have first-time setup in flight, and nothing
-        // re-observes this source once the withdrawal completes — the
-        // control would stay active for every shared participant. The
-        // retirement is made durable on the same serialization domain the
-        // creation uses, the owner ref itself: the inactive descriptor
-        // carrying the withdrawn generation lease-serializes against any
-        // in-flight setup push, so whichever lands first, the loser
-        // re-reads on retry and converges — the same-generation setup is
-        // blocked by the distinct-consent replacement rule, or the
-        // withdrawal finds the live descriptor and deactivates it.
-        let Some(generation) = withdrawn_generation else {
-            // Without attribution no correct tombstone exists; bare
-            // absence is all a legacy withdrawal can certify.
+    let control = match owner.read_blob(&path, 8192)? {
+        None => None,
+        Some(bytes) => {
+            let parsed = parse_control(&bytes, &path)?;
+            if let Control::Descriptor(old) = &parsed {
+                old.valid_for(repo, &path)?;
+                if old.binding != scope.binding || old.sender != scope.sender {
+                    return Err(
+                        "shared remote REQ control names a different consent or binding".into(),
+                    );
+                }
+            }
+            Some(parsed)
+        }
+    };
+    let Some(withdrawn) = withdrawn_generation else {
+        // Without attribution no correct retirement exists: the withdrawn
+        // generation could match the evidence or could still be in flight
+        // — undecidable locally, so the cleanup surfaces as unresolved
+        // instead of certifying either guess.
+        return Err(UNRESOLVED.into());
+    };
+    let (mut retired, active_live) = match &control {
+        None => (BTreeSet::new(), false),
+        Some(control) => {
+            let live = matches!(
+                control,
+                Control::Descriptor(scope) if scope.active && scope.consent != withdrawn
+            );
+            (retired_of(control), live)
+        }
+    };
+    if active_live {
+        // The live descriptor can only belong to a newer activation — an
+        // active consent cannot be overwritten, so it is never the
+        // withdrawn one. The withdrawal still records its own generation
+        // into the carried-forward memory: the fact is true by construction
+        // and closes the resurrection of this consent after the live one is
+        // itself retired later.
+        if retired.contains(&withdrawn) {
             return Ok(());
+        }
+        retired.insert(withdrawn);
+        let Some(Control::Descriptor(old)) = control else {
+            return Err("shared remote REQ control state changed".into());
         };
-        let mut tombstone = scope.clone();
-        tombstone.consent = generation;
-        tombstone.active = false;
-        tombstone.renewed = false;
+        let mut updated = old.clone();
+        updated.retired = retired;
         return owner.publish_control(
             &path,
-            serde_json::to_vec(&tombstone).map_err(|err| err.to_string())?,
+            serde_json::to_vec(&updated).map_err(|err| err.to_string())?,
             spawn,
         );
-    };
-    let mut old: Scope = serde_json::from_slice(&bytes).map_err(|err| format!("{path}: {err}"))?;
-    old.valid_for(repo, &path)?;
-    if old.binding != scope.binding || old.sender != scope.sender {
-        return Err("shared remote REQ control names a different consent or binding".into());
     }
-    if !old.active {
+    if retired.contains(&withdrawn) {
+        // Idempotent completion: the durable evidence already covers
+        // exactly this generation.
         return Ok(());
     }
-    match withdrawal_decision(old.consent, withdrawn_generation) {
-        Withdrawal::Covers => {}
-        Withdrawal::ForeignGeneration => return Ok(()),
-        Withdrawal::Unattributed => {
-            return Err(
-                "shared remote REQ control cleanup is unresolved: the withdrawal predates                  generation attribution, and the live descriptor cannot be safely assigned                  to either grant"
-                    .into(),
-            );
-        }
-    }
-    old.active = false;
-    owner.publish_control(
-        &path,
-        serde_json::to_vec(&old).map_err(|err| err.to_string())?,
-        spawn,
-    )
+    retired.insert(withdrawn);
+    owner.publish_control(&path, serialize_retirement(&retired, &path)?, spawn)
 }
 
 const CAP: u64 = 256 * 1024;
@@ -478,8 +564,11 @@ pub(super) fn require_installed(scope: &Scope, snap: &Snapshot<'_>) -> Result<()
     let bytes = snap
         .read_blob(snap.owner_tip(), &scope.control()?, 8192)?
         .ok_or("shared remote REQ binding has not been published")?;
-    let current: Scope = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    if !snap.is_owner() || current != *scope || !scope.active {
+    let Control::Descriptor(current) = parse_control(&bytes, &scope.control()?)?
+    else {
+        return Err("shared remote REQ binding changed or is unavailable".into());
+    };
+    if !snap.is_owner() || !current.same_lane(scope) || !scope.active {
         return Err("shared remote REQ binding changed or is unavailable".into());
     }
     Ok(())
@@ -928,9 +1017,13 @@ fn read_scope(
     let Some(bytes) = read()? else {
         return Ok(None);
     };
-    let scope: Scope = serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))?;
-    scope.valid_for(repo, path)?;
-    Ok(Some(scope))
+    match parse_control(&bytes, path)? {
+        Control::Retirement(_) => Ok(None),
+        Control::Descriptor(scope) => {
+            scope.valid_for(repo, path)?;
+            Ok(Some(scope))
+        }
+    }
 }
 
 fn valid_key(key: &str) -> bool {
@@ -1234,10 +1327,9 @@ fn participant_ticket(
 mod tests {
     use super::*;
 
-    #[test]
-    fn private_req_renewal_transitions_and_worktree_baseline() {
+    fn fixture_scope() -> Scope {
         let link = super::super::tests::fixture_link();
-        let original: Scope = serde_json::from_value(serde_json::json!({
+        let scope: Scope = serde_json::from_value(serde_json::json!({
             "binding": {
                 "anchor": link.anchor,
                 "endpoints": link.route(false),
@@ -1247,22 +1339,85 @@ mod tests {
             "sender": true,
             "active": true,
             "consent": Uuid::new_v4()
-        })).unwrap();
-        original.binding.validate().unwrap();
-        let mut revoked = original.clone();
-        revoked.active = false;
-        revoked.consent = Uuid::new_v4();
-        let mut renewed = original.clone();
-        renewed.renewed = true;
-        renewed.consent = Uuid::new_v4();
-        assert!(revoked.may_replace(&original));
-        assert!(renewed.may_replace(&revoked));
-        assert!(!renewed.may_replace(&original));
-        assert!(!original.may_replace(&revoked));
-        let mut wrong_side = renewed.clone();
-        wrong_side.sender = false;
-        assert!(!wrong_side.may_replace(&revoked));
+        }))
+        .unwrap();
+        scope.binding.validate().unwrap();
+        scope
+    }
 
+    #[test]
+    fn retirement_record_is_opaque_and_roundtrips() {
+        let retired: BTreeSet<Uuid> = [Uuid::new_v4(), Uuid::new_v4()].into_iter().collect();
+        let bytes = serialize_retirement(&retired, "x").unwrap();
+        // Only UUIDs and the format marker — no binding material.
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(!text.contains("repo") && !text.contains("anchor") && !text.contains("binding"));
+        let Control::Retirement(parsed) = parse_control(&bytes, "x").unwrap() else {
+            panic!("retirement record must parse as retirement");
+        };
+        assert_eq!(parsed, retired);
+        // A descriptor never parses as retirement and vice versa.
+        let scope = fixture_scope();
+        let scope_bytes = serde_json::to_vec(&scope).unwrap();
+        assert!(matches!(
+            parse_control(&scope_bytes, "x").unwrap(),
+            Control::Descriptor(_)
+        ));
+    }
+
+    #[test]
+    fn activation_is_fenced_exactly_by_the_retired_set() {
+        let mut scope = fixture_scope();
+        let retired_consent = scope.consent;
+        let set: BTreeSet<Uuid> = [retired_consent].into_iter().collect();
+        // The retired consent itself can never be reactivated...
+        assert!(!scope.may_activate(&set));
+        // ...while a fresh consent of a new grant activates freely —
+        // neither a renewal flag nor public approval is needed.
+        scope.consent = Uuid::new_v4();
+        assert!(scope.may_activate(&set));
+        assert!(scope.may_activate(&BTreeSet::new()));
+    }
+
+    #[test]
+    fn lane_identity_ignores_cumulative_evidence() {
+        let scope = fixture_scope();
+        let mut carried = scope.clone();
+        carried.retired.insert(Uuid::new_v4());
+        assert!(scope.same_lane(&carried));
+        assert_ne!(scope.retired, carried.retired);
+        let mut other = scope.clone();
+        other.consent = Uuid::new_v4();
+        assert!(!scope.same_lane(&other));
+    }
+
+    #[test]
+    fn retirement_memory_is_carried_forward() {
+        // A legacy inactive descriptor retires exactly its own generation...
+        let mut legacy = fixture_scope();
+        let legacy_consent = legacy.consent;
+        legacy.active = false;
+        let evidence = retired_of(&Control::Descriptor(legacy));
+        assert!(evidence.contains(&legacy_consent));
+        // ...an active descriptor contributes only what it carried forward...
+        let mut live = fixture_scope();
+        let older = Uuid::new_v4();
+        live.retired.insert(older);
+        let evidence = retired_of(&Control::Descriptor(live.clone()));
+        assert!(evidence.contains(&older));
+        assert!(!evidence.contains(&live.consent));
+        // ...and the opaque record contributes its exact set.
+        let set: BTreeSet<Uuid> = [Uuid::new_v4()].into_iter().collect();
+        assert_eq!(retired_of(&Control::Retirement(set.clone())), set);
+    }
+
+    #[test]
+    fn private_req_renewal_worktree_baseline() {
+        let renewed = {
+            let mut scope = fixture_scope();
+            scope.renewed = true;
+            scope
+        };
         let tmp = tempfile::tempdir().unwrap();
         let checkout = tmp.path();
         let dir = renewed.dir().unwrap();
@@ -1297,30 +1452,5 @@ mod tests {
         assert!(!fence.allows(&stale, b"existing bytes"));
         assert!(fence.allows(&stale, b"new authored bytes"));
         assert!(!fence.allows(&marker, b"existing bytes"));
-    }
-
-    #[test]
-    fn withdrawal_covers_only_the_matching_live_generation() {
-        let live = Uuid::new_v4();
-        let newer = Uuid::new_v4();
-        // The withdrawal's own descriptor is deactivated...
-        assert_eq!(withdrawal_decision(live, Some(live)), Withdrawal::Covers);
-        // ...a newer activation is outside the stale withdrawal...
-        assert_eq!(
-            withdrawal_decision(newer, Some(live)),
-            Withdrawal::ForeignGeneration
-        );
-        // ...and a legacy row without preserved evidence can attribute the
-        // live descriptor to neither grant: deactivating could retire a
-        // sibling's renewal, completing could strand the withdrawal's own
-        // control, so the cleanup must surface as unresolved.
-        assert_eq!(
-            withdrawal_decision(live, None),
-            Withdrawal::Unattributed
-        );
-        assert_eq!(
-            withdrawal_decision(newer, None),
-            Withdrawal::Unattributed
-        );
     }
 }

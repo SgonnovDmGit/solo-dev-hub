@@ -674,28 +674,36 @@ fn fetch_structural_ref(
     // shallow Git cannot always compare the two observations itself.
     let refspec = format!("+refs/heads/{branch}:refs/sdh/structural-tip");
     let env = net_env();
-    let mut args = LOW_SPEED_ARGS.to_vec();
+    let mut args: Vec<String> = LOW_SPEED_ARGS.iter().map(|a| a.to_string()).collect();
     if !cfg!(test) {
         // Do not follow a GitHub redirect across owner/name. A rename or
         // transfer must be proved by identity, not by accepting a redirect.
-        args.extend([
-            "-c",
-            "http.followRedirects=false",
+        // The exact-endpoint refusal is bound the same way as for the
+        // configured-origin operations: a disposable bare store inherits
+        // global URL-specific configuration, which would otherwise supersede
+        // the generic key. The helper strips any userinfo, so no credential
+        // enters the process arguments even for a credential-bearing URL.
+        args.extend(redirect_refusal_args(url));
+        for fixed in [
             "-c",
             "protocol.allow=never",
             "-c",
             "protocol.https.allow=always",
-        ]);
+        ] {
+            args.push(fixed.to_string());
+        }
     }
-    args.extend([
-        "fetch",
-        "--no-tags",
-        depth,
-        "--no-recurse-submodules",
-        "--",
-        url,
-        &refspec,
-    ]);
+    for fixed in [
+        "fetch".to_string(),
+        "--no-tags".to_string(),
+        depth.to_string(),
+        "--no-recurse-submodules".to_string(),
+        "--".to_string(),
+        url.to_string(),
+        refspec.clone(),
+    ] {
+        args.push(fixed);
+    }
     let out = run_git(git, bare, &args, &net_opts(&env, timeout))
         .map_err(|e| net_error_from_run(e).to_string())?;
     if !out.status.success() {
@@ -718,9 +726,36 @@ fn redirect_refusal_args(url: &str) -> Vec<String> {
     ];
     if url.starts_with("https://") || url.starts_with("http://") {
         args.push("-c".to_string());
-        args.push(format!("http.{url}.followRedirects=false"));
+        args.push(format!(
+            "http.{}.followRedirects=false",
+            credential_free_endpoint(url)
+        ));
     }
     args
+}
+
+/// The endpoint form Git's `http.<url>` matching is applied to, stripped
+/// of any userinfo. Config keys without a user name match any user name in
+/// the accessed URL, so the stripped key binds exactly the same endpoint —
+/// while keeping tokens and passwords out of the process argument vector,
+/// where monitoring or audit logging could retain them. The userinfo of a
+/// valid authority never contains an unencoded `@`, so the first `@` in
+/// the authority is the separator.
+fn credential_free_endpoint(url: &str) -> String {
+    let Some(scheme_len) = ["https://", "http://"]
+        .iter()
+        .find(|prefix| url.starts_with(**prefix))
+        .map(|prefix| prefix.len())
+    else {
+        return url.to_string();
+    };
+    let rest = &url[scheme_len..];
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let Some(at) = authority.find('@') else {
+        return url.to_string();
+    };
+    format!("{}{}{}", &url[..scheme_len], &authority[at + 1..], &rest[authority_end..])
 }
 
 /// Resolve the exact endpoint a remote name pushes to / fetches from,
@@ -1604,6 +1639,32 @@ pub fn hash_object_compute(
         git,
         repo,
         &["hash-object", "--stdin", path_arg.as_str()],
+        &opts,
+    )?;
+    Ok(stdout_text(&out))
+}
+
+/// `git hash-object --stdin --no-filters` WITHOUT `-w` and WITHOUT `--path`:
+/// the blob id of exactly these raw bytes in this repository's own object
+/// format, with nothing stored and no machine-specific clean/eol/encoding
+/// filter consulted. Validation of fixed canonical payloads compares
+/// against exactly this value, so a machine with different global Git
+/// attributes computes the same id as the writer (which hashes the same
+/// literal bytes with `--no-filters`).
+pub fn hash_object_compute_raw(
+    git: &GitBinary,
+    repo: &Path,
+    bytes: &[u8],
+) -> Result<String, String> {
+    let opts = RunOpts {
+        env: &[],
+        stdin: Some(bytes),
+        timeout: LOCAL_TIMEOUT,
+    };
+    let out = run_ok_with(
+        git,
+        repo,
+        &["hash-object", "--stdin", "--no-filters"],
         &opts,
     )?;
     Ok(stdout_text(&out))
@@ -4802,5 +4863,42 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(added, ours);
+    }
+}
+
+#[cfg(test)]
+mod redirect_refusal_tests {
+    #[test]
+    fn exact_endpoint_refusal_strips_credentials() {
+        let args = super::redirect_refusal_args("https://user:secret-token@example.com/org/repo.git");
+        let joined = args.join(" ");
+        assert!(!joined.contains("secret-token"), "credential leaked: {joined}");
+        assert!(!joined.contains("user@"), "userinfo leaked: {joined}");
+        assert!(args.iter().any(|a| a == "http.https://example.com/org/repo.git.followRedirects=false"));
+    }
+
+    #[test]
+    fn exact_endpoint_refusal_keeps_credential_free_url() {
+        let args = super::redirect_refusal_args("https://example.com/org/repo.git");
+        assert!(args.iter().any(|a| a == "http.https://example.com/org/repo.git.followRedirects=false"));
+        // SSH endpoints take no HTTP key at all.
+        let ssh = super::redirect_refusal_args("git@example.com:org/repo.git");
+        assert_eq!(ssh.len(), 2);
+    }
+
+    #[test]
+    fn credential_free_endpoint_handles_edges() {
+        assert_eq!(
+            super::credential_free_endpoint("https://user@example.com/repo.git"),
+            "https://example.com/repo.git"
+        );
+        assert_eq!(
+            super::credential_free_endpoint("https://user:p%40ss@example.com:8443/repo.git"),
+            "https://example.com:8443/repo.git"
+        );
+        assert_eq!(
+            super::credential_free_endpoint("https://example.com/no-userinfo.git"),
+            "https://example.com/no-userinfo.git"
+        );
     }
 }

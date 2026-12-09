@@ -295,6 +295,19 @@ pub(super) fn audiences(facts: &Evidence) -> BTreeMap<String, Visibility> {
         .collect()
 }
 
+/// The wire attestation token: an opaque digest of the exact reviewed
+/// visibility posture — anchor and both endpoint visibilities together —
+/// that the route's consent was approved under. Both sides derive it from
+/// the same canonical serialization, so equality means both operators
+/// consented under the same topology posture; a hash disclosure on the
+/// wire reveals nothing about the repositories themselves.
+pub(crate) fn visibility_attestation(
+    audiences: &BTreeMap<String, Visibility>,
+) -> crate::sync::topology::exchange::Revision {
+    let canonical = serde_json::to_vec(audiences).unwrap_or_default();
+    crate::sync::topology::exchange::Revision::of(&canonical)
+}
+
 pub(crate) fn review_status(db: &AppDb, id: Uuid) -> Result<ReviewStatus, String> {
     let pending = db.remote_req.0.lock().unwrap();
     let auth = credentials(&db.conn.lock().unwrap())?;

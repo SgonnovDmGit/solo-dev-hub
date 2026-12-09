@@ -77,6 +77,14 @@ fn evidence(login: &str, ids: [i64; 2], audience: Audience) -> EndpointEvidence 
     EndpointEvidence::from_authenticated(&api_facts(login, ids, audience), Instant::now()).unwrap()
 }
 
+/// The fixture attestation token for one uniform visibility posture. Both
+/// writers of a fixture share the posture, so a valid handshake needs the
+/// same token on both lanes; a renewal into a different audience attests a
+/// different token and must not complete against the pre-drift lane.
+fn attestation_for(audience: Audience) -> Revision {
+    Revision::of(format!("fixture-visibility:{audience:?}").as_bytes())
+}
+
 struct Fixture {
     git: GitBinary,
     origin: [TempDir; 2],
@@ -84,6 +92,7 @@ struct Fixture {
     writers: [LocalWriter; 2],
     facts: [EndpointEvidence; 2],
     approvals: [Approval; 2],
+    attestation: Revision,
 }
 
 impl Fixture {
@@ -135,6 +144,7 @@ impl Fixture {
             writers,
             facts,
             approvals,
+            attestation: attestation_for(audience),
         }
     }
 
@@ -146,6 +156,7 @@ impl Fixture {
             &self.writers[i],
             &self.facts[i],
             &self.approvals[i],
+            self.attestation.clone(),
         )
         .unwrap()
         .fixture_urls(self.origin[0].path(), self.origin[1].path())
@@ -250,6 +261,7 @@ fn reused_recipient_slug_cannot_adopt_old_exchange() {
                 &x.writers[i],
                 &replacement_facts[i],
                 &x.approvals[i],
+                x.attestation.clone(),
             )
             .is_err(),
             "the old approval cannot open a session with the replacement ({side:?})"
@@ -269,6 +281,7 @@ fn reused_recipient_slug_cannot_adopt_old_exchange() {
             &x.writers[i],
             &replacement_facts[i],
             &new_approval,
+            x.attestation.clone(),
         )
         .unwrap()
         .fixture_urls(x.origin[0].path(), x.origin[1].path());
@@ -304,6 +317,7 @@ fn reused_recipient_slug_cannot_adopt_old_exchange() {
         &x.writers[0],
         &replacement_facts[0],
         &replace_approval,
+        x.attestation.clone(),
     )
     .unwrap()
     .fixture_urls(empty[0].path(), empty[1].path());
@@ -618,7 +632,8 @@ fn mismatched_scope_public_payload_or_revoked_ack_does_not_authorize_send() {
         &x.discovery,
         &x.writers[1],
         &x.facts[1],
-        &x.approvals[0]
+        &x.approvals[0],
+        x.attestation.clone()
     )
     .is_err());
     let wrong_project = discovery();
@@ -630,7 +645,8 @@ fn mismatched_scope_public_payload_or_revoked_ack_does_not_authorize_send() {
         &wrong_project,
         &x.writers[0],
         &x.facts[0],
-        &x.approvals[0]
+        &x.approvals[0],
+        x.attestation.clone()
     )
     .is_err());
     x.establish();
@@ -681,6 +697,7 @@ fn mismatched_scope_public_payload_or_revoked_ack_does_not_authorize_send() {
         &x.writers[0],
         &x.facts[0],
         &reapproved,
+        x.attestation.clone(),
     )
     .unwrap()
     .fixture_urls(x.origin[0].path(), x.origin[1].path());
@@ -692,7 +709,9 @@ fn rejects_unbound_wrong_writer_and_over_budget_wire() {
     let fixture = Fixture::new(Audience::Private);
     let b = fixture.binding();
     let key = b.key().unwrap();
-    let original = wire::Lane::new(&fixture.approvals[0]).encode().unwrap();
+    let original = wire::Lane::new(&fixture.approvals[0], fixture.attestation.clone())
+        .encode()
+        .unwrap();
     for side in [Side::Sender, Side::Recipient] {
         assert_eq!(
             wire::Lane::decode(b, side, &key, original.clone()).is_ok(),
@@ -981,7 +1000,7 @@ fn revocation_session_publishes_only_withdrawal_actions() {
     let name = ReqName::new("REQ-001.md").unwrap();
     let revoke_publish = |side: Side, action: Action<'_>| {
         let i = index(side);
-        ExchangeStorage::for_revocation(&x.git, &x.writers[i], &x.approvals[i])
+        ExchangeStorage::for_revocation(&x.git, &x.writers[i], &x.approvals[i], x.attestation.clone())
             .unwrap()
             .fixture_urls(x.origin[0].path(), x.origin[1].path())
             .snapshot()
@@ -1044,6 +1063,117 @@ fn revoke_before_first_acknowledgement_retires_the_consent() {
     );
 }
 
+/// Upgrade of pre-attestation lanes: the round-5 wire shape carries the
+/// writer-visibility enum but no attestation token. Decoded today — even
+/// as fully public lanes whose acknowledgement already names the standing
+/// offer — they must not complete the handshake: absence is unknown, not
+/// a posture. The owning writer's ordinary republish then heals the lane
+/// without any format migration.
+#[test]
+fn pre_attestation_lanes_hold_then_heal_on_republish() {
+    let x = Fixture::new(Audience::ApprovedPublic);
+    // Build the live handshake in memory: the sender offer and the
+    // recipient acknowledgement answering exactly its consent.
+    let sender = wire::apply(
+        &x.approvals[0],
+        &x.attestation,
+        None,
+        None,
+        Action::Offer,
+    )
+    .unwrap();
+    let recipient = wire::apply(
+        &x.approvals[1],
+        &x.attestation,
+        None,
+        Some(&sender),
+        Action::Acknowledge,
+    )
+    .unwrap();
+    let attested = wire::progress(
+        Some(&sender),
+        Some(&recipient),
+        &x.attestation,
+        &ReqName::new("REQ-0x.md").unwrap(),
+    );
+    assert!(attested.acknowledged, "{attested:?}");
+
+    // Rewrite both lanes into the serialized round-5 shape: the exact same
+    /// consent UUIDs and offer binding, the legacy audience enum in place of
+    // the attestation token.
+    let legacy = |lane: &wire::Lane, inner: &str| {
+        let mut files = lane.encode().unwrap();
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&files[wire::MANIFEST]).unwrap();
+        let target = manifest["state"][inner].as_object_mut().unwrap();
+        target.remove("attestation");
+        target.insert(
+            "audience".into(),
+            serde_json::Value::String("approved_public".into()),
+        );
+        files.insert(
+            wire::MANIFEST.into(),
+            serde_json::to_vec(&manifest).unwrap(),
+        );
+        files
+    };
+    let key = x.binding().key().unwrap();
+    let sender_legacy = wire::Lane::decode(
+        x.binding(),
+        Side::Sender,
+        &key,
+        legacy(&sender, "offer"),
+    )
+    .unwrap();
+    let recipient_legacy = wire::Lane::decode(
+        x.binding(),
+        Side::Recipient,
+        &key,
+        legacy(&recipient, "acknowledgement"),
+    )
+    .unwrap();
+
+    // The acknowledgement still names the exact standing offer consent —
+    // the binding round 5 already guaranteed — yet the handshake must not
+    // complete: neither lane attests anything.
+    let offer_consent = sender_legacy.active_consent().unwrap();
+    assert!(recipient_legacy.acknowledges(offer_consent));
+    let held = wire::progress(
+        Some(&sender_legacy),
+        Some(&recipient_legacy),
+        &x.attestation,
+        &ReqName::new("REQ-0x.md").unwrap(),
+    );
+    assert!(!held.acknowledged, "{held:?}");
+    assert!(held.open.is_none(), "{held:?}");
+
+    // One ordinary republish of each lane over its decoded legacy state
+    // re-attests the current posture: no migration, no format bump.
+    let sender_healed = wire::apply(
+        &x.approvals[0],
+        &x.attestation,
+        Some(&sender_legacy),
+        Some(&recipient_legacy),
+        Action::Offer,
+    )
+    .unwrap();
+    let recipient_healed = wire::apply(
+        &x.approvals[1],
+        &x.attestation,
+        Some(&recipient_legacy),
+        Some(&sender_healed),
+        Action::Acknowledge,
+    )
+    .unwrap();
+    let healed = wire::progress(
+        Some(&sender_healed),
+        Some(&recipient_healed),
+        &x.attestation,
+        &ReqName::new("REQ-0x.md").unwrap(),
+    );
+    assert!(healed.acknowledged, "{healed:?}");
+}
+
 /// The recipient-first renewal ordering: after both repositories flip
 /// public, the recipient may renew before the sender. Its acknowledgement
 /// then answers the sender's still-standing private offer — the consent
@@ -1081,6 +1211,7 @@ fn a_private_offer_cannot_complete_a_publicly_renewed_handshake() {
         &x.writers[1],
         &recipient_facts,
         &recipient_approval,
+        attestation_for(Audience::ApprovedPublic),
     )
     .unwrap()
     .fixture_urls(x.origin[0].path(), x.origin[1].path());
@@ -1135,6 +1266,7 @@ fn a_private_offer_cannot_complete_a_publicly_renewed_handshake() {
         &x.writers[0],
         &sender_facts,
         &sender_approval,
+        attestation_for(Audience::ApprovedPublic),
     )
     .unwrap()
     .fixture_urls(x.origin[0].path(), x.origin[1].path());
@@ -1184,7 +1316,7 @@ fn blind_retirement_of_never_published_consent_stays_off_the_route_tree() {
     // Withdrawal publishes only the consent-keyed blind marker — the tree
     // must not gain a route directory that would disclose the cleartext
     // binding to the ref's audience.
-    let storage = ExchangeStorage::for_revocation(&x.git, &x.writers[0], &x.approvals[0])
+    let storage = ExchangeStorage::for_revocation(&x.git, &x.writers[0], &x.approvals[0], x.attestation.clone())
         .unwrap()
         .fixture_urls(x.origin[0].path(), x.origin[1].path());
     storage
@@ -1202,7 +1334,7 @@ fn blind_retirement_of_never_published_consent_stays_off_the_route_tree() {
     );
     assert_eq!(tree, "blind", "the marker-only tree must not disclose the route binding");
     // A retry of the same withdrawal is idempotent.
-    let storage = ExchangeStorage::for_revocation(&x.git, &x.writers[0], &x.approvals[0])
+    let storage = ExchangeStorage::for_revocation(&x.git, &x.writers[0], &x.approvals[0], x.attestation.clone())
         .unwrap()
         .fixture_urls(x.origin[0].path(), x.origin[1].path());
     assert_eq!(
@@ -1282,7 +1414,7 @@ fn blind_retirement_at_the_route_limit_stays_readable() {
     .unwrap();
     g(bare, &["update-ref", "refs/heads/sdh/req-exchange", &seeded]);
     // The first blind retirement at the boundary publishes fine...
-    let storage = ExchangeStorage::for_revocation(&x.git, &x.writers[0], &x.approvals[0])
+    let storage = ExchangeStorage::for_revocation(&x.git, &x.writers[0], &x.approvals[0], x.attestation.clone())
         .unwrap()
         .fixture_urls(x.origin[0].path(), x.origin[1].path());
     storage
