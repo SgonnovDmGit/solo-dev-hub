@@ -4,6 +4,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 
 ## [Unreleased]
 
+## [1.25.4] — 2026-12-11
+
+### Fixed
+- Rules open and reset to bundled text without waiting for startup Git; checkout copies update in the background (T-000304).
+- Routine waits for shared chronology are not reported as sync or bug-save errors. Open views refresh when verified data arrives, and Refresh retries an unfinished bug import (T-000303, T-000305).
+
+### Changed
+- Shorten shared repository toggles and remove passive help and warning lines; keep publication consent and proposal decisions available (T-000302, T-000305).
+
 ## [1.25.3] — 2026-12-10
 
 ### Added

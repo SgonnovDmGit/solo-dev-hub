@@ -155,6 +155,7 @@ Start with [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — the layer map, the l
 
 **Shipped**
 
+- **v1.25.4** *(2026-12-11)* — quieter startup, Rules open without waiting for Git, and unfinished bug imports can be retried from the Bugs tab.
 - **v1.25.3** *(2026-12-10)* — contributors can see the owner's project structure without cloning every repository. Connected projects can exchange approved requirements. Shared sync checks UTC chronology in the background and supports large documents.
 - **v1.25.2** *(2026-12-02)* — shared sync resumes interrupted UTC activation, recovers manual Git edits and deletions at their original author time, and repairs diverged branches through ordinary sync and pull.
 - **v1.25.1** *(2026-11-29)* — UTC chronology activates after a fresh successful owner sync. Shared branches converge without publishing personal commits, the Dashboard stays usable during startup sync, and automatic rule approvals retry failed receipts without losing the decision.
