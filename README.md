@@ -155,6 +155,7 @@ Start with [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — the layer map, the l
 
 **Shipped**
 
+- **v1.25.3** *(2026-12-10)* — contributors can see the owner's project structure without cloning every repository. Connected projects can exchange approved requirements. Shared sync checks UTC chronology in the background and supports large documents.
 - **v1.25.2** *(2026-12-02)* — shared sync resumes interrupted UTC activation, recovers manual Git edits and deletions at their original author time, and repairs diverged branches through ordinary sync and pull.
 - **v1.25.1** *(2026-11-29)* — UTC chronology activates after a fresh successful owner sync. Shared branches converge without publishing personal commits, the Dashboard stays usable during startup sync, and automatic rule approvals retry failed receipts without losing the decision.
 - **v1.25.0** *(2026-11-28)* — UTC chronology for the shared sync: a committed edit-clock ledger, fleet-wide activation protocol, and UTC-LWW resolution give shared files the time axis they never had — the REQ ping-pong is proven converged, fleet bug deletion finally propagates, and rule proposals can be auto-decided by the machine after every sync pass.
