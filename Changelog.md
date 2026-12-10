@@ -26,6 +26,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 - Shared repositories check and deliver verified UTC chronology in the background, independently of ordinary project auto-sync. The Participants tab reports the current outcome instead of offering a separate activation action (T-000295).
 - Shared repositories switch to compact edit-clock paths in one checked atomic update once every enrolled writer has declared 1.25.3 or later on its own branch. If the server blocks the atomic update, background checkout and import continue on re-verified v2 refs while the upgrade retries. Existing v2 clocks and deletions are preserved; a missing activation origin is replaced only when independent Git history proves the data (T-000294).
 - At first activation, shared copies with identical committed content and no recorded author edit keep their existing bytes. Their first authored change carries its original UTC time. SDH also recovers legacy Windows text clocks when it can match the stamped line endings to the committed file, preserving the original time.
+- Upgrading an existing repository keeps API contracts delivered by the source before sharing began. A local edit superseded by that delivery on every branch carrying the edit can no longer roll the contract back.
 
 ### Known limitations
 - Conflicting initial copies and historical hashes that cannot be matched are reported with the affected path.

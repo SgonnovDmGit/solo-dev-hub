@@ -397,6 +397,7 @@ impl RecoveredPath {
 /// The caller can keep this state under a cache key of pinned tips and policy.
 pub(super) struct Replay {
     history: Vec<HistoryCommit>,
+    replaced_api_edits: BTreeSet<(String, String)>,
     scope: Vec<String>,
     cursor: usize,
     paths: BTreeMap<String, Result<RecoveredPath, String>>,
@@ -520,6 +521,100 @@ fn legacy_task_closures(
     Ok(closures)
 }
 
+/// Before sharing, an ordinary API sync replaces a local copy with the source
+/// repository's contract. Replaying a superseded local edit as today's winner
+/// would roll that import back. The import itself supplies no author time.
+fn replaced_api_edits(
+    git: &GitBinary,
+    root: &Path,
+    tips: &BTreeSet<String>,
+    history: &[HistoryCommit],
+) -> Result<BTreeSet<(String, String)>, String> {
+    let mut deliveries: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for commit in history.iter().rev().filter(|c| c.ordinary_transport()) {
+        for (path, change) in &commit.changes {
+            if (path.starts_with("docs/server-api/") || path.starts_with("docs/microservice-api/"))
+                && change.before.as_ref().map(|b| &b.oid) != change.after.as_ref().map(|b| &b.oid)
+            {
+                deliveries.entry(path).or_default().push(&commit.oid);
+            }
+        }
+    }
+    let mut edges = HashMap::new();
+    let mut ancestor = |a: &str, b: &str| -> Result<bool, String> {
+        if a == b {
+            return Ok(true);
+        }
+        let pair = (a.to_owned(), b.to_owned());
+        if let Some(result) = edges.get(&pair) {
+            return Ok(*result);
+        }
+        let result = git_sync::is_ancestor(git, root, a, b)?;
+        edges.insert(pair, result);
+        Ok(result)
+    };
+    let mut unshared = HashMap::new();
+    let mut replaced = BTreeSet::new();
+    for commit in history
+        .iter()
+        .filter(|c| !c.is_service_author() && c.parents.len() <= 1)
+    {
+        'path: for (path, change) in &commit.changes {
+            let Some(imports) = deliveries.get(path.as_str()) else {
+                continue;
+            };
+            if change.after.is_none() {
+                continue;
+            } // a real deletion retains its clock
+            for tip in tips {
+                if !ancestor(&commit.oid, tip)? {
+                    continue;
+                }
+                let mut covered = false;
+                for &import in imports {
+                    if !ancestor(&commit.oid, import)? || !ancestor(import, tip)? {
+                        continue;
+                    }
+                    let pre_share = match unshared.get(import) {
+                        Some(value) => *value,
+                        None => {
+                            let markers = [
+                                super::STRUCTURE_REL_PATH.into(),
+                                super::PROTOCOL_PATH.into(),
+                            ];
+                            let absent = super::git_bytes(
+                                git,
+                                root,
+                                &[
+                                    "--no-replace-objects",
+                                    "log",
+                                    "-1",
+                                    "--full-history",
+                                    "--format=%H",
+                                    import,
+                                ],
+                                &markers,
+                            )?
+                            .is_empty();
+                            unshared.insert(import, absent);
+                            absent
+                        }
+                    };
+                    if pre_share {
+                        covered = true;
+                        break;
+                    }
+                }
+                if !covered {
+                    continue 'path;
+                }
+            }
+            replaced.insert((commit.oid.clone(), path.clone()));
+        }
+    }
+    Ok(replaced)
+}
+
 impl Replay {
     pub(super) fn new(
         git: &GitBinary,
@@ -528,8 +623,10 @@ impl Replay {
         scope: Vec<String>,
     ) -> Result<Self, String> {
         let history = Self::scan_scope(git, root, tips, &scope)?;
+        let replaced_api_edits = replaced_api_edits(git, root, tips, &history)?;
         Ok(Self {
             history,
+            replaced_api_edits,
             scope,
             cursor: 0,
             paths: BTreeMap::new(),
@@ -557,15 +654,22 @@ impl Replay {
         tips: &BTreeSet<String>,
     ) -> Result<(), String> {
         let next = Self::scan_scope(git, root, tips, &self.scope)?;
+        let replaced = replaced_api_edits(git, root, tips, &next)?;
         let covered = &self.history[..self.cursor];
         let reachable: BTreeSet<_> = next.iter().map(|c| c.oid.as_str()).collect();
-        let invalidated: BTreeSet<_> = covered
+        let mut invalidated: BTreeSet<_> = covered
             .iter()
             .filter(|c| !reachable.contains(c.oid.as_str()))
             .flat_map(|c| c.changes.keys())
             .filter(|path| clocked_path(path, &self.scope))
             .cloned()
             .collect();
+        invalidated.extend(
+            replaced
+                .symmetric_difference(&self.replaced_api_edits)
+                .map(|(_, path)| path.clone()),
+        );
+        self.replaced_api_edits = replaced;
         let already_covered: BTreeSet<_> = covered.iter().map(|c| c.oid.as_str()).collect();
         self.paths.retain(|path, _| !invalidated.contains(path));
         if invalidated.contains(super::TODO_REL) {
@@ -648,6 +752,12 @@ impl Replay {
                     .entry(path.clone())
                     .or_insert_with(|| Ok(RecoveredPath::default()));
                 if let Ok(recovered) = state {
+                    if self
+                        .replaced_api_edits
+                        .contains(&(commit.oid.clone(), path.to_owned()))
+                    {
+                        continue;
+                    }
                     match commit.events(
                         git,
                         root,
@@ -2047,6 +2157,22 @@ impl HistoryCommit {
         Ok(Some((get(&change.before)?, get(&change.after)?)))
     }
 
+    fn ordinary_transport(&self) -> bool {
+        self.parents.len() == 1
+            && self.author_name == super::SDH_COMMIT_NAME.as_bytes()
+            && self.author_email == super::SDH_COMMIT_EMAIL.as_bytes()
+            && self.subject == "chore(sdh-sync): sync cross-repo files"
+            && self.participant.is_empty()
+            && self.changes.iter().all(|(changed, change)| {
+                super::CROSS_REPO_DIRS.iter().any(|dir| {
+                    changed
+                        .strip_prefix(dir)
+                        .is_some_and(|rest| rest.starts_with('/'))
+                }) || super::MANAGED_ROOT_FILES.contains(&changed.as_str())
+                    || (super::is_excluded_file(changed) && change.after.is_none())
+            })
+    }
+
     pub(super) fn is_service_author(&self) -> bool {
         self.author_name == super::SDH_COMMIT_NAME.as_bytes()
             || self.author_email == super::SDH_COMMIT_EMAIL.as_bytes()
@@ -2140,17 +2266,7 @@ impl HistoryCommit {
             }
             // Ordinary repositories can publish cross-repo folders before
             // sharing is enabled. This older transport has no login trailer.
-            if self.subject == "chore(sdh-sync): sync cross-repo files"
-                && self.participant.is_empty()
-                && self.changes.iter().all(|(changed, change)| {
-                    super::CROSS_REPO_DIRS.iter().any(|dir| {
-                        changed
-                            .strip_prefix(dir)
-                            .is_some_and(|rest| rest.starts_with('/'))
-                    }) || super::MANAGED_ROOT_FILES.contains(&changed.as_str())
-                        || (super::is_excluded_file(changed) && change.after.is_none())
-                })
-            {
+            if self.ordinary_transport() {
                 return Ok(PathEdits::default());
             }
             if !enrolled(&self.participant)
@@ -2631,20 +2747,35 @@ mod tests {
         g(root, &["init", "-qb", "dev"]);
         configure(root);
         g(root, &["commit", "--allow-empty", "-qm", "root"]);
-        write(root, path, "original\n");
+        let empty_peer = g(root, &["rev-parse", "HEAD"]);
+        write(root, path, "old local copy\n");
         g(root, &["add", path]);
         g(
             root,
             &[
-                "-c",
-                &format!("user.name={}", super::super::SDH_COMMIT_NAME),
-                "-c",
-                &format!("user.email={}", super::super::SDH_COMMIT_EMAIL),
                 "commit",
                 "-qm",
-                "chore(sdh-sync): sync cross-repo files",
+                "edit local API copy before source delivery",
             ],
         );
+        let unupdated = g(root, &["rev-parse", "HEAD"]);
+        let import = |body| {
+            write(root, path, body);
+            g(root, &["add", path]);
+            g(
+                root,
+                &[
+                    "-c",
+                    &format!("user.name={}", super::super::SDH_COMMIT_NAME),
+                    "-c",
+                    &format!("user.email={}", super::super::SDH_COMMIT_EMAIL),
+                    "commit",
+                    "-qm",
+                    "chore(sdh-sync): sync cross-repo files",
+                ],
+            );
+        };
+        import("original\n");
         let before = g(root, &["rev-parse", "HEAD"]);
         let plan = |tip: &str, heads: BTreeSet<String>| {
             recovery_changes(
@@ -2677,7 +2808,6 @@ mod tests {
             )
             .unwrap()
         };
-        let empty_peer = g(root, &["rev-parse", "HEAD^"]);
         let baseline = stamps(
             plan(
                 &empty_peer,
@@ -2688,6 +2818,20 @@ mod tests {
         let observation = baseline.get(FILE_KEY).unwrap();
         assert_eq!(observation.h, value_hash(b"original\n"));
         assert_eq!(observation.src, "initial");
+        let pending_peer = stamps(
+            plan(
+                &unupdated,
+                BTreeSet::from([before.clone(), unupdated.clone()]),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            pending_peer.get(FILE_KEY).unwrap().h,
+            value_hash(b"old local copy\n")
+        );
+        write(root, super::super::STRUCTURE_REL_PATH, "{}");
+        g(root, &["add", super::super::STRUCTURE_REL_PATH]);
+        g(root, &["commit", "-qm", "start sharing"]);
         write(root, path, "author edit\n");
         g(root, &["commit", "-qam", "edit contract"]);
         let after = g(root, &["rev-parse", "HEAD"]);
@@ -2698,6 +2842,10 @@ mod tests {
             authored.t.to_string(),
             g(root, &["show", "-s", "--format=%at", "HEAD"])
         );
+        import("late unstamped transport\n");
+        let later = g(root, &["rev-parse", "HEAD"]);
+        let retained = stamps(plan(&later, BTreeSet::from([later.clone()])).unwrap());
+        assert_eq!(retained.get(FILE_KEY), Some(authored));
     }
 
     #[test]
