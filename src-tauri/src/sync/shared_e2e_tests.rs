@@ -3689,6 +3689,66 @@ fn no_specs_on(fx: &TwoInstalls, rev: &str) {
     );
 }
 
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
+fn chronology_activates_and_recovers_large_shared_html_revisions() {
+    use crate::sync::edit_clocks::{
+        ledger_locations, parse_protocol, value_hash, ClockLedger, FILE_KEY,
+    };
+
+    const PATH: &str = "docs/superpowers/mockups/ui.html";
+    const PROTOCOL: &str = ".sdh/protocol.json";
+    const SIZE: usize = 6_721_247;
+    const PREFIX: &str = "<!doctype html><html><head><title>Fixture</title></head><body><!--";
+    const SUFFIX: &str = "--><main>Shared mockup</main></body></html>\n";
+    let fx = two_installs();
+    let git = gb();
+    let owner = &fx.main_dir;
+    let mut html = format!(
+        "{PREFIX}{}{SUFFIX}",
+        "a".repeat(SIZE - PREFIX.len() - SUFFIX.len())
+    );
+    assert_eq!(html.len(), SIZE);
+    let historical_hash = value_hash(html.as_bytes());
+    write(owner, PATH, &html);
+    g(owner, &["add", "-f", "--", PATH]);
+    g(owner, &["commit", "-qm", "initial mockup", "--date=2026-01-01T00:00:00Z"]);
+
+    html.replace_range(PREFIX.len()..PREFIX.len() + 1, "b");
+    let current_hash = value_hash(html.as_bytes());
+    write(owner, PATH, &html);
+    g(owner, &["commit", "-qam", "revise mockup", "--date=2026-01-02T00:00:00Z"]);
+    let edit_time: i64 = g(owner, &["show", "-s", "--format=%at", "HEAD"])
+        .parse()
+        .unwrap();
+    g(owner, &["push", "-q", "origin", "dev"]);
+
+    set_repo_share_specs(&fx.main_db, fx.main_repo, true).unwrap();
+    configure_shared_mode(&fx.main_db, &git, fx.main_repo, true, false).unwrap();
+    maintain_chronology(&fx.main_db, &git, fx.main_repo);
+    let status = maintenance_status(&fx.main_db, fx.main_repo);
+    let protocol = fx
+        .remote_file("dev", PROTOCOL)
+        .unwrap_or_else(|| panic!("{status:?}"));
+    let protocol = parse_protocol(protocol.as_bytes()).unwrap();
+    assert!(matches!(protocol.chronology, 2 | 3), "{status:?}");
+    let published = fx.remote_file("dev", PATH).unwrap();
+    assert_eq!(published.len(), SIZE);
+    assert_eq!(value_hash(published.as_bytes()), current_hash);
+    assert_ne!(current_hash, historical_hash);
+    let ledger = ledger_locations(PATH)
+        .find_map(|path| {
+            fx.remote_file("dev", &path)
+                .map(|content| ClockLedger::parse_at(content.as_bytes(), &path).unwrap())
+        })
+        .expect("the shared mockup must have a chronology ledger");
+    let stamp = ledger.get(FILE_KEY).unwrap();
+    assert!(!stamp.del);
+    assert_eq!(stamp.h, current_hash);
+    assert_eq!(stamp.t, edit_time);
+    assert!(stamp.src.starts_with("m:"), "{stamp:?}");
+}
+
 /// T-000243 Part 1, through the real sync (skeleton render included): while the
 /// policy shares specs, the managed `.gitignore` of BOTH installs stops
 /// ignoring the folder (the local-only docs stay ignored), the owner's specs,

@@ -603,27 +603,45 @@ impl Replay {
         }
         let end = (self.cursor + BATCH_COMMITS).min(self.history.len());
         let batch = &self.history[self.cursor..end];
-        let blobs = load_batch(git, root, batch, &self.scope)?;
         let task_pair = [super::TODO_REL, super::DONE_REL]
             .iter()
             .all(|path| path_in_specs(path, &self.scope));
-        for commit in batch {
-            if task_pair
-                && self
-                    .policy
-                    .as_ref()
-                    .is_none_or(|p| p.legacy.contains(&commit.oid))
-            {
-                let closures = legacy_task_closures(git, root, commit, &blobs, &enrolled)?;
-                if !closures.is_empty() {
-                    self.legacy_closures.insert(commit.oid.clone(), closures);
-                }
+        let edits = replay_edits(batch, &self.scope, task_pair)?;
+        let all: BTreeSet<_> = edits
+            .iter()
+            .flat_map(|edit| edit.objects.iter().copied())
+            .collect();
+        let sizes = blob_sizes(git, root, &all.into_iter().collect::<Vec<_>>())?;
+        for edit in &edits {
+            for oid in &edit.journals {
+                check_journal_size(oid, sizes[oid])?;
             }
-            for path in commit
-                .changes
-                .keys()
-                .filter(|p| clocked_path(p, &self.scope))
-            {
+        }
+        let mut pending = edits.as_slice();
+        while !pending.is_empty() {
+            let (count, objects) = replay_window(
+                pending.iter().map(|edit| &edit.objects),
+                &sizes,
+                MAX_BATCH_BYTES,
+            );
+            let blobs = load_blobs(git, root, objects.into_iter().collect())?;
+            let (window, rest) = pending.split_at(count);
+            pending = rest;
+            for edit in window {
+                let commit = edit.commit;
+                let path = edit.path;
+                if task_pair
+                    && path == super::TODO_REL
+                    && self
+                        .policy
+                        .as_ref()
+                        .is_none_or(|p| p.legacy.contains(&commit.oid))
+                {
+                    let closures = legacy_task_closures(git, root, commit, &blobs, &enrolled)?;
+                    if !closures.is_empty() {
+                        self.legacy_closures.insert(commit.oid.clone(), closures);
+                    }
+                }
                 let state = self
                     .paths
                     .entry(path.clone())
@@ -1340,11 +1358,17 @@ fn recovery_plan(
         }
     }
     let (key, replay) = state.as_mut().expect("replay initialized");
-    while !replay.advance(git, root, |login| {
-        key.enrolled.contains(&login.to_ascii_lowercase())
-    })? {
-        if write_objects {
-            break;
+    loop {
+        match replay.advance(git, root, |login| {
+            key.enrolled.contains(&login.to_ascii_lowercase())
+        }) {
+            Ok(done) if done || write_objects => break,
+            Ok(_) => {}
+            Err(error) => {
+                // Earlier windows of this chunk may already have contributed evidence.
+                *state = None;
+                return Err(error);
+            }
         }
     }
     let paths = replay.complete()?;
@@ -1419,6 +1443,9 @@ fn recovery_plan(
     let mut journals = BTreeMap::new();
     let journal_ids: Vec<_> = journal_ids.into_iter().collect();
     for batch in journal_ids.chunks(16) {
+        for (oid, size) in blob_sizes(git, root, batch)? {
+            check_journal_size(oid, size)?;
+        }
         journals.extend(load_blobs(git, root, batch.to_vec())?);
     }
     if compact_output && write_objects {
@@ -1663,15 +1690,7 @@ fn recovery_plan(
                 .map(|oid| Ok(Cow::Borrowed(contents[*oid].as_slice())));
             evidence.project_recovered(path, current, alternatives, &union, now)?
         } else {
-            let alternatives = candidates.chunks(16).flat_map(|batch| {
-                match load_blobs(git, root, batch.to_vec()) {
-                    Ok(blobs) => blobs
-                        .into_values()
-                        .map(|v| Ok(Cow::Owned(v)))
-                        .collect::<Vec<_>>(),
-                    Err(e) => vec![Err(e)],
-                }
-            });
+            let alternatives = candidates.iter().map(|oid| load(oid));
             evidence.project_recovered(path, current, alternatives, &union, now)?
         };
         if let Some(bytes) = paired
@@ -2256,33 +2275,83 @@ fn parse_log(bytes: &[u8]) -> Result<Vec<HistoryCommit>, String> {
     Ok(out)
 }
 
-/// Load only relevant path and ledger versions for this chunk. A failed
-/// object lookup is not an absent file; retain that distinction.
-pub(super) fn load_batch(
-    git: &GitBinary,
-    root: &Path,
-    commits: &[HistoryCommit],
+struct ReplayEdit<'a> {
+    commit: &'a HistoryCommit,
+    path: &'a String,
+    objects: BTreeSet<&'a str>,
+    journals: BTreeSet<&'a str>,
+}
+
+fn replay_edits<'a>(
+    commits: &'a [HistoryCommit],
     scope: &[String],
-) -> Result<BTreeMap<String, Vec<u8>>, String> {
-    let mut needed = BTreeSet::new();
-    for commit in commits.iter().filter(|c| c.parents.len() <= 1) {
-        let mut include = BTreeSet::new();
+    task_pair: bool,
+) -> Result<Vec<ReplayEdit<'a>>, String> {
+    let mut edits = Vec::new();
+    for commit in commits {
         for path in commit.changes.keys().filter(|p| clocked_path(p, scope)) {
-            include.insert(path.clone());
-            include.extend(ledger_locations(path));
-        }
-        for path in include {
-            if let Some(change) = commit.changes.get(&path) {
-                for blob in [&change.before, &change.after].into_iter().flatten() {
-                    if !matches!(blob.mode.as_str(), "100644" | "100755") {
-                        return Err(format!("{path}: invalid historic mode {}", blob.mode));
+            let mut objects = BTreeSet::new();
+            let mut journals = BTreeSet::new();
+            if commit.parents.len() <= 1 {
+                let mut include = |location: &str, journal| -> Result<(), String> {
+                    if let Some(change) = commit.changes.get(location) {
+                        for blob in [&change.before, &change.after].into_iter().flatten() {
+                            if !matches!(blob.mode.as_str(), "100644" | "100755") {
+                                return Err(format!(
+                                    "{location}: invalid historic mode {}",
+                                    blob.mode
+                                ));
+                            }
+                            objects.insert(blob.oid.as_str());
+                            if journal {
+                                journals.insert(blob.oid.as_str());
+                            }
+                        }
                     }
-                    needed.insert(blob.oid.as_str());
+                    Ok(())
+                };
+                include(path, false)?;
+                // Legacy closure evidence compares todo and done in the same commit.
+                if task_pair && path == super::TODO_REL {
+                    include(super::DONE_REL, false)?;
+                }
+                for ledger in ledger_locations(path) {
+                    include(&ledger, true)?;
                 }
             }
+            edits.push(ReplayEdit {
+                commit,
+                path,
+                objects,
+                journals,
+            });
         }
     }
-    load_blobs(git, root, needed.into_iter().collect())
+    Ok(edits)
+}
+
+/// Keep an edit's before/after evidence together even if it fills a window alone.
+fn replay_window<'a, 'b: 'a>(
+    edits: impl Iterator<Item = &'a BTreeSet<&'b str>>,
+    sizes: &BTreeMap<&str, usize>,
+    budget: usize,
+) -> (usize, BTreeSet<&'b str>) {
+    let mut objects = BTreeSet::new();
+    let mut bytes = 0usize;
+    let mut count = 0;
+    for edit in edits {
+        let added = edit
+            .difference(&objects)
+            .map(|oid| sizes[oid])
+            .fold(0usize, usize::saturating_add);
+        if count > 0 && bytes.saturating_add(added) > budget {
+            break;
+        }
+        bytes = bytes.saturating_add(added);
+        objects.extend(edit);
+        count += 1;
+    }
+    (count, objects)
 }
 
 fn load_blobs(
@@ -2290,7 +2359,6 @@ fn load_blobs(
     root: &Path,
     needed: Vec<&str>,
 ) -> Result<BTreeMap<String, Vec<u8>>, String> {
-    verify_blob_sizes(git, root, &needed)?;
     let specs = needed.iter().map(|oid| oid.to_string()).collect::<Vec<_>>();
     let blobs = super::cat_specs_with_args(
         git,
@@ -2343,9 +2411,9 @@ fn blob_sizes<'a>(
         let size: usize = size
             .parse()
             .map_err(|_| "invalid shared-history blob size")?;
-        if oid != expected || size > MAX_BYTES {
+        if oid != expected {
             return Err(format!(
-                "shared-history blob {expected} exceeds the file limit or changed"
+                "shared-history object mismatch: expected {expected}, got {oid}"
             ));
         }
         sizes.insert(*expected, size);
@@ -2353,10 +2421,11 @@ fn blob_sizes<'a>(
     Ok(sizes)
 }
 
-fn verify_blob_sizes(git: &GitBinary, root: &Path, oids: &[&str]) -> Result<(), String> {
-    let sizes = blob_sizes(git, root, oids)?;
-    if oids.iter().map(|oid| sizes[oid]).sum::<usize>() > MAX_BATCH_BYTES {
-        return Err("shared-history batch exceeds the byte limit".into());
+fn check_journal_size(oid: &str, size: usize) -> Result<(), String> {
+    if size > MAX_BYTES {
+        return Err(format!(
+            "shared-history journal {oid} is {size} bytes (limit {MAX_BYTES})"
+        ));
     }
     Ok(())
 }
@@ -2365,6 +2434,44 @@ fn verify_blob_sizes(git: &GitBinary, root: &Path, oids: &[&str]) -> Result<(), 
 mod tests {
     use super::*;
     use crate::sync::shared::test_support::{configure, g, gb, write};
+
+    #[test]
+    fn replay_windows_share_objects_and_keep_an_oversized_edit_together() {
+        let sizes = BTreeMap::from([("a", 3), ("b", 2), ("c", 9)]);
+        let edits = [
+            BTreeSet::from(["a"]),
+            BTreeSet::from(["a", "b"]),
+            BTreeSet::from(["b", "c"]),
+            BTreeSet::from(["a"]),
+        ];
+        assert_eq!(
+            replay_window(edits.iter(), &sizes, 5),
+            (2, BTreeSet::from(["a", "b"]))
+        );
+        assert_eq!(
+            replay_window(edits[2..].iter(), &sizes, 5),
+            (1, BTreeSet::from(["b", "c"]))
+        );
+    }
+
+    #[test]
+    fn replay_rejects_an_oversized_clock_journal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        g(root, &["init", "-qb", "dev"]);
+        configure(root);
+        let path = "docs/todo.md";
+        write(root, path, "# Todo\n");
+        write(root, &ledger_path(path), &" ".repeat(MAX_BYTES + 1));
+        g(root, &["add", "."]);
+        g(root, &["commit", "-qm", "oversized journal"]);
+        let tips = BTreeSet::from([g(root, &["rev-parse", "HEAD"])]);
+        let git = gb();
+        let mut replay = Replay::new(&git, root, &tips, vec![path.into()]).unwrap();
+        let error = replay.advance(&git, root, |_| true).unwrap_err();
+        assert!(error.contains("shared-history journal"), "{error}");
+        assert!(error.contains(&(MAX_BYTES + 1).to_string()), "{error}");
+    }
 
     #[test]
     fn only_exact_activation_seed_yields_to_a_proven_older_deletion() {

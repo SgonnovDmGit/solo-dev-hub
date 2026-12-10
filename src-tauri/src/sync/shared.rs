@@ -3220,7 +3220,7 @@ fn verify_mirror_pair(
     tree: &BTreeMap<String, (String, String)>,
     compact: bool,
 ) -> Result<Option<crate::sync::edit_clocks::ClockLedger>, String> {
-    use crate::sync::edit_clocks::{ledger_path, read_for_layout, MAX_BYTES};
+    use crate::sync::edit_clocks::{ledger_path, read_for_layout};
     let ledger_path = ledger_path(rel);
     let ledger = read_for_layout(rel, compact, |p| {
         shortcuts::read_ledger(git, root, tree.get(p), p)
@@ -3244,7 +3244,7 @@ fn verify_mirror_pair(
     {
         let bytes = match content {
             Some((mode, oid)) if matches!(mode.as_str(), "100644" | "100755") => {
-                git_sync::blob_capped(git, root, oid, MAX_BYTES as u64)?
+                cat_blob(git, root, oid)?
             }
             Some(_) => return Err(format!("{rel}: not a regular shared document")),
             None => Vec::new(),
@@ -10118,12 +10118,7 @@ fn activation_delivery(
                     if !matches!(mode.as_str(), "100644" | "100755") {
                         return Err(format!("{rel}: not a regular delivery input"));
                     }
-                    git_sync::blob_capped(
-                        git,
-                        root,
-                        oid,
-                        crate::sync::edit_clocks::MAX_BYTES as u64,
-                    )
+                    cat_blob(git, root, oid)
                 })
                 .transpose()
             };
