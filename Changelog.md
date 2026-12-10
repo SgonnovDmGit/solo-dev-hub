@@ -12,6 +12,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 
 ### Fixed
 - Large shared documents can activate UTC chronology and sync with their original Git edit timestamps.
+- Whole-file edit clocks now hash the bytes Git stores, including when a working copy contains mixed line endings.
 - Remote REQ routes can be revoked and reopened regardless of the size of their consent and revision history. Revocation clears the published Markdown. Manually closing a request on a reopened private shared route preserves implementation markers from the previous consent (F-000046).
 - Revoking an unpublished shared REQ route leaves an opaque marker on the owner branch. Reopening a previously used private lane requires a fresh edit before an old draft can be sent (F-000046).
 - Shared sync preserves verified paragraph and section deletions, including a single occurrence of a duplicate heading, without discarding a later explicit re-add (T-000293, T-000296).

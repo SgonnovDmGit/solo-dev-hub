@@ -1573,6 +1573,15 @@ fn stamp_worktree_with_layout(
             }
             let old = git_sync::show_file(git, root, &head, &rel)?;
             let new = read_worktree_file(root, &rel, None)?;
+            // A whole-file stamp is compared with the committed blob during replay.
+            // Git can clean mixed line endings even on the first add of a document.
+            let new = match new {
+                Some(bytes) if kind.is_none() => {
+                    let oid = git_sync::hash_object_write(git, root, &rel, &bytes)?;
+                    Some(cat_blob(git, root, &oid)?)
+                }
+                other => other,
+            };
             let new_present = new.is_some();
             let use_encoded = encoded.as_deref().filter(|_| migrate);
             if let Some(path) = encoded.as_deref().filter(|_| !compact && !migrate) {
@@ -19705,7 +19714,8 @@ mod tests {
             crate::sync::edit_clocks::ledger_file_name(rel)
         );
         // A brand-new untracked artifact stamps live with its content hash.
-        write(d, rel, "the request body");
+        write(d, ".gitattributes", "docs/InOutBox/** text eol=lf\n");
+        write(d, rel, "the request body\r\nline two\n");
         let ack = "docs/InOutBox/inbox/x/ANNOUNCE-001_test.md.ack/reader";
         write(d, ack, "");
         stamp_whole_file_clocks(&gb(), d, &spec);
@@ -19720,7 +19730,7 @@ mod tests {
             "an acknowledgement is transported, not UTC-stamped"
         );
         assert!(!e.del);
-        assert_eq!(e.h, value_hash("the request body".as_bytes()));
+        assert_eq!(e.h, value_hash(b"the request body\nline two\n"));
         let t_add = e.t;
         // A byte-identical pass does not restamp.
         let before = std::fs::read_to_string(d.join(&clock_rel)).unwrap();
@@ -19729,6 +19739,8 @@ mod tests {
         // Commit, then edit: the stamp refreshes with the new hash.
         g(d, &["add", "-A"]);
         g(d, &["commit", "-q", "-m", "add req"]);
+        let committed = git_sync::show_file(&gb(), d, "HEAD", rel).unwrap().unwrap();
+        assert_eq!(e.h, value_hash(&committed));
         write(d, rel, "the request body v2");
         stamp_whole_file_clocks(&gb(), d, &spec);
         let json = std::fs::read_to_string(d.join(&clock_rel)).unwrap();
