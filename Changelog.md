@@ -26,8 +26,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 - Shared repositories check and deliver verified UTC chronology in the background, independently of ordinary project auto-sync. The Participants tab reports the current outcome instead of offering a separate activation action (T-000295).
 - Shared repositories switch to compact edit-clock paths in one checked atomic update once every enrolled writer has declared 1.25.3 or later on its own branch. If the server blocks the atomic update, background checkout and import continue on re-verified v2 refs while the upgrade retries. Existing v2 clocks and deletions are preserved; a missing activation origin is replaced only when independent Git history proves the data (T-000294).
 
-### Known limitation
+### Known limitations
 - Repositories with legacy whole-file clocks can still have pending chronology activation after the update. If an old clock hashes different bytes from the committed document, or Git history cannot establish an edit time, the Participants tab shows the affected path. Shared document delivery waits for verified chronology on the enrolled branches and in the local checkout.
+- In the two-installation onboarding test, the helper's request reached the owner's remote branch but the owner's approval list was still empty after the next project sync. This was reproduced on Windows and Linux.
 
 ## [1.25.2] — 2026-12-02
 
