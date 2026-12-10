@@ -378,6 +378,190 @@ fn cleanup_pass(db: &AppDb, project: i64, facts: &Evidence) -> Vec<String> {
 }
 
 #[test]
+fn shared_confirmation_closes_without_removing_a_previous_generation_marker() {
+    let ExchangeFixture {
+        a,
+        b: _b,
+        _db_dir,
+        parent,
+        ms,
+        p,
+        m,
+        remote_project,
+        a_id,
+        ..
+    } = exchange_fixture();
+    let _writer = sync::shared::fixture_writer_version_guard("1.25.3");
+    let git = git();
+    let root = a.work.path();
+    let local_origin = a.bare.path().to_string_lossy().replace('\\', "/");
+    g(
+        root,
+        &[
+            "config",
+            &format!("url.{local_origin}.insteadOf"),
+            &git_sync::github_clone_url(SERVER),
+        ],
+    );
+    let update = || {
+        g(root, &["fetch", "origin"]);
+        g(root, &["merge", "--ff-only", "origin/dev"]);
+    };
+    update();
+    let attrs = include_str!("../../../../templates/_global/.gitattributes.tmpl");
+    parent
+        .upsert_template_file("_global", ".gitattributes.tmpl", attrs, false)
+        .unwrap();
+    sync::gitattributes::sync_gitattributes_section(
+        &sync::shared::gitattributes_template_for(attrs, true),
+        root,
+    )
+    .unwrap();
+    sync::shared::test_support::write(
+        root,
+        ".sdh/app-versions/parentowner.json",
+        r#"{"app_version":"1.25.3"}"#,
+    );
+    g(root, &["add", "-f", ".sdh", ".gitattributes"]);
+    g(root, &["commit", "-m", "fixture declares compatible owner"]);
+    g(root, &["push", "origin", "dev"]);
+    parent.set_shared_mode(a_id, true).unwrap();
+    for _ in 0..7 {
+        sync::shared::maintain_chronology(&parent, &git, a_id);
+        update();
+        if fs::read_to_string(root.join(".sdh/protocol.json"))
+            .is_ok_and(|protocol| protocol.contains(r#""chronology": 3"#))
+        {
+            break;
+        }
+    }
+    let protocol = fs::read_to_string(root.join(".sdh/protocol.json"));
+    assert!(
+        protocol.as_ref().is_ok_and(|s| s.contains(r#""chronology": 3"#)),
+        "{protocol:?}; {:?}",
+        sync::shared::maintenance_status(&parent, a_id).detail,
+    );
+
+    let owner_pass = || {
+        update();
+        let issues = cleanup_pass(&parent, p, &facts("parentowner", Visibility::Private));
+        assert!(issues.is_empty(), "{issues:?}");
+    };
+    let recipient_pass = || {
+        let issues = cleanup_pass(&ms, remote_project, &facts("msowner", Visibility::Private));
+        assert!(issues.is_empty(), "{issues:?}");
+    };
+    let route = list(&parent, p).unwrap().remove(0);
+    let name = "REQ-042_confirmation.md";
+    let body_path = format!("{}/{name}", route.outbox);
+    let marker_path = format!("{}/REQ-042_confirmation.impl.md", route.outbox);
+    let key = route.outbox.rsplit('/').next().unwrap();
+    let control_path = format!(".sdh/remote-req/{key}.json");
+    let body = "request approved for the new generation\n";
+    let revision = Revision::of(body.as_bytes());
+    let marker = format!("{}\n", sync_pass::marker_line(revision.clone()));
+    let marker_bytes = || {
+        git_sync::run_ok(
+            &git,
+            a.bare.path(),
+            &["show", &format!("dev:{marker_path}")],
+        )
+        .unwrap()
+        .stdout
+    };
+    owner_pass();
+    recipient_pass();
+    owner_pass();
+    sync::shared::test_support::write(root, &marker_path, &marker);
+    owner_pass();
+    assert_eq!(marker_bytes(), marker.as_bytes());
+
+    set_revoked(&parent, p, &route.id).unwrap();
+    owner_pass();
+    assert_eq!(list(&parent, p).unwrap()[0].status, "revoked");
+    // A fresh registration can see the existing owner ref without having
+    // the previous installation's route row to mark as locally renewed.
+    parent
+        .conn
+        .lock()
+        .unwrap()
+        .execute("DELETE FROM settings WHERE key = ?1", [&route.id])
+        .unwrap();
+    let review = prepare(
+        &parent,
+        &git,
+        Registration {
+            project_id: p,
+            microservice_project_id: Some(m),
+            link: None,
+        },
+    )
+    .unwrap();
+    fresh(&parent, Visibility::Private);
+    approve(&parent, &git, review.request_id, false).unwrap();
+    let installed = row_with(&parent.conn.lock().unwrap(), &route.id)
+        .unwrap()
+        .unwrap()
+        .installed;
+    assert!(!installed.renewed_private);
+    owner_pass();
+    recipient_pass();
+    owner_pass();
+    let descriptor: serde_json::Value = serde_json::from_str(&g(
+        a.bare.path(),
+        &["show", &format!("dev:{control_path}")],
+    ))
+    .unwrap();
+    assert_eq!(descriptor["renewed"], true);
+    assert_eq!(
+        descriptor["consent"],
+        installed.consent_generation.to_string()
+    );
+    owner_pass();
+    sync::shared::test_support::write(root, &body_path, body);
+    let req = ReqName::new(name).unwrap();
+    let read_row = || {
+        row_with(&parent.conn.lock().unwrap(), &route.id)
+            .unwrap()
+            .unwrap()
+    };
+    for _ in 0..4 {
+        owner_pass();
+        if read_row().installed.documents[0]
+            .get(&req)
+            .is_some_and(|doc| doc.observed.as_ref() == Some(&revision))
+        {
+            break;
+        }
+    }
+    update();
+    confirm(&parent, &git, p, &route.id, name, revision.clone()).unwrap();
+    for _ in 0..4 {
+        owner_pass();
+        if read_row().installed.documents[0]
+            .get(&req)
+            .is_some_and(|doc| doc.close.is_none())
+        {
+            break;
+        }
+    }
+    let row = read_row();
+    assert!(row.installed.documents[0][&req].close.is_none());
+    let path = format!("{}:docs/InOutBox/req-exchange/{key}/binding.json", exchange_ref());
+    let manifest = g(a.bare.path(), &["show", &path]);
+    let manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+    let sent = manifest["state"]["requests"].as_array().unwrap().iter()
+        .find(|sent| sent["name"] == name).unwrap();
+    assert!(sent["active"].is_null());
+    assert!(sent["retired"].as_array().unwrap().iter().any(|entry|
+        entry["body"] == serde_json::json!(revision)
+            && entry["closed_via"] == "sender_confirmation"
+    ));
+    assert!(g(a.bare.path(), &["ls-tree", "dev", "--", &body_path]).is_empty());
+    assert_eq!(marker_bytes(), marker.as_bytes());
+}
+
+#[test]
 fn revoke_cleanup_audience_drift_then_explicit_reapproval() {
     let ExchangeFixture { a, b, parent, ms, p, m, remote_project, base, ms_link, .. } = exchange_fixture();
     let local = list(&parent, p).unwrap().remove(0);

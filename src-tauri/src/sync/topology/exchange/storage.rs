@@ -665,11 +665,8 @@ impl Session<'_, '_> {
     }
 
     /// Retirement of exactly this approval's consent in the blind
-    /// namespace, for a lane that never existed: creating the lane itself
-    /// would publish the cleartext binding — anchor, endpoints, writer
-    /// identities — possibly to a wider audience than the revoked approval
-    /// ever authorized. The consent-keyed marker commits to nothing but the
-    /// grant it retires. Withdrawal-only authority, idempotent.
+    /// namespace. A missing lane stays private. A full lane owned by a
+    /// different grant can keep its own manifest and Markdown unchanged.
     pub(in crate::sync::topology) fn publish_blind_retirement(
         self,
         at_spawn: &mut git_sync::PushSpawn<'_>,
@@ -680,13 +677,14 @@ impl Session<'_, '_> {
                 "REQ blind retirement is withdrawal authority only",
             ));
         }
-        if self.own.blind_retired {
-            return Ok(Outcome::AlreadyCurrent);
-        }
-        if self.own.lane.is_some() {
+        let consent = self.storage.approval.consent;
+        if self.own.lane.as_ref().and_then(Lane::active_consent) == Some(consent) {
             return Err(Error::Invalid(
-                "REQ blind retirement does not replace an existing lane",
+                "REQ blind retirement cannot scrub an active grant",
             ));
+        }
+        if self.own_consent_retired() {
+            return Ok(Outcome::AlreadyCurrent);
         }
         let git = self.storage.git;
         let bare = self.own.bare.path();
@@ -754,15 +752,14 @@ impl Session<'_, '_> {
         at_spawn: &mut git_sync::PushSpawn<'_>,
     ) -> Result<Outcome> {
         self.storage.check()?;
+        let withdrawal = matches!(action, Action::WithdrawOffer | Action::RevokeAcknowledgement);
+        if self.own.blind_retired && !withdrawal {
+            return Err(Error::Invalid("REQ consent was already withdrawn"));
+        }
         // The revocation authority is withdrawal-only at the storage
         // boundary, not just at its current caller: no delivery action and
         // no consent re-arming ever passes it, however the lane looks.
-        if matches!(self.storage.authz, Authz::Revocation)
-            && !matches!(
-                action,
-                Action::WithdrawOffer | Action::RevokeAcknowledgement
-            )
-        {
+        if matches!(self.storage.authz, Authz::Revocation) && !withdrawal {
             return Err(Error::Invalid(
                 "REQ revocation session only withdraws this approval's consent",
             ));
@@ -782,10 +779,19 @@ impl Session<'_, '_> {
             self.peer.lane.as_ref(),
             action,
         )?;
-        if Some(&lane) == own {
+        let different_grant = own.and_then(Lane::active_consent) != Some(self.storage.approval.consent);
+        if Some(&lane) == own || (self.own.blind_retired && different_grant) {
             return Ok(Outcome::AlreadyCurrent);
         }
-        let files = lane.encode()?;
+        let files = match lane.encode() {
+            Err(error) if error == wire::LANE_BYTE_BUDGET
+                && matches!(self.storage.authz, Authz::Revocation)
+                && different_grant =>
+            {
+                return self.publish_blind_retirement(at_spawn);
+            }
+            encoded => encoded?,
+        };
         let previous = self.own.files.unwrap_or_default();
         let git = self.storage.git;
         let bare = self.own.bare.path();
@@ -1043,7 +1049,9 @@ fn read_files(
     let mut size = 0;
     for entry in entries {
         let max = if entry.name == wire::MANIFEST {
-            wire::MAX_MANIFEST
+            // The decoder checks the tighter active limit after it has
+            // verified the manifest, its grant and its bound Markdown.
+            wire::MAX_WITHDRAWN_MANIFEST
         } else {
             let name = entry
                 .name

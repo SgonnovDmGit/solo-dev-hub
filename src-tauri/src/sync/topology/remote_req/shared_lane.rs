@@ -595,7 +595,7 @@ pub(super) fn save_worktree_fence(
     load_worktree_fence(conn, key)?.ok_or("missing private REQ generation fence".into())
 }
 
-pub(super) fn require_installed(scope: &Scope, snap: &Snapshot<'_>) -> Result<(), String> {
+pub(super) fn require_installed(scope: &Scope, snap: &Snapshot<'_>) -> Result<Scope, String> {
     let path = scope.control()?;
     let bytes = snap
         .read_blob(snap.owner_tip(), &path, CONTROL_CAP)?
@@ -606,7 +606,7 @@ pub(super) fn require_installed(scope: &Scope, snap: &Snapshot<'_>) -> Result<()
     if !snap.is_owner() || !current.matches_installation(scope) || !scope.active {
         return Err("shared remote REQ binding changed or is unavailable".into());
     }
-    Ok(())
+    Ok(current)
 }
 
 pub(super) struct PublicAuthor<'a> {

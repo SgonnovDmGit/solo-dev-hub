@@ -1730,7 +1730,7 @@ pub(crate) fn confirm(
     let path = lane(&route, &repo, reverse)?;
     let root = Path::new(repo.local_path.as_deref().unwrap());
     sync::shared::verify_req_sender_checkout(git, root, &repo)?;
-    let mut confirm = |source: &LaneSource<'_>| {
+    let mut confirm = |source: &LaneSource<'_>, generation: Option<Uuid>| {
         let name = ReqName::new(filename).map_err(exchange_error)?;
         let body = source
             .read(root, &artifact(&path, &name, Artifact::Body))?
@@ -1748,18 +1748,19 @@ pub(crate) fn confirm(
                 "the exact sender revision has not been observed on the remote REQ lane".into(),
             );
         }
-        // A new explicit confirmation may close an already delivered body,
-        // but cannot claim and later remove an old-generation marker.
-        let marker = if route.renewed_private {
+        // On a renewed private lane, explicit confirmation can close an
+        // already delivered body while leaving the marker in place.
+        let public = route.approvals[i].audience() == Audience::ApprovedPublic;
+        let marker = if !public && (generation.is_some() || route.renewed_private) {
             None
         } else if let LaneSource::Shared(snap) = source {
             let marker = artifact(&path, &name, Artifact::Marker);
             let text = source.read(root, &marker)?;
-            if route.approvals[i].audience() == Audience::ApprovedPublic
+            if public
                 && !snap.authored_in(
                     &source.relative(root, &marker)?,
                     MAX_MARKDOWN,
-                    Some(route.consent_generation),
+                    generation,
                     Some(&source.relative(root, &artifact(&path, &name, Artifact::Body))?),
                 )?
             {
@@ -1783,11 +1784,12 @@ pub(crate) fn confirm(
     };
     if shared_lane::installed(db, &route)? {
         let snap = Snapshot::fetch(db, git, &repo, root, &ticket.credentials.login)?;
-        shared_lane::require_installed(&shared_lane::Scope::new(&route, reverse), &snap)?;
-        confirm(&LaneSource::Shared(&snap))
+        let installed =
+            shared_lane::require_installed(&shared_lane::Scope::new(&route, reverse), &snap)?;
+        confirm(&LaneSource::Shared(&snap), installed.generation())
     } else {
         let source = source_lane(git, root, route.local(), &path)?;
-        source.with_clean_index(|| confirm(&LaneSource::Local(&source)))
+        source.with_clean_index(|| confirm(&LaneSource::Local(&source), None))
     }
 }
 

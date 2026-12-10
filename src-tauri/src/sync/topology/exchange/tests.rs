@@ -717,6 +717,163 @@ fn mismatched_scope_public_payload_or_revoked_ack_does_not_authorize_send() {
 }
 
 #[test]
+fn full_active_manifest_can_withdraw_on_the_writer_ref() {
+    let mut fixture = Fixture::new(Audience::Private);
+    let approval = &fixture.approvals[0];
+    let key = fixture.binding().key().unwrap();
+    let body = vec![b'x'; wire::MAX_MARKDOWN as usize];
+    let body_hash = Revision::of(&body);
+    let files = wire::Lane::new(approval, fixture.attestation.clone())
+        .encode()
+        .unwrap();
+    let mut manifest: serde_json::Value = serde_json::from_slice(&files[wire::MANIFEST]).unwrap();
+    manifest["state"]["offer"]
+        .as_object_mut()
+        .unwrap()
+        .remove("attestation");
+    // At 15 full bodies plus the manifest, the complete lane is 4 MiB.
+    let mut names: Vec<_> = (0..15).map(|i| format!("REQ-{i:02}.md")).collect();
+    manifest["state"]["requests"] = serde_json::Value::Array(
+        names
+            .iter()
+            .map(|name| serde_json::json!({"name": name, "active": body_hash, "retired": []}))
+            .collect(),
+    );
+
+    // Fill an ordinary sender's history with closed revisions. Adjust the
+    // filename to place the old valid manifest exactly at its byte limit.
+    let closed = |i: usize| {
+        serde_json::json!({
+            "body": format!("{i:064x}"), "closed_via": "sender_confirmation"
+        })
+    };
+    let limit = wire::MAX_MANIFEST as usize;
+    let room = limit - serde_json::to_vec(&manifest).unwrap().len();
+    let per_revision = serde_json::to_vec(&closed(0)).unwrap().len() + 1;
+    let count = (room + 1) / per_revision;
+    manifest["state"]["requests"][0]["retired"] =
+        serde_json::Value::Array((0..count).map(closed).collect());
+    let padding = limit - serde_json::to_vec(&manifest).unwrap().len();
+    names[0] = format!("REQ-00{}.md", "x".repeat(padding));
+    manifest["state"]["requests"][0]["name"] = serde_json::json!(names[0]);
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+    assert_eq!(bytes.len(), limit);
+
+    let mut files: BTreeMap<_, _> = names.into_iter().map(|name| (name, body.clone())).collect();
+    files.insert(wire::MANIFEST.to_owned(), bytes);
+    let dir = format!("docs/InOutBox/req-exchange/{key}");
+    let bare = fixture.origin[0].path();
+    let changes: Vec<_> = files
+        .into_iter()
+        .map(|(filename, bytes)| git_sync::FileChange {
+            rel_path: PathBuf::from(&dir).join(filename),
+            content: Some(git_sync::FileContent::Bytes(bytes)),
+        })
+        .collect();
+    let base = g(bare, &["rev-parse", "refs/heads/dev"]);
+    let full = git_sync::commit_files_onto_rev(
+        &fixture.git,
+        bare,
+        &base,
+        &changes,
+        "seed full active manifest",
+        "Fixture",
+        "fixture@example.invalid",
+    )
+    .unwrap()
+    .unwrap();
+    g(bare, &["update-ref", REF, &full]);
+
+    // With no space even for a UUID alongside the live Markdown, another
+    // installation retires its own grant without rewriting the active lane.
+    let mut other = approval.clone();
+    other.consent = uuid::Uuid::new_v4();
+    let deadline = Instant::now() + std::time::Duration::from_secs(FRESH_SECONDS);
+    let other_storage = ExchangeStorage::for_revocation(
+        &fixture.git,
+        &fixture.writers[0],
+        &other,
+        fixture.attestation.clone(),
+        deadline,
+    )
+    .unwrap()
+    .fixture_urls(bare, fixture.origin[1].path());
+    assert_eq!(
+        other_storage
+            .snapshot()
+            .unwrap()
+            .publish(Action::WithdrawOffer),
+        Ok(Outcome::Published)
+    );
+    let other_retired = other_storage.snapshot().unwrap();
+    assert!(other_retired.own_consent_retired());
+    assert_eq!(
+        other_retired.publish(Action::WithdrawOffer),
+        Ok(Outcome::AlreadyCurrent)
+    );
+    let delta = g(bare, &["diff", "--name-only", &full, REF]);
+    assert_eq!(
+        delta,
+        format!(
+            "docs/InOutBox/req-exchange/blind/{}",
+            other.consent.simple()
+        )
+    );
+
+    let storage = fixture.revocation_storage(deadline);
+    let before = storage.snapshot().unwrap();
+    assert!(!before.own_consent_retired());
+    assert_eq!(
+        before.publish(Action::WithdrawOffer),
+        Ok(Outcome::Published)
+    );
+    let after = storage.snapshot().unwrap();
+    assert!(after.own_consent_retired());
+    assert_eq!(
+        after.publish(Action::WithdrawOffer),
+        Ok(Outcome::AlreadyCurrent)
+    );
+    let manifest_path = format!("{dir}/{}", wire::MANIFEST);
+    assert_eq!(
+        g(bare, &["ls-tree", "-r", "--name-only", REF, "--", &dir]),
+        manifest_path
+    );
+    let stored = g(bare, &["show", &format!("{REF}:{manifest_path}")]);
+    assert!(stored.len() > limit);
+    let withdrawn: serde_json::Value = serde_json::from_str(&stored).unwrap();
+    assert_eq!(
+        withdrawn["state"]["revoked_consents"],
+        serde_json::json!([approval.consent])
+    );
+    let history = withdrawn["state"]["requests"][0]["retired"]
+        .as_array()
+        .unwrap();
+    assert_eq!(history.len(), count + 1);
+    assert_eq!(
+        history
+            .iter()
+            .filter(|r| r["closed_via"] == "sender_confirmation")
+            .count(),
+        count
+    );
+    assert!(history
+        .iter()
+        .any(|r| r["body"] == serde_json::json!(body_hash) && r["closed_via"].is_null()));
+    fixture.approvals[0] = other;
+    assert!(fixture.publish(Side::Sender, Action::Offer).is_err());
+    fixture.approvals[0].consent = uuid::Uuid::new_v4();
+    assert_eq!(
+        fixture.publish(Side::Sender, Action::Offer),
+        Ok(Outcome::Published)
+    );
+    assert!(!fixture
+        .storage(Side::Sender)
+        .snapshot()
+        .unwrap()
+        .own_consent_retired());
+}
+
+#[test]
 fn rejects_unbound_wrong_writer_and_over_budget_wire() {
     let fixture = Fixture::new(Audience::Private);
     let b = fixture.binding();

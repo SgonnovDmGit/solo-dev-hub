@@ -3,9 +3,21 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const MANIFEST: &str = "binding.json";
 pub(super) const MAX_MANIFEST: u64 = 256 * 1024;
+// Keep the historical 256 KiB budget and give cumulative consent evidence
+// a separate, bounded allowance. Renewing a grant keeps that evidence.
+const CONSENT_HISTORY_ALLOWANCE: u64 = 32 * 1024;
+const RETIREMENT_UUID_BYTES: u64 = 39;
+// A legacy grant may lack both the attestation and the acknowledged offer.
+// In compact JSON their first publication costs 81 and 47 bytes.
+const HANDSHAKE_UPGRADE_BYTES: u64 = 128;
+// Reading compact UUIDs and writing them hyphenated can add four bytes per
+// 35 input bytes. A scrubbed legacy manifest can use this migration space.
+pub(super) const MAX_WITHDRAWN_MANIFEST: u64 =
+    MAX_MANIFEST + CONSENT_HISTORY_ALLOWANCE + 36 * 1024;
 pub(super) const MAX_MARKDOWN: u64 = 256 * 1024;
 pub(super) const MAX_FILES: usize = 256;
 const MAX_LANE_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const LANE_BYTE_BUDGET: Error = Error::Invalid("REQ lane exceeds its byte budget");
 const FORMAT: u32 = 2;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -48,7 +60,7 @@ struct Acknowledgement {
     /// new handshake: delivery waits for the recipient to acknowledge the
     /// standing offer. Legacy lanes decode with the nil consent, which
     /// matches nothing and heals on the recipient's next pass.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "uuid::Uuid::is_nil")]
     offer: uuid::Uuid,
     /// Symmetric attestation of the recipient's consented visibility
     /// posture. The handshake is valid only while both attestations are
@@ -88,6 +100,7 @@ enum Wire {
 #[serde(deny_unknown_fields)]
 struct Sent {
     name: ReqName,
+    #[serde(skip_serializing_if = "Option::is_none")]
     active: Option<Revision>,
     retired: Vec<Retired>,
 }
@@ -97,6 +110,7 @@ struct Sent {
 struct Retired {
     body: Revision,
     // None = superseded, not authorized for REQ teardown.
+    #[serde(skip_serializing_if = "Option::is_none")]
     closed_via: Option<CloseVia>,
 }
 
@@ -104,6 +118,7 @@ struct Retired {
 #[serde(deny_unknown_fields)]
 struct Received {
     name: ReqName,
+    #[serde(skip_serializing_if = "Option::is_none")]
     response: Option<Receipt>,
     absent: Vec<Revision>,
 }
@@ -165,7 +180,7 @@ impl Lane {
         let manifest = files
             .remove(MANIFEST)
             .ok_or(Error::Invalid("REQ binding is absent"))?;
-        if manifest.len() as u64 > MAX_MANIFEST {
+        if manifest.len() as u64 > MAX_WITHDRAWN_MANIFEST {
             return Err(Error::Invalid("REQ binding exceeds its byte budget"));
         }
         let Manifest { format, state } = serde_json::from_slice(&manifest)
@@ -196,7 +211,21 @@ impl Lane {
             markdown,
         };
         lane.validate()?;
+        if manifest.len() as u64 > lane.manifest_limit() {
+            return Err(Error::Invalid("REQ binding exceeds its byte budget"));
+        }
         Ok(lane)
+    }
+
+    fn manifest_limit(&self) -> u64 {
+        if self.markdown.is_empty() && self.active_consent().is_none() {
+            return MAX_WITHDRAWN_MANIFEST;
+        }
+        if self.revoked_consents().is_empty() {
+            return MAX_MANIFEST;
+        }
+        let history = self.revoked_consents().len() as u64 * RETIREMENT_UUID_BYTES;
+        MAX_MANIFEST + (history + HANDSHAKE_UPGRADE_BYTES).min(CONSENT_HISTORY_ALLOWANCE)
     }
 
     pub(super) fn encode(&self) -> Result<BTreeMap<String, Vec<u8>>> {
@@ -206,11 +235,11 @@ impl Lane {
             state: self.wire.clone(),
         })
         .map_err(|_| Error::Invalid("cannot encode REQ binding"))?;
-        if manifest.len() as u64 > MAX_MANIFEST
+        if manifest.len() as u64 > self.manifest_limit()
             || manifest.len() + self.markdown.values().map(String::len).sum::<usize>()
                 > MAX_LANE_BYTES
         {
-            return Err(Error::Invalid("REQ lane exceeds its byte budget"));
+            return Err(LANE_BYTE_BUDGET);
         }
         let mut files = self
             .markdown
@@ -337,17 +366,14 @@ impl Lane {
             .chain(received.iter().map(|r| &r.name))
     }
 
-    /// Causal generation of the withdrawal state on this lane: the retired
-    /// consent count on either side. Monotone per lane; retiring a distinct
-    /// grant always increases it, even when the lane is already withdrawn.
-    pub(super) fn withdrawal_generation(&self) -> u64 {
+    fn revoked_consents(&self) -> &[uuid::Uuid] {
         match &self.wire {
             Wire::Sender {
                 revoked_consents, ..
             }
             | Wire::Recipient {
                 revoked_consents, ..
-            } => revoked_consents.len() as u64,
+            } => revoked_consents,
         }
     }
 
@@ -355,15 +381,7 @@ impl Lane {
     /// recipient. Retirement of the grant, not the lane's appearance, is
     /// what a still-active copy of the approval must never cross.
     pub(super) fn retires(&self, consent: uuid::Uuid) -> bool {
-        let revoked = match &self.wire {
-            Wire::Sender {
-                revoked_consents, ..
-            }
-            | Wire::Recipient {
-                revoked_consents, ..
-            } => revoked_consents,
-        };
-        revoked.binary_search(&consent).is_ok()
+        self.revoked_consents().binary_search(&consent).is_ok()
     }
 
     /// The attestation the lane's standing offer or acknowledgement was
