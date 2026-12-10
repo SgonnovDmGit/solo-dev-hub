@@ -7143,8 +7143,8 @@ fn after_fetch(db: &AppDb, git: &GitBinary, pass: &mut RepoPass, gen0: u64) {
                                 .target(REQUESTS_REL_DIR)
                                 .detail(e),
                         );
+                        pass.halt = true;
                     }
-                    pass.halt = true;
                     return;
                 }
                 if let Err(reason) = maintenance::require_published(db, git, &pass.repo, &pass.root)
@@ -9576,6 +9576,11 @@ fn phase_b_repo(db: &AppDb, git: &GitBinary, pass: &mut RepoPass) {
         return;
     }
     if pass.require_chronology {
+        // The pending helper already published its request in phase A.
+        // It has no document authority, but its pending status can settle.
+        if role == Role::Pending {
+            return;
+        }
         if let Err(reason) = maintenance::require_published(db, git, &pass.repo, &pass.root) {
             report_clock_diags(pass, vec![reason]);
             return;
@@ -13474,6 +13479,8 @@ pub(crate) mod test_support {
             &[
                 "clone",
                 "-q",
+                "--config",
+                "core.autocrlf=false",
                 "-b",
                 "dev",
                 origin.to_str().unwrap(),
