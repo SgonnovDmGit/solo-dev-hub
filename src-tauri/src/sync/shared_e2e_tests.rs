@@ -178,6 +178,10 @@ fn transport_preview_runs_the_driver_on_the_recipient_and_leaves_conflicts_untou
 #[test]
 #[ignore = "spawns git: slow on Windows; run with --include-ignored"]
 fn maintenance_bootstraps_with_autosync_off_without_publishing_worktree_files() {
+    use crate::sync::edit_clocks::{
+        parse_protocol, COMPACT_CHRONOLOGY_VERSION, RECOVERED_CHRONOLOGY_VERSION,
+    };
+
     const PROTOCOL: &str = ".sdh/protocol.json";
     let w = World::new();
     let fx = &w.fx;
@@ -221,9 +225,18 @@ fn maintenance_bootstraps_with_autosync_off_without_publishing_worktree_files() 
     assert!(fx
         .remote_file("dev", ".sdh/app-versions/owner.json")
         .is_some());
-    assert!(fx.remote_file("dev", PROTOCOL).is_some(), "{:?}", status());
+    let remote_chronology = || {
+        let marker = fx
+            .remote_file("dev", PROTOCOL)
+            .unwrap_or_else(|| panic!("{:?}", status()));
+        parse_protocol(marker.as_bytes()).unwrap().chronology
+    };
+    assert_eq!(remote_chronology(), RECOVERED_CHRONOLOGY_VERSION);
+    owner();
+    assert_eq!(remote_chronology(), COMPACT_CHRONOLOGY_VERSION);
     owner();
     assert_eq!(status().state, "verified", "{:?}", status());
+    let verified_tip = fx.remote_rev("dev").unwrap();
     let (commands, proofs) = fixture_maintenance_trace(&fx.main_db, &git, fx.main_repo);
     assert_eq!(
         commands,
@@ -244,6 +257,7 @@ fn maintenance_bootstraps_with_autosync_off_without_publishing_worktree_files() 
         proofs, 0,
         "unchanged verified tips do not start historical proof"
     );
+    assert_eq!(fx.remote_rev("dev").as_deref(), Some(verified_tip.as_str()));
     // New enrollment, using the normal explicit request/approval boundary.
     // Neither step may make a legacy snapshot travel with its metadata.
     let mut discovery = ss::read_shared_import(&fx.helper_db, fx.helper_repo);
@@ -1054,8 +1068,10 @@ fn patched_chronology_maintenance_holds_stale_positional_docs_until_the_writer_a
         40,
     );
     g(b, &["push", "-q", "origin", "helper-dev"]);
-    let owner = || maintain_chronology(&fx.main_db, &git, fx.main_repo);
-    let helper = || maintain_chronology(&fx.helper_db, &git, fx.helper_repo);
+    // This scenario exercises the 1.25.2 writer prerequisite and v2
+    // historical recovery. Compact migration has its own lifecycle tests.
+    let owner = || fixture_maintain_at_version(&fx.main_db, &git, fx.main_repo, "1.25.2");
+    let helper = || fixture_maintain_at_version(&fx.helper_db, &git, fx.helper_repo, "1.25.2");
     let status = |db, id| maintenance_status(db, id);
     let helper_tip = fx.remote_rev("helper-dev").unwrap();
     owner();
@@ -1376,10 +1392,12 @@ fn automatic_activation_retries_verified_residue_without_publishing_it() {
             "{p}"
         );
     }
+    let recovered = settle_fixture_history_recovery(&w);
+    assert_eq!(w.fx.remote_file("dev", todo_path).unwrap(), repaired);
     w.sync_owner();
-    assert_eq!(w.fx.remote_rev("dev").as_deref(), Some(activated.as_str()));
+    assert_eq!(w.fx.remote_rev("dev").as_deref(), Some(recovered.as_str()));
     pull();
-    assert_eq!(g(follower, &["rev-parse", "HEAD"]), activated);
+    assert_eq!(g(follower, &["rev-parse", "HEAD"]), recovered);
 
     // A newer hand-authored re-add must win. Publish the owner's updated
     // version with it so this fixture also enters the active repair path.
@@ -1492,13 +1510,23 @@ fn req_close_survives_a_rejected_shared_publication_and_keeps_other_lanes() {
     g(root, &["add", "-f", unified, legacy, "docs/InOutBox"]);
     g(root, &["commit", "-qm", "receipts and stale mirrors"]);
     g(root, &["push", "-q", "origin", "dev"]);
+    // Settle shared topology before starting the close transaction.
+    // Attaching the sender checkout later is local configuration only.
+    let client = fx
+        .main_db
+        .upsert_repository("Owner/client", None, None, None, None, None)
+        .map(|r| fx.main_db.bump_repo_id(r.id))
+        .unwrap();
+    fx.main_db
+        .assign_repository(client, Some(fx.project_id), Some("client"))
+        .unwrap();
     w.join();
     assert!(
         fixture_activate_chronology(&fx.main_db, &gb(), fx.main_repo)
             .unwrap()
             .pushed
     );
-    w.sync_owner();
+    settle_fixture_history_recovery(&w);
     let independent = [
         (format!("{unified}/{body}"), "independent revision\n"),
         (format!("{unified}/{response}"), "independent answer\n"),
@@ -1557,16 +1585,8 @@ fn req_close_survives_a_rejected_shared_publication_and_keeps_other_lanes() {
         independent_clock.t <= sender_time,
         "the other revision must predate the effective close stamp"
     );
-    let client = fx
-        .main_db
-        .upsert_repository("Owner/client", None, None, None, None, None)
-        .map(|r| fx.main_db.bump_repo_id(r.id))
-        .unwrap();
     fx.main_db
         .set_repo_local_path(client, sender.to_str())
-        .unwrap();
-    fx.main_db
-        .assign_repository(client, Some(fx.project_id), Some("client"))
         .unwrap();
     act(root, "staged-unrelated.txt", "keep\n");
     g(root, &["add", "staged-unrelated.txt"]);
@@ -1651,11 +1671,22 @@ fn req_close_survives_a_rejected_shared_publication_and_keeps_other_lanes() {
         clock_at("helper-dev", &independent[0].0),
         Some(independent_clock)
     );
-    w.sync_owner();
+    let pass = w.sync_owner();
+    let after = ["dev", "helper-dev"].map(|branch| fx.remote_rev(branch));
     assert_eq!(
-        ["dev", "helper-dev"].map(|branch| fx.remote_rev(branch)),
+        after,
         settled,
-        "settled close must not publish repairs on either branch"
+        "settled close must not publish repairs on either branch: {:?}; changes: {:?}",
+        pass.errors,
+        settled
+            .iter()
+            .zip(&after)
+            .filter_map(|(before, after)| before.as_ref().zip(after.as_ref()))
+            .map(|(before, after)| (
+                g(&fx.origin, &["log", "--format=%s", &format!("{before}..{after}")]),
+                g(&fx.origin, &["diff", "--name-status", before, after]),
+            ))
+            .collect::<Vec<_>>(),
     );
 }
 
@@ -1851,12 +1882,44 @@ fn merge_installs_the_clocked_tree_when_the_remote_bytes_equal_base() {
     assert!(g(d, &["status", "--porcelain"]).is_empty());
 }
 
+/// The legacy test activation writes chronology 1. Finish its one-time
+/// conversion before pinning a settled ref.
+fn settle_fixture_history_recovery(w: &World) -> String {
+    use crate::sync::edit_clocks::{
+        parse_protocol, CHRONOLOGY_VERSION, PROTOCOL_PATH, RECOVERED_CHRONOLOGY_VERSION,
+    };
+
+    let fx = &w.fx;
+    let current = || {
+        parse_protocol(fx.remote_file("dev", PROTOCOL_PATH).unwrap().as_bytes())
+            .unwrap()
+            .chronology
+    };
+    if current() == CHRONOLOGY_VERSION {
+        let before = fx.remote_rev("dev").unwrap();
+        let pass = w.sync_owner();
+        let after = fx.remote_rev("dev").unwrap();
+        assert_eq!(current(), RECOVERED_CHRONOLOGY_VERSION, "{:?}", pass.errors);
+        assert_eq!(g(&fx.origin, &["rev-parse", &format!("{after}^")]), before);
+    }
+    assert_eq!(current(), RECOVERED_CHRONOLOGY_VERSION);
+    let recovered = fx.remote_rev("dev").unwrap();
+    let root = &fx.main_dir;
+    g(root, &["fetch", "-q", "origin"]);
+    g(root, &["merge", "-q", "--ff-only", "origin/dev"]);
+    assert_eq!(g(root, &["rev-parse", "HEAD"]), recovered);
+    recovered
+}
+
 fn check_parked_todo_transport(dirty_private: bool) {
     use crate::git_sync::{
         commit_files_onto_rev, push_refs_checked, FileChange, FileContent, PushOutcome,
     };
     use crate::sync::autocommit::{SDH_COMMIT_EMAIL, SDH_COMMIT_NAME};
-    use crate::sync::edit_clocks::{ledger_path, ClockLedger, PROTOCOL_PATH};
+    use crate::sync::edit_clocks::{
+        ledger_path, parse_protocol, ClockLedger, CHRONOLOGY_VERSION,
+        COMPACT_CHRONOLOGY_VERSION, PROTOCOL_PATH,
+    };
 
     const REL: &str = "docs/todo.md";
     let mut w = World::new();
@@ -1920,7 +1983,12 @@ fn check_parked_todo_transport(dirty_private: bool) {
     );
     g(owner, &["pull", "-q", "--ff-only", "origin", "dev"]);
     let base = g(owner, &["rev-parse", "HEAD"]);
-    assert!(fx.remote_file("dev", PROTOCOL_PATH).is_some());
+    assert_eq!(
+        parse_protocol(fx.remote_file("dev", PROTOCOL_PATH).unwrap().as_bytes())
+            .unwrap()
+            .chronology,
+        CHRONOLOGY_VERSION,
+    );
     let clock = ledger_path(REL);
     let service = |dir: &Path, parent: &str, text: &str| {
         commit_files_onto_rev(
@@ -1995,6 +2063,13 @@ fn check_parked_todo_transport(dirty_private: bool) {
     join_published_helper(writer);
     g(writer, &["switch", "-q", "-C", "helper-dev"]);
     assert_eq!(g(writer, &["show", "HEAD:docs/todo.md"]), media_edit.trim());
+    // The divergent, unstamped legacy transport copies intentionally have
+    // identical journals. A recovered checkout rejects that fixture at its
+    // input proof. Keep a real 1.25.2 writer in this historical scenario.
+    let version = ".sdh/app-versions/helper.json";
+    write(writer, version, "{\"app_version\":\"1.25.2\"}\n");
+    g(writer, &["add", "-f", version]);
+    g(writer, &["commit", "-qm", "declare historical helper writer"]);
     let newer = manual(writer, &moved, "move journal task into v0.7.0", 3);
     g(writer, &["push", "-q", "origin", "helper-dev"]);
     // The owner kept the local sync tip while only the detached result was
@@ -2142,6 +2217,77 @@ fn check_parked_todo_transport(dirty_private: bool) {
         w.sync_owner();
         assert_eq!(w.origin_refs(), live);
         assert_eq!(g(owner, &["show-ref", "--heads"]), local_tips);
+    }
+
+    // Both installations now advertise the current writer. Exercise the
+    // real maintenance transition on the already recovered legacy history.
+    let branches = ["dev", "helper-dev"];
+    let remote_todo = || branches.map(|branch| {
+        g(&fx.origin, &["rev-parse", &format!("{branch}:{REL}")])
+    });
+    let winning_todo = remote_todo();
+    g(writer, &["pull", "-q", "--ff-only", "origin", "helper-dev"]);
+    write(writer, version, "{\"app_version\":\"1.25.3\"}\n");
+    g(writer, &["add", "-f", version]);
+    g(writer, &["commit", "-qm", "upgrade the historical helper"]);
+    g(writer, &["push", "-q", "origin", "helper-dev"]);
+    let git = gb();
+    let chronology = || {
+        parse_protocol(fx.remote_file("dev", PROTOCOL_PATH).unwrap().as_bytes())
+            .unwrap()
+            .chronology
+    };
+    for _ in 0..4 {
+        fixture_maintain_at_version(&fx.main_db, &git, fx.main_repo, "1.25.3");
+        fixture_maintain_at_version(&fx.helper_db, &git, fx.helper_repo, "1.25.3");
+        if chronology() == COMPACT_CHRONOLOGY_VERSION
+            && maintenance_status(&fx.helper_db, fx.helper_repo).state == "verified"
+        {
+            break;
+        }
+    }
+    let owner_status = maintenance_status(&fx.main_db, fx.main_repo);
+    let helper_status = maintenance_status(&fx.helper_db, fx.helper_repo);
+    let marker = fx.remote_file("dev", PROTOCOL_PATH).unwrap();
+    assert_eq!(
+        chronology(),
+        COMPACT_CHRONOLOGY_VERSION,
+        "owner: {owner_status:?}; helper: {helper_status:?}",
+    );
+    assert_eq!(
+        fx.remote_file("helper-dev", PROTOCOL_PATH).as_deref(),
+        Some(marker.as_str()),
+    );
+    assert_eq!(
+        remote_todo(), winning_todo,
+        "automatic upgrade changed the recovered TODO",
+    );
+    assert_eq!(
+        g(writer, &["rev-parse", &format!("HEAD:{REL}")]),
+        winning_todo[1],
+    );
+    let _version = fixture_writer_version_guard("1.25.3");
+    let settled_upgrade = w.origin_refs();
+    let owner_pass = w.sync_owner();
+    let helper_pass = w.sync_helper();
+    eprintln!(
+        "after upgrading parked TODO history: owner {owner_status:?} {:?}; helper {helper_status:?} {:?}",
+        owner_pass.errors, helper_pass.errors,
+    );
+    assert_eq!(w.origin_refs(), settled_upgrade);
+    assert_eq!(remote_todo(), winning_todo);
+    if let Some(private) = private {
+        assert_eq!(g(owner, &["rev-parse", "HEAD"]), private);
+        assert_eq!(g(owner, &["show", ":private.rs"]), "staged local WIP");
+        assert_eq!(
+            fs::read_to_string(owner.join("private.rs")).unwrap(),
+            "unstaged local WIP\n",
+        );
+    } else {
+        assert_eq!(
+            g(owner, &["rev-parse", &format!("HEAD:{REL}")]),
+            winning_todo[0],
+        );
     }
 }
 
@@ -2317,12 +2463,56 @@ impl World {
         self.sync_owner();
     }
 
+    fn request_join(&self) {
+        // A current installation publishes only its request on the owner
+        // ref. The pre-chronology scenarios keep their legacy writer.
+        let _writer = self.auto_activate.then(|| fixture_writer_version_guard(env!("CARGO_PKG_VERSION")));
+        self.sync_helper();
+    }
+
+    fn approve_helper(&self) -> ss::ApproveJoinResult {
+        let fx = &self.fx;
+        let git = gb();
+        if !self.auto_activate {
+            return approve_join_request(&fx.main_db, Some(&git), fx.main_repo, "helper").unwrap();
+        }
+        let owner = || maintain_chronology(&fx.main_db, &git, fx.main_repo);
+        owner();
+        let approval = fixture_queue_chronology_approval(
+            &fx.main_db,
+            Some(&git),
+            &fx.main_db.get_repository(fx.main_repo).unwrap(),
+            &fx.main_dir,
+            "owner",
+            "helper",
+        )
+        .unwrap();
+        // Maintenance publishes the approval and creates the helper's ref
+        // atomically, then observes the enrollment on its following pass.
+        owner();
+        owner();
+        assert!(
+            ss::read_shared_import(&fx.main_db, fx.main_repo).chronology_approvals.is_empty(),
+            "{:?}", maintenance_status(&fx.main_db, fx.main_repo)
+        );
+        // Each installation's worker observes the new roster, publishes its
+        // writer version and adopts the verified ref into its own checkout.
+        maintain_chronology(&fx.helper_db, &git, fx.helper_repo);
+        owner();
+        maintain_chronology(&fx.helper_db, &git, fx.helper_repo);
+        approval
+    }
+
     /// The helper joined and the owner approved, through real syncs of both.
     fn join(&self) {
         self.owner_shares();
-        self.sync_helper(); // probes the remote: pending, the request goes to dev
+        self.join_shared();
+    }
+
+    fn join_shared(&self) {
+        self.request_join();
         self.sync_owner(); // the request arrives
-        approve_join_request(&self.fx.main_db, Some(&gb()), self.fx.main_repo, "helper").unwrap();
+        self.approve_helper();
         self.sync_owner(); // approval committed and pushed, helper-dev plumbed
         self.sync_helper(); // contributor now, publishes its own branch
         self.sync_owner(); // the structure is plumbed into the helper's branch
@@ -2620,13 +2810,16 @@ fn v1_owner_enables_shared_mode_and_the_sync_publishes_the_structure() {
         .unwrap()
         .success());
     assert!(g(&fx.main_dir, &["config", "--local", "merge.sdh.driver"]).contains("--merge-driver"));
-    // Local and remote dev agree; a second sync has nothing left to do.
+    // Local and remote dev agree at activation. The settled recovered
+    // chronology must then leave the branch unchanged on another sync.
     assert_eq!(
         g(&fx.main_dir, &["rev-parse", "dev"]),
         fx.remote_rev("dev").unwrap()
     );
+    let recovered = settle_fixture_history_recovery(&w);
     let again = w.sync_owner();
     assert!(again.committed.is_empty(), "{:?}", again.committed);
+    assert_eq!(fx.remote_rev("dev").as_deref(), Some(recovered.as_str()));
     assert_eq!(w.fx.main_status(), None);
     w.check_origin();
 }
@@ -2654,7 +2847,7 @@ fn v2_helper_joins_the_owner_approves_and_the_helper_becomes_a_contributor() {
         before.project_id.is_none(),
         "the repo starts outside any project"
     );
-    w.sync_helper();
+    w.request_join();
     assert_eq!(fx.helper_status().as_deref(), Some("pending_approval"));
     assert_eq!(
         shared_role(&fx.helper_db, fx.helper_repo).as_deref(),
@@ -2677,7 +2870,7 @@ fn v2_helper_joins_the_owner_approves_and_the_helper_becomes_a_contributor() {
     assert_eq!(reqs[0].login, "helper");
     assert_eq!(reqs[0].branch, "helper-dev");
 
-    let approved = approve_join_request(&fx.main_db, Some(&gb()), fx.main_repo, "helper").unwrap();
+    let approved = w.approve_helper();
     assert_eq!(approved.structure.participants.len(), 1);
     w.sync_owner(); // approval committed and pushed
     w.sync_helper(); // contributor now, publishes its own branch
@@ -2734,13 +2927,13 @@ fn v2_a_stale_worktree_structure_does_not_keep_the_helper_pending() {
         .set_autocommit_branch(fx.helper_repo, Some("helper-dev"))
         .unwrap();
 
-    w.sync_helper();
+    w.request_join();
     assert_eq!(
         shared_role(&fx.helper_db, fx.helper_repo).as_deref(),
         Some("pending")
     );
     w.sync_owner();
-    approve_join_request(&fx.main_db, Some(&gb()), fx.main_repo, "helper").unwrap();
+    w.approve_helper();
     w.sync_owner(); // approval committed and pushed
     w.sync_helper();
     assert_eq!(
@@ -3476,9 +3669,9 @@ fn guard_nothing_ever_writes_master_or_main_or_forces_the_remote() {
 fn bug1_a_contributors_rendered_skills_do_not_block_the_fast_forward() {
     let w = World::new();
     w.owner_shares();
-    w.sync_helper();
+    w.request_join();
     w.sync_owner();
-    approve_join_request(&w.fx.main_db, Some(&gb()), w.fx.main_repo, "helper").unwrap();
+    w.approve_helper();
     w.sync_owner();
     w.sync_helper(); // contributor: renders no rule copies, pushes its branch
     w.sync_owner(); // plumbs the owner's files (with the skills) into it
@@ -3819,7 +4012,7 @@ fn t000243_specs_are_shared_end_to_end_while_the_flag_is_on() {
         "<html><body>mock</body></html>\n",
     );
     w.owner_shares();
-    w.join();
+    w.join_shared();
     w.settle();
 
     // The managed .gitignore of both installs stopped ignoring the shared
@@ -3904,7 +4097,7 @@ fn t000243_off_before_the_first_commit_keeps_specs_local_on_both_installs() {
         no_specs_on(fx, rev);
     }
 
-    w.join();
+    w.join_shared();
     // After the helper's join and the approval: still nothing, on either side.
     for rev in ["dev", "helper-dev"] {
         no_specs_on(fx, rev);
@@ -4000,7 +4193,7 @@ fn t000243_a_role_less_shared_repo_publishes_its_off_policy() {
         no_specs_on(fx, rev);
     }
 
-    w.join();
+    w.join_shared();
     // The helper's effective policy is the entry's OFF, not the missing-entry
     // default: nothing under the folder on any branch, never tracked, and the
     // managed render keeps ignoring it on BOTH installs.
