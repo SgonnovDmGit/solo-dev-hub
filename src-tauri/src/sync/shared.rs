@@ -1315,7 +1315,7 @@ fn rebind_parked_primaries(
                 if let Some(old) = existing.get(key).filter(|old| {
                     old.src.starts_with(writer_prefix)
                         && entry.src.starts_with(writer_prefix)
-                        && (old.t, &old.h, old.del) == (entry.t, &entry.h, entry.del)
+                        && old.same_decision(entry)
                 }) {
                     entry.clone_from(old);
                 }
@@ -2581,6 +2581,15 @@ fn driver_recovered_origin(
     root: &Path,
     inputs: &[&str],
 ) -> Result<Option<(String, ProjectStructure, edit_history::ActivationOrigin)>, String> {
+    driver_origin(git, root, inputs, RECOVERED_CHRONOLOGY_VERSION)
+}
+
+fn driver_origin(
+    git: &GitBinary,
+    root: &Path,
+    inputs: &[&str],
+    minimum: u32,
+) -> Result<Option<(String, ProjectStructure, edit_history::ActivationOrigin)>, String> {
     let authority = git_sync::config_get(git, root, DRIVER_AUTHORITY_KEY)?;
     if let Some((login, branch)) =
         authority
@@ -2591,7 +2600,9 @@ fn driver_recovered_origin(
             })
     {
         if let Some(tip) = git_sync::rev_parse(git, root, &remote_ref(branch))? {
-            if let Some(marker) = recovered_marker(git, root, &tip)? {
+            if let Some((marker, _)) =
+                protocol_at(git, root, &tip)?.filter(|(_, protocol)| protocol.chronology >= minimum)
+            {
                 let bytes = git_sync::show_file_capped(
                     git,
                     root,

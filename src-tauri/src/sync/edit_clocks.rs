@@ -348,6 +348,10 @@ pub(super) fn read_for_layout(
 }
 
 impl ClockEntry {
+    pub(super) fn same_decision(&self, other: &Self) -> bool {
+        self.t == other.t && self.h == other.h && self.del == other.del
+    }
+
     /// True when the stamp lies beyond the trustable future — a wrong-clock
     /// machine wrote it. A quarantined entry never decides resolution: the
     /// key may not be changed and the stamp itself is never rewritten.

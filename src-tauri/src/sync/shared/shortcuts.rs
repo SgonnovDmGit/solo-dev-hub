@@ -97,8 +97,9 @@ pub(super) fn plan(
     paths: &[String],
 ) -> Result<Shortcuts, String> {
     let mut compact = false;
-    if let Some((marker, structure, origin)) = driver_recovered_origin(git, root, &[local, remote])?
-    {
+    let recovered = driver_recovered_origin(git, root, &[local, remote])?;
+    let legacy = recovered.is_none();
+    if let Some((marker, structure, origin)) = recovered {
         let mut scope = plumb_pathspec(Role::Contributor, "", paths.iter().any(|p| p == SPECS_DIR));
         scope.retain(|p| !p.starts_with(".sdh/"));
         verify_recovered_input(
@@ -156,7 +157,71 @@ pub(super) fn plan(
         base == Some(local),
         active,
         compact,
+        legacy.then_some((local, remote)),
     )
+}
+
+/// A checked detached writer may use a different parent from its local
+/// primary. Git's ledger driver only sees the tuples and would choose a
+/// binding lexically. Install the published binding only after checking
+/// its introduction on the enrolled histories.
+fn proved_legacy_aliases(
+    git: &GitBinary,
+    root: &Path,
+    (local, remote): (&str, &str),
+    left: &ClockLedger,
+    right: &ClockLedger,
+) -> Result<bool, String> {
+    if left.format != right.format || !left.entries.keys().eq(right.entries.keys()) {
+        return Ok(false);
+    }
+    let mut aliases = Vec::new();
+    for (field, published) in &right.entries {
+        let old = &left.entries[field];
+        if old != published {
+            if !old.same_decision(published)
+                || !old.src.starts_with("w:")
+                || !published.src.starts_with("w:")
+            {
+                return Ok(false);
+            }
+            aliases.push((field, published));
+        }
+    }
+    if aliases.is_empty()
+        || !protocol_at(git, root, remote)?
+            .is_some_and(|(_, p)| p.chronology == edit_clocks::CHRONOLOGY_VERSION)
+    {
+        return Ok(false);
+    }
+    let Some((marker, structure, origin)) =
+        driver_origin(git, root, &[local, remote], edit_clocks::CHRONOLOGY_VERSION)?
+    else {
+        return Ok(false);
+    };
+    if protocol_blob(git, root, remote)?.as_deref() != Some(&marker)
+        || protocol_blob(git, root, local)?.as_deref() != Some(&marker)
+    {
+        return Ok(false);
+    }
+    let tips = recovered_proof_heads(git, root, &structure)?
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    if !tips.contains(remote) {
+        return Ok(false);
+    }
+    let proved = edit_history::published_writer_bindings(
+        git,
+        root,
+        remote,
+        tips,
+        enrolled_editors(&structure),
+        &origin,
+        &right.file,
+    )?;
+    Ok(aliases
+        .into_iter()
+        .all(|(field, entry)| proved.get(field) == Some(entry)))
 }
 
 fn plan_trees(
@@ -169,6 +234,7 @@ fn plan_trees(
     ff: bool,
     active: (bool, bool),
     compact: bool,
+    legacy_revisions: Option<(&str, &str)>,
 ) -> Result<Shortcuts, String> {
     let mut plan = Shortcuts::default();
     for p in ours.keys().chain(theirs.keys()).collect::<BTreeSet<_>>() {
@@ -253,12 +319,30 @@ fn plan_trees(
             });
             continue;
         }
+        let is_ledger = p.starts_with(".sdh/edit-clocks/");
+        if let Some(revisions) = legacy_revisions.filter(|_| {
+            is_ledger && !ff && active == (true, true) && o.is_some() && t.is_some() && o != t
+        }) {
+            if let (Some(left), Some(right)) =
+                (read_ledger(git, root, o, p)?, read_ledger(git, root, t, p)?)
+            {
+                if left.file == right.file
+                    && ours.get(&left.file) == theirs.get(&right.file)
+                    && proved_legacy_aliases(git, root, revisions, &left, &right)?
+                {
+                    plan.corrections.push(FileChange {
+                        rel_path: p.into(),
+                        content: content(t),
+                    });
+                    continue;
+                }
+            }
+        }
         if o == t || both_changed {
             continue;
         }
         let take_remote = o == b;
         let picked = if take_remote { t } else { o };
-        let is_ledger = p.starts_with(".sdh/edit-clocks/");
         let desired = if is_ledger {
             // A one-sided ledger replacement also bypasses its union driver.
             let (left, right) = (read_ledger(git, root, o, p)?, read_ledger(git, root, t, p)?);

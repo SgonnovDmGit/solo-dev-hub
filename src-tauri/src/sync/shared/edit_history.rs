@@ -230,11 +230,9 @@ impl RecoveredPath {
             // exactly the same writer decision. Prefer the introduction
             // proved in enrolled history over a copied binding for that edit.
             if event.entry.src.starts_with("w:")
-                && result.get(key).is_some_and(|old| {
-                    old.src.starts_with("w:")
-                        && (old.t, &old.h, old.del)
-                            == (event.entry.t, &event.entry.h, event.entry.del)
-                })
+                && result
+                    .get(key)
+                    .is_some_and(|old| old.src.starts_with("w:") && old.same_decision(&event.entry))
             {
                 result.entries.insert(key.clone(), event.entry.clone());
             } else {
@@ -1528,6 +1526,84 @@ pub(super) fn compact_changes(
     .require_complete()
 }
 
+fn advance_replay<'a>(
+    git: &GitBinary,
+    root: &Path,
+    state: &'a mut Option<(ReplayKey, Replay)>,
+    key: ReplayKey,
+    single_batch: bool,
+) -> Result<&'a (ReplayKey, Replay), String> {
+    match state.as_mut() {
+        Some((cached, replay))
+            if cached.scope == key.scope
+                && cached.enrolled == key.enrolled
+                && cached.transition == key.transition
+                && cached.marker == key.marker
+                && cached.compact == key.compact
+                && cached.independent == key.independent =>
+        {
+            if cached.tips != key.tips {
+                replay.policy = writer_policy(git, root, &key)?;
+                replay.repin(git, root, &key.tips)?;
+                cached.tips = key.tips;
+            }
+        }
+        _ => {
+            let mut replay = Replay::new(git, root, &key.tips, key.scope.clone())?;
+            replay.policy = writer_policy(git, root, &key)?;
+            *state = Some((key, replay));
+        }
+    }
+    let (key, replay) = state.as_mut().expect("replay initialized");
+    loop {
+        match replay.advance(git, root, |login| {
+            key.enrolled.contains(&login.to_ascii_lowercase())
+        }) {
+            Ok(done) if done || single_batch => break,
+            Ok(_) => {}
+            Err(error) => {
+                // Earlier windows of this chunk may already have contributed evidence.
+                *state = None;
+                return Err(error);
+            }
+        }
+    }
+    Ok(state.as_ref().expect("replay initialized"))
+}
+
+/// Read author events only from the pinned enrolled histories. A journal
+/// carried on a tip, including a guessed writer binding, supplies no event.
+pub(super) fn published_writer_bindings(
+    git: &GitBinary,
+    root: &Path,
+    tip: &str,
+    tips: BTreeSet<String>,
+    enrolled: BTreeSet<String>,
+    origin: &ActivationOrigin,
+    path: &str,
+) -> Result<ClockLedger, String> {
+    let scope = vec![path.to_owned()];
+    let cache = replay_cache(root, Some((tip, &scope, tips.len() == 1)));
+    let mut state = cache.lock().unwrap();
+    let key = ReplayKey {
+        tips,
+        scope,
+        enrolled,
+        transition: origin.transition.clone(),
+        marker: Some(origin.marker.clone()),
+        compact: origin.compact.clone(),
+        independent: origin.independent(),
+    };
+    let (_, replay) = advance_replay(git, root, &mut state, key, true)?;
+    let mut bindings = ClockLedger::new(path);
+    if let Some(evidence) = replay.complete()?.get(path) {
+        for (field, event) in &evidence.as_ref().map_err(Clone::clone)?.winners {
+            bindings.stamp(field, event.entry.clone());
+        }
+    }
+    Ok(bindings)
+}
+
 fn recovery_plan(
     git: &GitBinary,
     root: &Path,
@@ -1559,41 +1635,7 @@ fn recovery_plan(
         independent: (compact_output && activation.is_none())
             || activation.is_some_and(ActivationOrigin::independent),
     };
-    match state.as_mut() {
-        Some((cached, replay))
-            if cached.scope == key.scope
-                && cached.enrolled == key.enrolled
-                && cached.transition == key.transition
-                && cached.marker == key.marker
-                && cached.compact == key.compact
-                && cached.independent == key.independent =>
-        {
-            if cached.tips != key.tips {
-                replay.policy = writer_policy(git, root, &key)?;
-                replay.repin(git, root, &key.tips)?;
-                cached.tips = key.tips;
-            }
-        }
-        _ => {
-            let mut replay = Replay::new(git, root, &key.tips, key.scope.clone())?;
-            replay.policy = writer_policy(git, root, &key)?;
-            *state = Some((key, replay));
-        }
-    }
-    let (key, replay) = state.as_mut().expect("replay initialized");
-    loop {
-        match replay.advance(git, root, |login| {
-            key.enrolled.contains(&login.to_ascii_lowercase())
-        }) {
-            Ok(done) if done || write_objects => break,
-            Ok(_) => {}
-            Err(error) => {
-                // Earlier windows of this chunk may already have contributed evidence.
-                *state = None;
-                return Err(error);
-            }
-        }
-    }
+    let (key, replay) = advance_replay(git, root, &mut state, key, write_objects)?;
     let paths = replay.complete()?;
     let task_closures = replay.apply_task_closures(git, root)?;
     let resolved = |path: &str| -> Result<&RecoveredPath, String> {
@@ -3475,6 +3517,45 @@ mod tests {
             .changes
             .iter()
             .all(|change| change.rel_path != Path::new(path)));
+
+        // A lexically larger local binding must not displace a published
+        // introduction when Git joins two otherwise identical decisions.
+        let alias = |parent: &str, binding: &str| {
+            let mut changes = detached_changes.clone();
+            let mut ledger = detached_clock.clone();
+            for entry in ledger.entries.values_mut().filter(|e| e.src == old_binding) {
+                entry.src = binding.into();
+            }
+            changes[1].content = Some(FileContent::Bytes(ledger.serialize().unwrap().into_bytes()));
+            service_commit(parent, &changes, "chore(sdh-sync): sync shared files")
+        };
+        let local_copy = alias(&parked_parent, "w:ffffffffffffffff");
+        let public_binding = shared::stamp_src_marker(&activated, path);
+        let public_primary = alias(&activated, &public_binding);
+        let unproved_copy = alias(&activated, "w:eeeeeeeeeeeeeeee");
+        git_sync::config_set(&git, root, shared::DRIVER_AUTHORITY_KEY, "Owner dev").unwrap();
+        let corrections = |tip: &str| {
+            g(root, &["update-ref", "refs/remotes/origin/dev", tip]);
+            shared::shortcuts::plan(
+                &git,
+                root,
+                &local_copy,
+                tip,
+                Some(&activated),
+                &[path.into(), clock.clone()],
+            )
+            .unwrap()
+            .corrections
+        };
+        assert!(corrections(&unproved_copy)
+            .iter()
+            .all(|change| change.rel_path != Path::new(&clock)));
+        let proven_blob = g(root, &["rev-parse", &format!("{public_primary}:{clock}")]);
+        assert!(corrections(&public_primary).iter().any(|change| {
+            change.rel_path == Path::new(&clock)
+                && matches!(&change.content, Some(FileContent::Blob { sha, .. }) if *sha == proven_blob)
+        }));
+        g(root, &["update-ref", "refs/remotes/origin/dev", &activated]);
 
         // Begin active v2 with a stale canonical document. Exercise actual
         // checked repair publication (the same path ordinary owner sync calls).
