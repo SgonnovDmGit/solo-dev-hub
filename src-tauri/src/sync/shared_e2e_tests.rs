@@ -3662,6 +3662,7 @@ fn v7_unpushed_code_and_a_helpers_push_auto_merge_by_id() {
     let w = World::new();
     let fx = &w.fx;
     w.participants();
+    let _production_writer = fixture_writer_version_guard(env!("CARGO_PKG_VERSION"));
     let marker = fx.remote_file("dev", ".sdh/protocol.json").unwrap();
     assert_eq!(
         parse_protocol(marker.as_bytes()).unwrap().chronology,

@@ -1487,6 +1487,7 @@ pub(super) fn local_clock_repair(
         origin.transition.is_some() || origin.independent(),
         false,
         false,
+        None,
     )?
     .require_complete()?;
     if changes.iter().any(|change| {
