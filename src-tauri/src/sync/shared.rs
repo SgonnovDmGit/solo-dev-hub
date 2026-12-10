@@ -7088,7 +7088,12 @@ fn repair_published_history(
             }
         }
     });
-    let local_writer = || candidates.as_ref().map(Option::as_ref).map_err(Clone::clone);
+    let local_writer = || {
+        candidates
+            .as_ref()
+            .map(Option::as_ref)
+            .map_err(Clone::clone)
+    };
     let mut holds = BTreeSet::new();
     for (branch, tip) in &pinned {
         let branch_marker = protocol_blob(git, root, tip)?;
@@ -7335,20 +7340,42 @@ fn after_fetch(db: &AppDb, git: &GitBinary, pass: &mut RepoPass, gen0: u64) {
                     if remote_oid.is_none() {
                         continue;
                     }
-                    let ff = ff_current(
-                        git,
-                        &pass.root,
-                        &remote,
-                        &pathspec,
-                        role,
-                        &pass.login,
-                        b,
-                        pass.driver_ready,
-                        merge_only,
-                        pass.activation_residue
+                    let merge = || {
+                        ff_current(
+                            git,
+                            &pass.root,
+                            &remote,
+                            &pathspec,
+                            role,
+                            &pass.login,
+                            b,
+                            pass.driver_ready,
+                            merge_only,
+                            pass.activation_residue
+                                .as_ref()
+                                .filter(|r| r.in_checkout(&pass.root)),
+                        )
+                    };
+                    let mut ff = merge();
+                    if !merge_only
+                        && pass.activation_residue.is_none()
+                        && ff
                             .as_ref()
-                            .filter(|r| r.in_checkout(&pass.root)),
-                    );
+                            .is_err_and(|error| error.contains("snapshot needs edit-clock repair"))
+                    {
+                        ff = match repair_checkout_clocks(
+                            git,
+                            &pass.root,
+                            b,
+                            &remote,
+                            &pathspec,
+                            &pass.login,
+                        ) {
+                            Ok(true) => merge(),
+                            Ok(false) => ff,
+                            Err(error) => Err(error),
+                        };
+                    }
                     // Every `Ok` reached the stale gate — `Clean` included:
                     // it means the remote is behind ours or carried nothing
                     // stale. Only a git-level `Err` leaves the gate
@@ -8959,6 +8986,73 @@ fn verify_merge_inputs(
     Ok(())
 }
 
+fn repair_checkout_clocks(
+    git: &GitBinary,
+    root: &Path,
+    branch: &str,
+    upstream: &str,
+    pathspec: &[String],
+    login: &str,
+) -> Result<bool, String> {
+    if shared_paths_dirty(git, root, pathspec)?
+        || !foreign_staged_paths(git, root, pathspec)?.is_empty()
+    {
+        return Ok(false);
+    }
+    let local = git_sync::rev_parse(git, root, "HEAD")?.ok_or("no local tip")?;
+    let incoming = git_sync::rev_parse(git, root, upstream)?.ok_or("no upstream tip")?;
+    if git_sync::is_ancestor(git, root, &local, &incoming)? {
+        return Ok(false);
+    }
+    let Some((marker, structure, origin)) =
+        driver_recovered_origin(git, root, &[&local, &incoming])?
+    else {
+        return Ok(false);
+    };
+    if !origin.compact() {
+        return Ok(false);
+    }
+    let mut scope = plumb_pathspec(
+        Role::Contributor,
+        "",
+        pathspec.iter().any(|p| p == SPECS_DIR),
+    );
+    scope.retain(|p| !p.starts_with(".sdh/"));
+    verify_recovered_input(
+        git,
+        root,
+        &incoming,
+        &marker,
+        scope.clone(),
+        &structure,
+        &origin,
+    )?;
+    let changes = edit_history::local_clock_repair(
+        git,
+        root,
+        &local,
+        scope.clone(),
+        enrolled_editors(&structure),
+        &origin,
+    )?;
+    let (_, body) = commit_message(login);
+    let Some(repaired) = git_sync::commit_files_onto_rev(
+        git,
+        root,
+        &local,
+        &changes,
+        &format!("{HISTORY_REPAIR_SUBJECT}\n\n{body}"),
+        SDH_COMMIT_NAME,
+        SDH_COMMIT_EMAIL,
+    )?
+    else {
+        return Ok(false);
+    };
+    verify_recovered_input(git, root, &repaired, &marker, scope, &structure, &origin)?;
+    verify_merge_inputs(git, root, branch, &local, upstream, &incoming)?;
+    git_sync::transport::install_current(git, root, branch, &local, &repaired)
+}
+
 fn merge_checked(
     git: &GitBinary,
     root: &Path,
@@ -10443,6 +10537,7 @@ fn push_recipients(
                     migrate_clocks,
                     &mut clock_diags,
                     None,
+                    false,
                 ) {
                     Ok(Some(sha)) => onto_remote.push((b.clone(), sha)),
                     Ok(None)
@@ -10550,6 +10645,11 @@ fn push_recipients(
                         }
                         _ => None,
                     },
+                    is_current
+                        && pass
+                            .own_branch
+                            .as_deref()
+                            .is_some_and(|own| same_branch(own, &b)),
                 ) {
                     Ok(Some(sha)) => onto_remote.push((b.clone(), sha)),
                     Ok(None) if pass.owner_protocol.is_some() => {
@@ -10855,7 +10955,103 @@ fn shared_commit_on_tip(
         false,
         clock_diags,
         None,
+        false,
     )
+}
+
+/// A checked detached delivery cannot carry a manual stamp whose author
+/// commit contains private paths. Rebind the exact selected delta to this
+/// authorized writer's published parent, retaining the original edit time.
+fn rebind_detached_manual_edits(
+    git: &GitBinary,
+    root: &Path,
+    local: &str,
+    remote: &str,
+    published: &[String],
+    changes: &mut [FileChange],
+) -> Result<bool, String> {
+    use crate::sync::edit_clocks::{ClockLedger, CLOCKS_DIR};
+    let paths = changes
+        .iter()
+        .filter_map(|change| change.rel_path.to_str())
+        .filter(|path| !path.starts_with(".sdh/"))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let manual = edit_history::unpublished_manual_edits(git, root, local, published, &paths)?;
+    let mut rebound_any = false;
+    for i in 0..changes.len() {
+        let Some(clock) = changes[i].rel_path.to_str() else {
+            continue;
+        };
+        if !Path::new(clock).starts_with(CLOCKS_DIR) {
+            continue;
+        }
+        let Some(FileContent::Bytes(bytes)) = &changes[i].content else {
+            continue;
+        };
+        let mut planned = ClockLedger::parse_at(bytes, clock)?;
+        if !planned
+            .entries
+            .values()
+            .any(|entry| edit_history::is_recovered_entry(entry))
+        {
+            continue;
+        }
+        let rel = &planned.file;
+        let Some(edits) = manual.get(rel) else {
+            continue;
+        };
+        let Some(doc) = changes
+            .iter()
+            .find(|change| change.rel_path == Path::new(rel))
+        else {
+            continue;
+        };
+        let Some(source) = committed_ledger(git, root, local, rel, false)? else {
+            continue;
+        };
+        let known = published
+            .iter()
+            .map(|tip| committed_ledger(git, root, tip, rel, false))
+            .collect::<Result<Vec<_>, _>>()?;
+        let before = git_sync::show_file(git, root, remote, rel)?;
+        let after = match &doc.content {
+            Some(FileContent::Bytes(bytes)) => Some(bytes.clone()),
+            Some(FileContent::Blob { sha, .. }) => Some(cat_blob(git, root, sha)?),
+            None => None,
+        };
+        let delta = crate::sync::clock_stamp::committed_edit_delta(
+            rel,
+            before.as_deref(),
+            after.as_deref(),
+            (b"", b""),
+            0,
+        )?;
+        let mut binding = stamp_src_marker(remote, rel);
+        binding.insert(1, '2');
+        let mut rebound = false;
+        for (key, entry) in &mut planned.entries {
+            if entry.src.starts_with("m:")
+                && source.get(key) == Some(entry)
+                && edits.iter().any(|edit| edit.get(key) == Some(entry))
+                && !known
+                    .iter()
+                    .flatten()
+                    .any(|ledger| ledger.get(key) == Some(entry))
+                && delta.get(key).is_some_and(|edit| {
+                    (edit.h.as_str(), edit.del) == (entry.h.as_str(), entry.del)
+                })
+            {
+                entry.src.clone_from(&binding);
+                rebound = true;
+            }
+        }
+        if rebound {
+            changes[i].content = Some(FileContent::Bytes(planned.serialize()?.into_bytes()));
+            rebound_any = true;
+        }
+    }
+    Ok(rebound_any)
 }
 
 fn shared_commit_on_tip_with_layout(
@@ -10870,6 +11066,7 @@ fn shared_commit_on_tip_with_layout(
     migrate_clocks: bool,
     clock_diags: &mut Vec<String>,
     parked: Option<(&ParkedJoin, &ProjectStructure)>,
+    detached_own_branch: bool,
 ) -> Result<Option<String>, String> {
     let l = ls_tree_with_modes(git, root, local, pathspec)?;
     let r = ls_tree(git, root, remote, pathspec)?;
@@ -10905,12 +11102,12 @@ fn shared_commit_on_tip_with_layout(
     if changes.is_empty() {
         return Ok(None);
     }
-    let origin = if parked.is_some() {
+    let origin = if parked.is_some() || detached_own_branch {
         driver_recovered_origin(git, root, &[local, remote])?
     } else {
         None
     };
-    let proofs = if let Some((parked, enrolled)) = parked {
+    let mut proofs = if let Some((parked, enrolled)) = parked {
         let epoch = match &origin {
             Some((marker, structure, _)) => Some((marker.clone(), structure, true)),
             None => protocol_at(git, root, remote)?
@@ -10937,6 +11134,30 @@ fn shared_commit_on_tip_with_layout(
     } else {
         Vec::new()
     };
+    let mut verify_detached = parked.is_some();
+    if let Some((marker, structure, activation)) = &origin {
+        if detached_own_branch && activation.compact() {
+            if proofs.is_empty() {
+                proofs = recovered_proof_heads(git, root, structure)?;
+            }
+            if !proofs.iter().any(|tip| tip == remote) {
+                return Err("detached manual edits need a pinned enrolled destination".into());
+            }
+            if rebind_detached_manual_edits(git, root, local, remote, &proofs, &mut changes)? {
+                verify_recovered_input_with_proofs(
+                    git,
+                    root,
+                    local,
+                    marker,
+                    pathspec.to_vec(),
+                    structure,
+                    activation,
+                    &proofs,
+                )?;
+                verify_detached = true;
+            }
+        }
+    }
     let (subject, body) = commit_message(login);
     let commit = git_sync::commit_files_onto_rev(
         git,
@@ -10947,7 +11168,8 @@ fn shared_commit_on_tip_with_layout(
         SDH_COMMIT_NAME,
         SDH_COMMIT_EMAIL,
     )?;
-    if let (Some(sha), Some((marker, structure, origin))) = (&commit, origin) {
+    if let (true, Some(sha), Some((marker, structure, origin))) = (verify_detached, &commit, origin)
+    {
         // Do not publish a result whose proof was only reachable from the
         // parked branch. A hold leaves the original commit and checkout intact.
         verify_recovered_input_with_proofs(
@@ -15996,6 +16218,7 @@ mod tests {
                 true,
                 &mut vec![],
                 Some((&parked, pass.structure.as_ref().unwrap())),
+                false,
             )
             .unwrap_or_else(|error| panic!("{stage}: {error}"))
         };
@@ -18289,7 +18512,11 @@ mod tests {
         fx.sync_helper();
         g(&fx.main_dir, &["fetch", "--quiet", "origin"]);
         assert_eq!(g(&fx.main_dir, &["branch", "--show-current"]), "dev");
-        assert!(g(&fx.main_dir, &["status", "--porcelain", "--untracked-files=no"]).is_empty());
+        assert!(g(
+            &fx.main_dir,
+            &["status", "--porcelain", "--untracked-files=no"]
+        )
+        .is_empty());
         let requested_tip = g(&fx.main_dir, &["rev-parse", "origin/dev"]);
         assert_ne!(g(&fx.main_dir, &["rev-parse", "HEAD"]), requested_tip);
         let path = ".sdh/requests/helper.json";
@@ -18301,8 +18528,8 @@ mod tests {
         assert_eq!(pending[0].login, "helper");
         assert_eq!(pending[0].branch, "helper-dev");
 
-        let approval = approve_join_request(&fx.main_db, Some(&gb()), fx.main_repo, "helper")
-            .unwrap();
+        let approval =
+            approve_join_request(&fx.main_db, Some(&gb()), fx.main_repo, "helper").unwrap();
         assert!(approval.published, "{:?}", approval.note);
         assert!(fx.remote_file("dev", path).is_none());
         assert!(requests().is_empty());
@@ -20187,6 +20414,7 @@ mod tests {
                 migrate,
                 diags,
                 None,
+                false,
             )
             .unwrap()
         };

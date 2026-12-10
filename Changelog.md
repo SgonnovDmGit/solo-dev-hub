@@ -22,6 +22,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 - Shared sync preserves verified paragraph and section deletions, including a single occurrence of a duplicate heading, without discarding a later explicit re-add (T-000293, T-000296).
 - Shared sync keeps detached transport commits from replaying stale copies over newer edits. Equal journals no longer reject independently verified row edits or allow unverified changes to structure (T-000299).
 - Upgrading a shared repository preserves a verified task edit previously delivered from a diverged owner checkout. A clean checkout can adopt the updated chronology while keeping its local Git history.
+- When a local Git commit includes a shared task and private source code, sync can deliver the verified task edit with its original time while keeping the source code and commit ancestry local.
 - Closing a local shared REQ removes only copies of the sender-confirmed revision and its verified replies and markers. Independent edits survive, and shared cleanup can retry after a rejected push (T-000298).
 - The Rules header distinguishes pending proposals, automatic decisions, and reasons requiring attention from rule-text conflicts, and opens the matching proposal view (T-000297).
 

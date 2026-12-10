@@ -763,8 +763,8 @@ fn run(
                 "{branch}: checkout has an operation in progress"
             )));
         }
-        let forward = &head == target
-            || git_sync::is_ancestor(git, root, &head, target).map_err(checkout)?;
+        let forward =
+            &head == target || git_sync::is_ancestor(git, root, &head, target).map_err(checkout)?;
         let published_parent = if !forward && origin.compact() {
             published_transport_parent(git, root, &head, std::slice::from_ref(target))
                 .map_err(proof)?
@@ -786,7 +786,12 @@ fn run(
                 && git_bytes(
                     git,
                     root,
-                    &["--no-optional-locks", "status", "--porcelain", "--untracked-files=no"],
+                    &[
+                        "--no-optional-locks",
+                        "status",
+                        "--porcelain",
+                        "--untracked-files=no",
+                    ],
                     &[],
                 )
                 .map_err(checkout)?
@@ -798,11 +803,19 @@ fn run(
                 // history while adopting the new publication's tree.
                 let message = format!("{TRANSPORT_MERGE_SUBJECT}\n\nSDH-Participant: {login}");
                 let join = git_sync::transport::join_published_tree(
-                    git, root, &head, target, &message, SDH_COMMIT_NAME, SDH_COMMIT_EMAIL,
+                    git,
+                    root,
+                    &head,
+                    target,
+                    &message,
+                    SDH_COMMIT_NAME,
+                    SDH_COMMIT_EMAIL,
                 )
                 .map_err(checkout)?;
                 if pin_enrolled(git, root, &structure).map_err(network)? != pinned {
-                    return Err(network("enrolled refs moved during chronology adoption".into()));
+                    return Err(network(
+                        "enrolled refs moved during chronology adoption".into(),
+                    ));
                 }
                 join
             } else {

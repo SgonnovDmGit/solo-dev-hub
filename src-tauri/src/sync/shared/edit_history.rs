@@ -226,7 +226,20 @@ impl RecoveredPath {
                     event.commit
                 ));
             }
-            result.stamp(key, event.entry.clone());
+            // Legacy detached copies can carry a private parent binding for
+            // exactly the same writer decision. Prefer the introduction
+            // proved in enrolled history over a copied binding for that edit.
+            if event.entry.src.starts_with("w:")
+                && result.get(key).is_some_and(|old| {
+                    old.src.starts_with("w:")
+                        && (old.t, &old.h, old.del)
+                            == (event.entry.t, &event.entry.h, event.entry.del)
+                })
+            {
+                result.entries.insert(key.clone(), event.entry.clone());
+            } else {
+                result.stamp(key, event.entry.clone());
+            }
         }
         if !allow_seed_suppression {
             for (key, seed) in contradicted {
@@ -1450,6 +1463,43 @@ pub(super) fn verify_snapshot(
     Err(error)
 }
 
+/// Plan a checkout-only repair using committed history reachable from its
+/// exact tip. A detached published repair remains a separate operation.
+pub(super) fn local_clock_repair(
+    git: &GitBinary,
+    root: &Path,
+    tip: &str,
+    mut scope: Vec<String>,
+    enrolled: BTreeSet<String>,
+    origin: &ActivationOrigin,
+) -> Result<Vec<FileChange>, String> {
+    scope.push(crate::sync::edit_clocks::CLOCKS_DIR.into());
+    let changes = recovery_plan(
+        git,
+        root,
+        tip,
+        BTreeSet::from([tip.to_owned()]),
+        scope,
+        enrolled,
+        true,
+        super::unix_now(),
+        Some(origin),
+        origin.transition.is_some() || origin.independent(),
+        false,
+        false,
+    )?
+    .require_complete()?;
+    if changes.iter().any(|change| {
+        !change
+            .rel_path
+            .starts_with(crate::sync::edit_clocks::CLOCKS_DIR)
+            || change.content.is_none()
+    }) {
+        return Err("checkout history repair would change more than journal entries".into());
+    }
+    Ok(changes)
+}
+
 pub(super) fn compact_changes(
     git: &GitBinary,
     root: &Path,
@@ -2497,6 +2547,56 @@ pub(super) fn scan_first_parent(
     scan_with_lineage(git, root, &BTreeSet::from([tip.to_owned()]), paths, true)
 }
 
+/// Candidate edited values from this checkout's first-parent commits that
+/// are absent from every enrolled published history.
+pub(super) fn unpublished_manual_edits(
+    git: &GitBinary,
+    root: &Path,
+    local: &str,
+    published: &[String],
+    paths: &[String],
+) -> Result<BTreeMap<String, Vec<ClockLedger>>, String> {
+    if paths.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    if !is_oid(local) || !published.iter().all(|head| is_oid(head)) {
+        return Err("unpublished edit proof requires pinned commit IDs".into());
+    }
+    let mut args = vec![
+        "--no-replace-objects",
+        "rev-list",
+        "--first-parent",
+        local,
+        "--not",
+    ];
+    args.extend(published.iter().map(String::as_str));
+    let output = git_sync::run_ok(git, root, &args)?;
+    let unpublished: BTreeSet<_> = text(&output.stdout)?.lines().collect();
+    let mut edits = BTreeMap::<_, Vec<_>>::new();
+    for commit in scan_first_parent(git, root, local, paths)? {
+        if commit.parents.len() != 1
+            || commit.is_service_author()
+            || !unpublished.contains(commit.oid.as_str())
+        {
+            continue;
+        }
+        for path in paths {
+            let Some(change) = commit.changes.get(path) else {
+                continue;
+            };
+            let mut blobs = BTreeMap::new();
+            for value in [&change.before, &change.after].into_iter().flatten() {
+                blobs.insert(value.oid.clone(), super::cat_blob(git, root, &value.oid)?);
+            }
+            edits
+                .entry(path.clone())
+                .or_default()
+                .push(commit.edit_delta(path, &blobs)?);
+        }
+    }
+    Ok(edits)
+}
+
 fn scan_with_lineage(
     git: &GitBinary,
     root: &Path,
@@ -2966,6 +3066,50 @@ mod tests {
         let error = replay.advance(&git, root, |_| true).unwrap_err();
         assert!(error.contains("shared-history journal"), "{error}");
         assert!(error.contains(&(MAX_BYTES + 1).to_string()), "{error}");
+    }
+
+    #[test]
+    fn legacy_copy_retains_the_proved_writer_binding_when_its_decision_is_identical() {
+        let path = "docs/todo.md";
+        let field = "r:T-000013.f1";
+        let proven = ClockEntry {
+            h: value_hash(b"updated"),
+            t: 200,
+            src: "w:1111111111111111".into(),
+            del: false,
+        };
+        let mut history = RecoveredPath::default();
+        history.add(BTreeMap::from([(
+            field.into(),
+            EditEvent {
+                entry: proven.clone(),
+                commit: "published-primary".into(),
+                value_blob: None,
+            },
+        )]));
+        let mut copied = ClockLedger::new(path);
+        copied.stamp(
+            field,
+            ClockEntry {
+                src: "w:ffffffffffffffff".into(),
+                ..proven.clone()
+            },
+        );
+        let select = |ledger| {
+            history
+                .select(path, &[ledger], &BTreeMap::new(), false, 300, |_, _| {
+                    Ok(false)
+                })
+                .unwrap()
+        };
+        assert_eq!(select(copied.clone()).get(field), Some(&proven));
+        let later = ClockEntry {
+            t: 201,
+            h: value_hash(b"later"),
+            ..proven
+        };
+        copied.stamp(field, later.clone());
+        assert_eq!(select(copied).get(field), Some(&later));
     }
 
     #[test]

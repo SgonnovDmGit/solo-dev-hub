@@ -1683,7 +1683,10 @@ fn req_close_survives_a_rejected_shared_publication_and_keeps_other_lanes() {
             .zip(&after)
             .filter_map(|(before, after)| before.as_ref().zip(after.as_ref()))
             .map(|(before, after)| (
-                g(&fx.origin, &["log", "--format=%s", &format!("{before}..{after}")]),
+                g(
+                    &fx.origin,
+                    &["log", "--format=%s", &format!("{before}..{after}")]
+                ),
                 g(&fx.origin, &["diff", "--name-status", before, after]),
             ))
             .collect::<Vec<_>>(),
@@ -1917,8 +1920,8 @@ fn check_parked_todo_transport(dirty_private: bool) {
     };
     use crate::sync::autocommit::{SDH_COMMIT_EMAIL, SDH_COMMIT_NAME};
     use crate::sync::edit_clocks::{
-        ledger_path, parse_protocol, ClockLedger, CHRONOLOGY_VERSION,
-        COMPACT_CHRONOLOGY_VERSION, PROTOCOL_PATH,
+        ledger_path, parse_protocol, ClockLedger, CHRONOLOGY_VERSION, COMPACT_CHRONOLOGY_VERSION,
+        PROTOCOL_PATH,
     };
 
     const REL: &str = "docs/todo.md";
@@ -2069,7 +2072,10 @@ fn check_parked_todo_transport(dirty_private: bool) {
     let version = ".sdh/app-versions/helper.json";
     write(writer, version, "{\"app_version\":\"1.25.2\"}\n");
     g(writer, &["add", "-f", version]);
-    g(writer, &["commit", "-qm", "declare historical helper writer"]);
+    g(
+        writer,
+        &["commit", "-qm", "declare historical helper writer"],
+    );
     let newer = manual(writer, &moved, "move journal task into v0.7.0", 3);
     g(writer, &["push", "-q", "origin", "helper-dev"]);
     // The owner kept the local sync tip while only the detached result was
@@ -2211,7 +2217,8 @@ fn check_parked_todo_transport(dirty_private: bool) {
         )
         .unwrap();
         let published_ledger =
-            ClockLedger::parse_at(fx.remote_file("dev", &clock).unwrap().as_bytes(), &clock).unwrap();
+            ClockLedger::parse_at(fx.remote_file("dev", &clock).unwrap().as_bytes(), &clock)
+                .unwrap();
         assert_eq!(local_ledger.entries.len(), published_ledger.entries.len());
         let parent_source = |parent: &str| {
             let hash = crate::sync::edit_clocks::value_hash(format!("{parent}:{REL}").as_bytes());
@@ -2222,7 +2229,10 @@ fn check_parked_todo_transport(dirty_private: bool) {
         let mut rebound = false;
         for (key, local) in &local_ledger.entries {
             let published = published_ledger.get(key).unwrap();
-            assert_eq!((&published.h, published.t, published.del), (&local.h, local.t, local.del));
+            assert_eq!(
+                (&published.h, published.t, published.del),
+                (&local.h, local.t, local.del)
+            );
             if local.src == local_source {
                 assert_eq!(published.src, published_source, "{key}");
                 rebound = true;
@@ -2231,9 +2241,53 @@ fn check_parked_todo_transport(dirty_private: bool) {
             }
         }
         assert!(rebound, "the owner edit must bind to its published parent");
-        let live = w.origin_refs();
+        let delivery = w.origin_refs();
         w.sync_owner();
-        assert_eq!(w.origin_refs(), live);
+        let live = w.origin_refs();
+        assert!(delivery.keys().eq(live.keys()));
+        for (branch, after) in &live {
+            let before = &delivery[branch];
+            if before == after {
+                continue;
+            }
+            assert!(matches!(
+                branch.as_str(),
+                "refs/heads/dev" | "refs/heads/helper-dev"
+            ));
+            assert_eq!(
+                g(&fx.origin, &["show", "-s", "--format=%P", after]),
+                *before
+            );
+            assert_eq!(
+                g(&fx.origin, &["show", "-s", "--format=%s", after]),
+                "fix(sdh-sync): recover shared edit chronology"
+            );
+            assert_eq!(
+                g(&fx.origin, &["diff", "--name-only", before, after]),
+                clock
+            );
+            let journal = |tip: &str| {
+                ClockLedger::parse_at(
+                    g(&fx.origin, &["show", &format!("{tip}:{clock}")]).as_bytes(),
+                    &clock,
+                )
+                .unwrap()
+            };
+            let old = journal(before);
+            let new = journal(after);
+            assert_eq!(new.entries, published_ledger.entries);
+            assert_eq!(old.entries.len(), new.entries.len());
+            for (field, entry) in old.entries {
+                let normalized = new.get(&field).unwrap();
+                if normalized != &entry {
+                    assert_eq!(
+                        (entry.t, &entry.h, entry.del),
+                        (normalized.t, &normalized.h, normalized.del)
+                    );
+                    assert_eq!(normalized.src, published_source);
+                }
+            }
+        }
         g(owner, &["merge-base", "--is-ancestor", &local_edit, "HEAD"]);
         let local_tips = g(owner, &["show-ref", "--heads"]);
         w.sync_owner();
@@ -2244,9 +2298,8 @@ fn check_parked_todo_transport(dirty_private: bool) {
     // Both installations now advertise the current writer. Exercise the
     // real maintenance transition on the already recovered legacy history.
     let branches = ["dev", "helper-dev"];
-    let remote_todo = || branches.map(|branch| {
-        g(&fx.origin, &["rev-parse", &format!("{branch}:{REL}")])
-    });
+    let remote_todo =
+        || branches.map(|branch| g(&fx.origin, &["rev-parse", &format!("{branch}:{REL}")]));
     let winning_todo = remote_todo();
     let before_upgrade = g(owner, &["rev-parse", "HEAD"]);
     g(writer, &["pull", "-q", "--ff-only", "origin", "helper-dev"]);
@@ -2293,7 +2346,8 @@ fn check_parked_todo_transport(dirty_private: bool) {
         Some(marker.as_str()),
     );
     assert_eq!(
-        remote_todo(), winning_todo,
+        remote_todo(),
+        winning_todo,
         "automatic upgrade changed the recovered TODO",
     );
     assert_eq!(
@@ -2336,7 +2390,9 @@ fn check_parked_todo_transport(dirty_private: bool) {
 }
 
 fn check_compact_transport_adoption(w: &World, before_upgrade: &str) {
-    use crate::git_sync::{commit_files_onto_rev, push_refs_checked, FileChange, FileContent, PushOutcome};
+    use crate::git_sync::{
+        commit_files_onto_rev, push_refs_checked, FileChange, FileContent, PushOutcome,
+    };
     use crate::sync::edit_clocks::PROTOCOL_PATH;
 
     let fx = &w.fx;
@@ -2355,7 +2411,10 @@ fn check_compact_transport_adoption(w: &World, before_upgrade: &str) {
     assert_eq!(at("HEAD^1"), before_upgrade);
     assert_eq!(at("HEAD^2"), published);
     assert_eq!(at("HEAD^{tree}"), at("origin/dev^{tree}"));
-    assert_eq!(at(&format!("HEAD:{PROTOCOL_PATH}")), at(&format!("origin/dev:{PROTOCOL_PATH}")));
+    assert_eq!(
+        at(&format!("HEAD:{PROTOCOL_PATH}")),
+        at(&format!("origin/dev:{PROTOCOL_PATH}"))
+    );
 
     // Invalidate the cached proof at the same checkout binding.
     rebind_local_path(&fx.main_db, fx.main_repo, owner.to_str()).unwrap();
@@ -2378,8 +2437,8 @@ fn check_compact_transport_adoption(w: &World, before_upgrade: &str) {
     )
     .unwrap()
     .unwrap();
-    let pushed = push_refs_checked(&git, owner, "origin", &[(&next, "dev", Some(&published))])
-        .unwrap();
+    let pushed =
+        push_refs_checked(&git, owner, "origin", &[(&next, "dev", Some(&published))]).unwrap();
     assert_eq!(pushed, [("dev".into(), PushOutcome::Pushed)]);
     verify();
     assert_eq!(at("HEAD^1"), adopted);
@@ -2406,7 +2465,11 @@ fn compact_maintenance_keeps_a_clean_parked_checkout_current() {
     let git = gb();
     let owner = &fx.main_dir;
     let rel = "docs/todo.md";
-    write(owner, rel, &task_line("T-000001", "Published baseline", "open"));
+    write(
+        owner,
+        rel,
+        &task_line("T-000001", "Published baseline", "open"),
+    );
     write(owner, ".gitignore", "");
     g(owner, &["add", "-f", rel, ".gitignore"]);
     g(owner, &["commit", "-qm", "write published baseline"]);
@@ -2459,7 +2522,9 @@ fn compact_maintenance_keeps_a_clean_parked_checkout_current() {
         }
     }
     check_compact_transport_adoption(&w, &before_upgrade);
-    assert!(!g_may_fail(&fx.origin, &["cat-file", "-e", &parked]).status.success());
+    assert!(!g_may_fail(&fx.origin, &["cat-file", "-e", &parked])
+        .status
+        .success());
     assert_eq!(
         g(owner, &["rev-parse", &format!("HEAD:{rel}")]),
         expected_todo,
@@ -2641,7 +2706,9 @@ impl World {
     fn request_join(&self) {
         // A current installation publishes only its request on the owner
         // ref. The pre-chronology scenarios keep their legacy writer.
-        let _writer = self.auto_activate.then(|| fixture_writer_version_guard(env!("CARGO_PKG_VERSION")));
+        let _writer = self
+            .auto_activate
+            .then(|| fixture_writer_version_guard(env!("CARGO_PKG_VERSION")));
         self.sync_helper();
     }
 
@@ -2667,8 +2734,11 @@ impl World {
         owner();
         owner();
         assert!(
-            ss::read_shared_import(&fx.main_db, fx.main_repo).chronology_approvals.is_empty(),
-            "{:?}", maintenance_status(&fx.main_db, fx.main_repo)
+            ss::read_shared_import(&fx.main_db, fx.main_repo)
+                .chronology_approvals
+                .is_empty(),
+            "{:?}",
+            maintenance_status(&fx.main_db, fx.main_repo)
         );
         // Each installation's worker observes the new roster, publishes its
         // writer version and adopts the verified ref into its own checkout.
@@ -3220,8 +3290,9 @@ impl World {
         if self.fx.remote_file("dev", ".sdh/protocol.json").is_some() {
             // Opening the tab reads the committed, verified snapshot while
             // the two new rows are still local edits awaiting publication.
-            let report = crate::sync::tasks::sync_tasks_for_repo(&self.fx.main_db, self.fx.main_repo)
-                .unwrap();
+            let report =
+                crate::sync::tasks::sync_tasks_for_repo(&self.fx.main_db, self.fx.main_repo)
+                    .unwrap();
             assert_eq!(report.imported, 0);
             for id in ["T-000002", "T-000003"] {
                 assert!(task_db_description(&self.fx.main_db, self.fx.main_repo, id).is_none());
@@ -3584,9 +3655,18 @@ fn v6_a_protected_local_bug_edit_is_held_and_a_committed_task_edit_is_taken() {
 #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
 #[test]
 fn v7_unpushed_code_and_a_helpers_push_auto_merge_by_id() {
+    use crate::sync::edit_clocks::{
+        compact_ledger_path, parse_protocol, row_key, ClockLedger, COMPACT_CHRONOLOGY_VERSION,
+    };
+
     let w = World::new();
     let fx = &w.fx;
     w.participants();
+    let marker = fx.remote_file("dev", ".sdh/protocol.json").unwrap();
+    assert_eq!(
+        parse_protocol(marker.as_bytes()).unwrap().chronology,
+        COMPACT_CHRONOLOGY_VERSION
+    );
 
     // The owner's local commit: code and a task, at the end of todo.md.
     append(
@@ -3597,6 +3677,10 @@ fn v7_unpushed_code_and_a_helpers_push_auto_merge_by_id() {
     write(&fx.main_dir, "src.rs", "fn main() {}\n");
     g(&fx.main_dir, &["add", "src.rs", "docs/todo.md"]);
     g(&fx.main_dir, &["commit", "-q", "-m", "code and a task"]);
+    let private_tip = g(&fx.main_dir, &["rev-parse", "HEAD"]);
+    let owner_edit_time = g(&fx.main_dir, &["show", "-s", "--format=%at", &private_tip])
+        .parse::<i64>()
+        .unwrap();
 
     // The helper pushes a task, also at the end of the file.
     append(
@@ -3610,6 +3694,13 @@ fn v7_unpushed_code_and_a_helpers_push_auto_merge_by_id() {
         .remote_file("dev", "docs/todo.md")
         .unwrap()
         .contains("T-500000"));
+    let clock = compact_ledger_path("docs/todo.md").unwrap();
+    let remote_clock = || {
+        let bytes = fx.remote_file("dev", &clock).unwrap();
+        ClockLedger::parse_at(bytes.as_bytes(), &clock).unwrap()
+    };
+    let helper_key = row_key("T-500000");
+    let original_helper_stamp = remote_clock().get(&helper_key).unwrap().clone();
 
     // The registered driver is the shim for this clone (see `arm_driver`).
     assert!(g(&fx.main_dir, &["config", "--get", "merge.sdh.driver"]).contains("sdh-shim"));
@@ -3641,6 +3732,20 @@ fn v7_unpushed_code_and_a_helpers_push_auto_merge_by_id() {
     let new_dev = fx.remote_rev("dev").unwrap();
     assert_ne!(new_dev, old_dev);
     g(
+        &fx.main_dir,
+        &["merge-base", "--is-ancestor", &private_tip, "HEAD"],
+    );
+    assert_eq!(
+        g_may_fail(
+            &fx.main_dir,
+            &["merge-base", "--is-ancestor", &private_tip, &new_dev],
+        )
+        .status
+        .code(),
+        Some(1),
+        "shared publication must not expose the owner's private history"
+    );
+    g(
         &fx.origin,
         &["merge-base", "--is-ancestor", &old_dev, &new_dev],
     );
@@ -3651,6 +3756,14 @@ fn v7_unpushed_code_and_a_helpers_push_auto_merge_by_id() {
     );
     let remote_todo = fx.remote_file("dev", "docs/todo.md").unwrap();
     assert!(remote_todo.contains("T-000010") && remote_todo.contains("T-500000"));
+    let published_clock = remote_clock();
+    assert_eq!(
+        published_clock.get(&helper_key),
+        Some(&original_helper_stamp)
+    );
+    let owner_stamp = published_clock.get(&row_key("T-000010")).unwrap();
+    assert_eq!(owner_stamp.t, owner_edit_time);
+    assert!(owner_stamp.src.starts_with("w2:") && !owner_stamp.del);
     assert_eq!(
         fx.remote_rev("master").unwrap(),
         w.master0,
