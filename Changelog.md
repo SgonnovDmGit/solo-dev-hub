@@ -11,7 +11,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 - Enrolled contributors can review and approve exact REQ drafts and replies for a verified public shared route in Requirements. Unapproved edits stay local rather than entering public source history or the exchange (F-000046).
 
 ### Fixed
-- Revoking a remote REQ route with a full exchange manifest clears the published Markdown. Manually closing a request on a reopened private shared route preserves implementation markers from the previous consent (F-000046).
+- Remote REQ routes can be revoked and reopened regardless of the size of their consent and revision history. Revocation clears the published Markdown. Manually closing a request on a reopened private shared route preserves implementation markers from the previous consent (F-000046).
 - Revoking an unpublished shared REQ route leaves an opaque marker on the owner branch. Reopening a previously used private lane requires a fresh edit before an old draft can be sent (F-000046).
 - Shared sync preserves verified paragraph and section deletions, including a single occurrence of a duplicate heading, without discarding a later explicit re-add (T-000293, T-000296).
 - Shared sync keeps detached transport commits from replaying stale copies over newer edits. Equal journals no longer reject independently verified row edits or allow unverified changes to structure (T-000299).

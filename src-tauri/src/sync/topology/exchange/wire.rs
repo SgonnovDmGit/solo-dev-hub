@@ -2,22 +2,9 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const MANIFEST: &str = "binding.json";
-pub(super) const MAX_MANIFEST: u64 = 256 * 1024;
-// Keep the historical 256 KiB budget and give cumulative consent evidence
-// a separate, bounded allowance. Renewing a grant keeps that evidence.
-const CONSENT_HISTORY_ALLOWANCE: u64 = 32 * 1024;
-const RETIREMENT_UUID_BYTES: u64 = 39;
-// A legacy grant may lack both the attestation and the acknowledged offer.
-// In compact JSON their first publication costs 81 and 47 bytes.
-const HANDSHAKE_UPGRADE_BYTES: u64 = 128;
-// Reading compact UUIDs and writing them hyphenated can add four bytes per
-// 35 input bytes. A scrubbed legacy manifest can use this migration space.
-pub(super) const MAX_WITHDRAWN_MANIFEST: u64 =
-    MAX_MANIFEST + CONSENT_HISTORY_ALLOWANCE + 36 * 1024;
 pub(super) const MAX_MARKDOWN: u64 = 256 * 1024;
 pub(super) const MAX_FILES: usize = 256;
-const MAX_LANE_BYTES: usize = 4 * 1024 * 1024;
-pub(super) const LANE_BYTE_BUDGET: Error = Error::Invalid("REQ lane exceeds its byte budget");
+pub(super) const MAX_MARKDOWN_TOTAL: usize = 4 * 1024 * 1024;
 const FORMAT: u32 = 2;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -76,9 +63,9 @@ struct Acknowledgement {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Manifest {
+struct Manifest<T> {
     format: u32,
-    state: Wire,
+    state: T,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -172,18 +159,15 @@ impl Lane {
         binding: &Binding,
         side: Side,
         key: &str,
-        mut files: BTreeMap<String, Vec<u8>>,
+        files: &BTreeMap<String, Vec<u8>>,
     ) -> Result<Self> {
-        if files.len() > MAX_FILES || files.values().map(Vec::len).sum::<usize>() > MAX_LANE_BYTES {
-            return Err(Error::Invalid("REQ lane exceeds its byte or file budget"));
+        if files.len() > MAX_FILES {
+            return Err(Error::Invalid("REQ lane exceeds its file budget"));
         }
         let manifest = files
-            .remove(MANIFEST)
+            .get(MANIFEST)
             .ok_or(Error::Invalid("REQ binding is absent"))?;
-        if manifest.len() as u64 > MAX_WITHDRAWN_MANIFEST {
-            return Err(Error::Invalid("REQ binding exceeds its byte budget"));
-        }
-        let Manifest { format, state } = serde_json::from_slice(&manifest)
+        let Manifest { format, state }: Manifest<Wire> = serde_json::from_slice(manifest)
             .map_err(|_| Error::Invalid("invalid typed REQ binding"))?;
         if format != FORMAT
             || state.side() != side
@@ -195,15 +179,16 @@ impl Lane {
             ));
         }
         let markdown = files
-            .into_iter()
+            .iter()
+            .filter(|(name, _)| name.as_str() != MANIFEST)
             .map(|(name, bytes)| {
                 markdown_len(bytes.len())?;
-                let value = String::from_utf8(bytes)
+                let value = std::str::from_utf8(bytes)
                     .map_err(|_| Error::Invalid("REQ Markdown is not UTF-8"))?;
                 if value.contains('\0') {
                     return Err(Error::Invalid("REQ Markdown contains NUL"));
                 }
-                Ok((name, value))
+                Ok((name.clone(), value.to_owned()))
             })
             .collect::<Result<_>>()?;
         let lane = Self {
@@ -211,36 +196,16 @@ impl Lane {
             markdown,
         };
         lane.validate()?;
-        if manifest.len() as u64 > lane.manifest_limit() {
-            return Err(Error::Invalid("REQ binding exceeds its byte budget"));
-        }
         Ok(lane)
-    }
-
-    fn manifest_limit(&self) -> u64 {
-        if self.markdown.is_empty() && self.active_consent().is_none() {
-            return MAX_WITHDRAWN_MANIFEST;
-        }
-        if self.revoked_consents().is_empty() {
-            return MAX_MANIFEST;
-        }
-        let history = self.revoked_consents().len() as u64 * RETIREMENT_UUID_BYTES;
-        MAX_MANIFEST + (history + HANDSHAKE_UPGRADE_BYTES).min(CONSENT_HISTORY_ALLOWANCE)
     }
 
     pub(super) fn encode(&self) -> Result<BTreeMap<String, Vec<u8>>> {
         self.validate()?;
         let manifest = serde_json::to_vec(&Manifest {
             format: FORMAT,
-            state: self.wire.clone(),
+            state: &self.wire,
         })
         .map_err(|_| Error::Invalid("cannot encode REQ binding"))?;
-        if manifest.len() as u64 > self.manifest_limit()
-            || manifest.len() + self.markdown.values().map(String::len).sum::<usize>()
-                > MAX_LANE_BYTES
-        {
-            return Err(LANE_BYTE_BUDGET);
-        }
         let mut files = self
             .markdown
             .iter()
@@ -251,6 +216,9 @@ impl Lane {
     }
 
     fn validate(&self) -> Result<()> {
+        if self.markdown.values().map(String::len).sum::<usize>() > MAX_MARKDOWN_TOTAL {
+            return Err(Error::Invalid("REQ Markdown exceeds its total byte budget"));
+        }
         self.wire.binding().validate()?;
         let mut names = BTreeSet::new();
         let mut files = BTreeSet::new();

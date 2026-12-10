@@ -19,7 +19,6 @@ const MAX_ROUTES: usize = 512;
 /// directories: adding the first marker at the route limit must not push
 /// the ref past its own structural validation.
 const MAX_BLIND: usize = 1024;
-const MAX_LANE_BYTES: u64 = 4 * 1024 * 1024;
 const BLIND_MARKER: &[u8] = b"retired\n";
 const HISTORY_TIMEOUT: Duration = Duration::from_secs(20);
 const AUTHOR: &str = "Solo Dev Hub";
@@ -353,7 +352,7 @@ impl<'a> ExchangeStorage<'a> {
         };
         let lane = files
             .as_ref()
-            .map(|files| Lane::decode(&self.approval.binding, side, &key, files.clone()))
+            .map(|files| Lane::decode(&self.approval.binding, side, &key, files))
             .transpose()?;
         let blind_retired = match &tip {
             Some(tip) => blind_retired(self.git, root, tip, self.approval.consent)
@@ -665,8 +664,7 @@ impl Session<'_, '_> {
     }
 
     /// Retirement of exactly this approval's consent in the blind
-    /// namespace. A missing lane stays private. A full lane owned by a
-    /// different grant can keep its own manifest and Markdown unchanged.
+    /// namespace so withdrawing an unpublished lane keeps its binding private.
     pub(in crate::sync::topology) fn publish_blind_retirement(
         self,
         at_spawn: &mut git_sync::PushSpawn<'_>,
@@ -783,15 +781,7 @@ impl Session<'_, '_> {
         if Some(&lane) == own || (self.own.blind_retired && different_grant) {
             return Ok(Outcome::AlreadyCurrent);
         }
-        let files = match lane.encode() {
-            Err(error) if error == wire::LANE_BYTE_BUDGET
-                && matches!(self.storage.authz, Authz::Revocation)
-                && different_grant =>
-            {
-                return self.publish_blind_retirement(at_spawn);
-            }
-            encoded => encoded?,
-        };
+        let files = lane.encode()?;
         let previous = self.own.files.unwrap_or_default();
         let git = self.storage.git;
         let bare = self.own.bare.path();
@@ -855,7 +845,7 @@ impl Session<'_, '_> {
             &self.storage.approval.binding,
             self.storage.approval.side,
             &self.storage.approval.binding.key()?,
-            written,
+            &written,
         )? != lane
         {
             return Err(write_error(
@@ -915,10 +905,10 @@ fn commit_lane(
 fn write_blob(git: &GitBinary, bare: &Path, bytes: &[u8]) -> std::result::Result<String, String> {
     // Never pass REQ payloads through a global attributes/smudge/clean filter.
     let mut file =
-        tempfile::NamedTempFile::new_in(bare).map_err(|_| "cannot spool a bounded REQ blob")?;
+        tempfile::NamedTempFile::new_in(bare).map_err(|_| "cannot spool a REQ blob")?;
     file.write_all(bytes)
         .and_then(|_| file.flush())
-        .map_err(|_| "cannot spool a bounded REQ blob")?;
+        .map_err(|_| "cannot spool a REQ blob")?;
     let path = file
         .path()
         .to_str()
@@ -1046,22 +1036,21 @@ fn read_files(
         return Err("invalid or excessive REQ route files".into());
     }
     let mut files = BTreeMap::new();
-    let mut size = 0;
+    let mut markdown_remaining = wire::MAX_MARKDOWN_TOTAL as u64;
     for entry in entries {
-        let max = if entry.name == wire::MANIFEST {
-            // The decoder checks the tighter active limit after it has
-            // verified the manifest, its grant and its bound Markdown.
-            wire::MAX_WITHDRAWN_MANIFEST
+        let bytes = if entry.name == wire::MANIFEST {
+            git_sync::run_ok(git, bare, &["cat-file", "blob", &entry.oid])?.stdout
         } else {
             let name = entry
                 .name
                 .strip_suffix(".response.md")
                 .map_or_else(|| entry.name.clone(), |stem| format!("{stem}.md"));
             ReqName::new(&name).map_err(|e| e.to_string())?;
-            wire::MAX_MARKDOWN
+            let limit = wire::MAX_MARKDOWN.min(markdown_remaining);
+            let bytes = git_sync::blob_capped(git, bare, &entry.oid, limit)?;
+            markdown_remaining -= bytes.len() as u64;
+            bytes
         };
-        let bytes = git_sync::blob_capped(git, bare, &entry.oid, max.min(MAX_LANE_BYTES - size))?;
-        size += bytes.len() as u64;
         if files.insert(entry.name, bytes).is_some() {
             return Err("duplicate REQ route path".into());
         }

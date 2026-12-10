@@ -717,7 +717,7 @@ fn mismatched_scope_public_payload_or_revoked_ack_does_not_authorize_send() {
 }
 
 #[test]
-fn full_active_manifest_can_withdraw_on_the_writer_ref() {
+fn large_manifest_preserves_history_through_withdrawal_and_renewal() {
     let mut fixture = Fixture::new(Audience::Private);
     let approval = &fixture.approvals[0];
     let key = fixture.binding().key().unwrap();
@@ -731,8 +731,8 @@ fn full_active_manifest_can_withdraw_on_the_writer_ref() {
         .as_object_mut()
         .unwrap()
         .remove("attestation");
-    // At 15 full bodies plus the manifest, the complete lane is 4 MiB.
-    let mut names: Vec<_> = (0..15).map(|i| format!("REQ-{i:02}.md")).collect();
+    // Exercise the full Markdown allowance independently of the manifest.
+    let names: Vec<_> = (0..16).map(|i| format!("REQ-{i:02}.md")).collect();
     manifest["state"]["requests"] = serde_json::Value::Array(
         names
             .iter()
@@ -740,24 +740,18 @@ fn full_active_manifest_can_withdraw_on_the_writer_ref() {
             .collect(),
     );
 
-    // Fill an ordinary sender's history with closed revisions. Adjust the
-    // filename to place the old valid manifest exactly at its byte limit.
-    let closed = |i: usize| {
-        serde_json::json!({
-            "body": format!("{i:064x}"), "closed_via": "sender_confirmation"
-        })
-    };
-    let limit = wire::MAX_MANIFEST as usize;
-    let room = limit - serde_json::to_vec(&manifest).unwrap().len();
-    let per_revision = serde_json::to_vec(&closed(0)).unwrap().len() + 1;
-    let count = (room + 1) / per_revision;
-    manifest["state"]["requests"][0]["retired"] =
-        serde_json::Value::Array((0..count).map(closed).collect());
-    let padding = limit - serde_json::to_vec(&manifest).unwrap().len();
-    names[0] = format!("REQ-00{}.md", "x".repeat(padding));
-    manifest["state"]["requests"][0]["name"] = serde_json::json!(names[0]);
+    let count = 40_000;
+    manifest["state"]["requests"][0]["retired"] = serde_json::Value::Array(
+        (0..count)
+            .map(|i| {
+                serde_json::json!({
+                    "body": format!("{i:064x}"), "closed_via": "sender_confirmation"
+                })
+            })
+            .collect(),
+    );
     let bytes = serde_json::to_vec(&manifest).unwrap();
-    assert_eq!(bytes.len(), limit);
+    assert!(bytes.len() > wire::MAX_MARKDOWN_TOTAL);
 
     let mut files: BTreeMap<_, _> = names.into_iter().map(|name| (name, body.clone())).collect();
     files.insert(wire::MANIFEST.to_owned(), bytes);
@@ -784,8 +778,9 @@ fn full_active_manifest_can_withdraw_on_the_writer_ref() {
     .unwrap();
     g(bare, &["update-ref", REF, &full]);
 
-    // With no space even for a UUID alongside the live Markdown, another
-    // installation retires its own grant without rewriting the active lane.
+    // Another installation can retire its own grant in the same manifest.
+    // The standing grant and all its Markdown remain intact.
+    let manifest_path = format!("{dir}/{}", wire::MANIFEST);
     let mut other = approval.clone();
     other.consent = uuid::Uuid::new_v4();
     let deadline = Instant::now() + std::time::Duration::from_secs(FRESH_SECONDS);
@@ -812,13 +807,7 @@ fn full_active_manifest_can_withdraw_on_the_writer_ref() {
         Ok(Outcome::AlreadyCurrent)
     );
     let delta = g(bare, &["diff", "--name-only", &full, REF]);
-    assert_eq!(
-        delta,
-        format!(
-            "docs/InOutBox/req-exchange/blind/{}",
-            other.consent.simple()
-        )
-    );
+    assert_eq!(delta, manifest_path);
 
     let storage = fixture.revocation_storage(deadline);
     let before = storage.snapshot().unwrap();
@@ -833,17 +822,18 @@ fn full_active_manifest_can_withdraw_on_the_writer_ref() {
         after.publish(Action::WithdrawOffer),
         Ok(Outcome::AlreadyCurrent)
     );
-    let manifest_path = format!("{dir}/{}", wire::MANIFEST);
     assert_eq!(
         g(bare, &["ls-tree", "-r", "--name-only", REF, "--", &dir]),
         manifest_path
     );
     let stored = g(bare, &["show", &format!("{REF}:{manifest_path}")]);
-    assert!(stored.len() > limit);
+    assert!(stored.len() > wire::MAX_MARKDOWN_TOTAL);
     let withdrawn: serde_json::Value = serde_json::from_str(&stored).unwrap();
+    let mut revoked = [approval.consent, other.consent];
+    revoked.sort();
     assert_eq!(
         withdrawn["state"]["revoked_consents"],
-        serde_json::json!([approval.consent])
+        serde_json::json!(revoked)
     );
     let history = withdrawn["state"]["requests"][0]["retired"]
         .as_array()
@@ -866,11 +856,21 @@ fn full_active_manifest_can_withdraw_on_the_writer_ref() {
         fixture.publish(Side::Sender, Action::Offer),
         Ok(Outcome::Published)
     );
-    assert!(!fixture
-        .storage(Side::Sender)
-        .snapshot()
-        .unwrap()
-        .own_consent_retired());
+    fixture
+        .publish(Side::Recipient, Action::Acknowledge)
+        .unwrap();
+    let new_name = ReqName::new("REQ-after-renewal.md").unwrap();
+    fixture
+        .publish(Side::Sender, send(&new_name, None, "new request"))
+        .unwrap();
+    assert_eq!(
+        fixture
+            .recorded(Side::Recipient, &new_name)
+            .open
+            .unwrap()
+            .markdown,
+        "new request"
+    );
 }
 
 #[test]
@@ -883,12 +883,12 @@ fn rejects_unbound_wrong_writer_and_over_budget_wire() {
         .unwrap();
     for side in [Side::Sender, Side::Recipient] {
         assert_eq!(
-            wire::Lane::decode(b, side, &key, original.clone()).is_ok(),
+            wire::Lane::decode(b, side, &key, &original).is_ok(),
             side == Side::Sender
         );
     }
     let check = |files: BTreeMap<String, Vec<u8>>| {
-        assert!(wire::Lane::decode(b, Side::Sender, &key, files).is_err());
+        assert!(wire::Lane::decode(b, Side::Sender, &key, &files).is_err());
     };
     let mut extra = original.clone();
     extra.insert(
@@ -910,10 +910,24 @@ fn rejects_unbound_wrong_writer_and_over_budget_wire() {
     check(legacy);
     let mut oversized = original.clone();
     oversized.insert(
-        wire::MANIFEST.into(),
-        vec![b' '; wire::MAX_MANIFEST as usize + 1],
+        "REQ-001.md".into(),
+        vec![b'x'; wire::MAX_MARKDOWN as usize + 1],
     );
-    check(oversized);
+    assert_eq!(
+        wire::Lane::decode(b, Side::Sender, &key, &oversized).err(),
+        Some(Error::Invalid("REQ Markdown exceeds its byte budget"))
+    );
+    let mut many = original.clone();
+    for i in 0..17 {
+        many.insert(
+            format!("REQ-{i:02}.md"),
+            vec![b'x'; wire::MAX_MARKDOWN as usize],
+        );
+    }
+    assert_eq!(
+        wire::Lane::decode(b, Side::Sender, &key, &many).err(),
+        Some(Error::Invalid("REQ Markdown exceeds its total byte budget"))
+    );
     let mut unknown = original.clone();
     let manifest = unknown.get_mut(wire::MANIFEST).unwrap();
     manifest.pop();
@@ -1342,14 +1356,14 @@ fn pre_attestation_lanes_hold_then_heal_on_republish() {
         x.binding(),
         Side::Sender,
         &key,
-        legacy(&sender, "offer"),
+        &legacy(&sender, "offer"),
     )
     .unwrap();
     let recipient_legacy = wire::Lane::decode(
         x.binding(),
         Side::Recipient,
         &key,
-        legacy(&recipient, "acknowledgement"),
+        &legacy(&recipient, "acknowledgement"),
     )
     .unwrap();
 
