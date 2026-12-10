@@ -2289,6 +2289,17 @@ fn check_parked_todo_transport(dirty_private: bool) {
             }
         }
         g(owner, &["merge-base", "--is-ancestor", &local_edit, "HEAD"]);
+        w.sync_owner();
+        assert_eq!(w.origin_refs(), live);
+        for branch in ["dev", "helper-dev"] {
+            let published = &live[&format!("refs/heads/{branch}")];
+            assert_eq!(
+                g(owner, &["rev-parse", &format!("{branch}^{{tree}}")]),
+                g(&fx.origin, &["rev-parse", &format!("{published}^{{tree}}")]),
+                "{branch} must have adopted the proved published tree"
+            );
+        }
+        g(owner, &["merge-base", "--is-ancestor", &local_edit, "HEAD"]);
         let local_tips = g(owner, &["show-ref", "--heads"]);
         w.sync_owner();
         assert_eq!(w.origin_refs(), live);
@@ -3775,7 +3786,21 @@ fn v7_unpushed_code_and_a_helpers_push_auto_merge_by_id() {
     // the driver merge's bytes, so the button merges them in ONCE — then the
     // remote tip is an ancestor and a second press finds nothing left, and a
     // repeated sync merges nothing new.
-    let res = merge_shared_upstream(&fx.main_db, &gb(), fx.main_repo).unwrap();
+    let res = merge_shared_upstream(&fx.main_db, &gb(), fx.main_repo).unwrap_or_else(|error| {
+        let local = g(&fx.main_dir, &["rev-parse", "HEAD"]);
+        let raw = g(&fx.main_dir, &["show", &format!("{local}:{clock}")]);
+        let local_clock = ClockLedger::parse_at(raw.as_bytes(), &clock).unwrap();
+        let local_todo = g(&fx.main_dir, &["rev-parse", &format!("{local}:docs/todo.md")]);
+        let published_todo = g(&fx.origin, &["rev-parse", &format!("{new_dev}:docs/todo.md")]);
+        let owner_key = row_key("T-000010");
+        panic!(
+            "{error}\nlocal {local} (todo {local_todo}): owner={:?}, helper={:?}\npublished {new_dev} (todo {published_todo}): owner={:?}, helper={:?}",
+            local_clock.get(&owner_key),
+            local_clock.get(&helper_key),
+            published_clock.get(&owner_key),
+            published_clock.get(&helper_key),
+        );
+    });
     assert_eq!(res.outcome, "merged", "{:?}", res);
     let res = merge_shared_upstream(&fx.main_db, &gb(), fx.main_repo).unwrap();
     assert_eq!(res.outcome, "up_to_date", "{:?}", res);
