@@ -7,8 +7,7 @@ import type {
 } from '$lib/types';
 import { readDashboard, reconcileAllProjects } from '$lib/api/tauri-commands';
 import { t } from '$lib/i18n';
-import { toastSyncIssues } from '$lib/utils/sync-issues';
-import { addToast } from './ui';
+import { toastSyncIssues, visibleSyncIssues } from '$lib/utils/sync-issues';
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -155,7 +154,7 @@ export async function loadDashboard(): Promise<void> {
     const data = await readDashboard(filter);
     if (generation === readGeneration) dashboardData.set(data);
   } catch (err) {
-    if (generation === readGeneration) addToast(`Dashboard error: ${String(err)}`, 'error');
+    console.warn('Read dashboard snapshot:', err);
   } finally {
     if (generation === readGeneration) dashboardLoading.set(false);
   }
@@ -163,7 +162,7 @@ export async function loadDashboard(): Promise<void> {
 
 /** The job outlives the mounted screen: navigation joins it rather than
  * launching another portfolio walk or reporting the same errors twice. */
-export function refreshDashboard(): Promise<void> {
+export function refreshDashboard(manual = true): Promise<void> {
   if (inFlight) return inFlight;
   reconcileProgress.set('waiting');
   const snapshot = get(dashboardData) ? Promise.resolve() : loadDashboard();
@@ -173,12 +172,13 @@ export function refreshDashboard(): Promise<void> {
       const report = await reconcileAllProjects(counts => {
         if (acceptingProgress) reconcileProgress.set(counts);
       });
-      if (report.errors.length) {
-        const header = t('sync.errors').replace('{0}', String(report.errors.length));
-        toastSyncIssues(`${header}\n{0}`, report.errors, 'warning');
+      const issues = visibleSyncIssues(report.errors, !manual);
+      if (issues.length) {
+        const header = t('sync.errors').replace('{0}', String(issues.length));
+        toastSyncIssues(`${header}\n{0}`, issues, 'warning');
       }
     } catch (e) {
-      addToast(String(e), 'error');
+      console.warn('Refresh portfolio:', e);
     } finally {
       acceptingProgress = false;
     }

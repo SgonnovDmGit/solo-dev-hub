@@ -168,7 +168,21 @@ pub fn migrate_bugs_for_repo(db: &AppDb, repo_id: i64) -> Result<MigrationReport
         .then(|| crate::export::read_to_string_lossy(&path))
         .transpose()
         .map_err(|e| format!("Read {} failed: {}", path.display(), e))?;
-    let report = migrate_bugs_from_contents(db, repo_id, content.as_deref())?;
+    let report = migrate_bugs_from_contents(db, repo_id, content.as_deref()).map_err(|e| {
+        if let Some((id, _)) = e
+            .strip_prefix("Duplicate bug id '")
+            .and_then(|v| v.split_once('\''))
+        {
+            format!("bug_local_duplicate:{id}")
+        } else if let Some((id, _)) = e
+            .strip_prefix("Unparseable bug id '")
+            .and_then(|v| v.split_once('\''))
+        {
+            format!("bug_local_invalid_id:{id}")
+        } else {
+            e
+        }
+    })?;
     // The committed shared snapshot already carried the document. A
     // formatting-only export here would make a clean pair dirty on open.
     if content.is_some() {
@@ -201,8 +215,11 @@ pub(super) fn migrate_bugs_from_contents(
         });
     };
     let (file_notes, warnings) = export::parse_bug_reports(content);
-    for w in &warnings {
-        eprintln!("[migrate_bugs repo={}] parse warn: {}", repo_id, w);
+    if !warnings.is_empty() {
+        for warning in &warnings {
+            eprintln!("[migrate_bugs repo={repo_id}] parse warning: {warning}");
+        }
+        return Err("bug_invalid_rows".into());
     }
 
     // 4. Pre-check: extract numeric_ids, detect duplicates.
@@ -1146,9 +1163,35 @@ mod tests {
             ],
         );
         let err = migrate_bugs_for_repo(&db, rid).unwrap_err();
-        assert!(err.contains("Duplicate"));
+        assert_eq!(err, "bug_local_duplicate:B-001");
         // No rows imported.
         assert_eq!(db.list_bugs_by_repo(rid, true).unwrap().len(), 0);
+        assert_eq!(db.get_bugs_migrated_at(rid).unwrap(), None);
+        write_bug_reports_md(
+            tmp.path(),
+            &["- B-001 | 2026-03-01 | a | minor | other | created | 0 |"],
+        );
+        assert_eq!(migrate_bugs_for_repo(&db, rid).unwrap().imported, 1);
+    }
+
+    #[test]
+    fn first_migration_leaves_malformed_bug_rows_on_disk_for_correction() {
+        let (db, tmp, rid) = setup_repo_with_dir();
+        write_bug_reports_md(
+            tmp.path(),
+            &[
+                "- B-001 | 2026-03-01 | good | minor | other | created | 0 |",
+                "- B-002 | 2026-03-02 | missing fields",
+            ],
+        );
+        let original = read_bug_reports_md(tmp.path());
+        assert_eq!(
+            migrate_bugs_for_repo(&db, rid).unwrap_err(),
+            "bug_invalid_rows"
+        );
+        assert_eq!(db.get_bugs_migrated_at(rid).unwrap(), None);
+        assert!(db.list_bugs_by_repo(rid, true).unwrap().is_empty());
+        assert_eq!(read_bug_reports_md(tmp.path()), original);
     }
 
     #[test]

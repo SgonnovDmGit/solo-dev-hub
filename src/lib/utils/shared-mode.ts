@@ -193,13 +193,12 @@ export function describeSharedStatus(
       // sync repairs the remote tip; a merge-only install waits for it.
       const s = parseStaleDetail(detail);
       return s
-        ? line(code, 'error', '✕', 'shared.status.remoteFileStale', [s.branch, s.paths.join(', ')], null)
-        : line(code, 'error', '✕', 'shared.status.remoteFileStaleUnknown', [], null);
+        ? line(code, 'info', '⏳', 'shared.status.remoteFileStale', [s.branch, s.paths.join(', ')], null)
+        : line(code, 'info', '⏳', 'shared.status.remoteFileStaleUnknown', [], null);
     }
     case 'fetch_failed':
-      return line(code, 'warn', '⚠', 'shared.status.fetchFailed', [], null);
     case 'push_failed':
-      return line(code, 'warn', '⚠', 'shared.status.pushFailed', [], null);
+      return null;
     case 'no_own_branch':
       return line(code, 'warn', '⚠', 'shared.status.noOwnBranch', [], null);
     case 'pending_approval':
@@ -249,7 +248,9 @@ export interface SidebarBadge {
 export function sidebarBadge(state: RepoSharedState | null | undefined): SidebarBadge | null {
   if (!isSharedRepo(state)) return null;
   const status = state!.shared_status;
-  if (status && status !== 'pending_approval') return { glyph: '⚠', problem: true };
+  if (status && !['pending_approval', 'fetch_failed', 'push_failed', 'remote_file_stale'].includes(status)) {
+    return { glyph: '⚠', problem: true };
+  }
   return { glyph: '⇄', problem: false };
 }
 

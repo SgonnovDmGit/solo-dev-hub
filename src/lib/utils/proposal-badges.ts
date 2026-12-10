@@ -35,12 +35,9 @@ export function matchesDecisionNotice(
         || (target.apply_conflict && decision.status === 'conflicted')));
 }
 
-export function proposalAttentionReasons(summary: RuleProposalsSummary, readError: string | null) {
+export function proposalAttentionReasons(summary: RuleProposalsSummary, _readError: string | null) {
   return [
-    ...(summary.pending.some((p) => p.held_reason !== null) ? ['rules.chip.held' as const] : []),
     ...(summary.decisions.some((d) => d.blocked) ? ['rules.chip.blocked' as const] : []),
     ...(summary.decisions.some((d) => d.apply_conflict) ? ['rules.chip.decisionConflict' as const] : []),
-    ...(summary.scan_errors.length ? ['rules.chip.scanError' as const] : []),
-    ...(readError !== null ? ['rules.chip.readError' as const] : []),
   ];
 }

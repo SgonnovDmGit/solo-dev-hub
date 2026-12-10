@@ -17,6 +17,9 @@ pub struct TemplateFile {
 pub struct TemplateSaveOutcome {
     /// True when the saved file was a skill template and the render ran.
     pub rendered: bool,
+    /// The local reset is stored; checkout delivery continues off the IPC path.
+    #[serde(default)]
+    pub repo_delivery_pending: bool,
     /// Skills written to `~/.claude/skills/`.
     pub skills: usize,
     /// Repos whose `docs/sdh_skills/` was refreshed.

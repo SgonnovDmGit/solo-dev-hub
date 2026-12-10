@@ -7,7 +7,7 @@ import { refreshAfterSync } from '$lib/stores/shared';
 import { noteManualSync } from '$lib/stores/autosync';
 import { syncProjectCore, probeSharedCore } from '$lib/sync-core';
 import { toastRulesFindings } from '$lib/utils/rules-report';
-import { toastSyncIssues } from '$lib/utils/sync-issues';
+import { toastSyncIssues, visibleSyncIssues } from '$lib/utils/sync-issues';
 import { tf } from '$lib/i18n';
 import type { SyncResult } from '$lib/types';
 
@@ -29,11 +29,15 @@ export async function runProjectSync(projectId: number): Promise<SyncResult | nu
       result.migrated > 0
         ? tf(msgKey, result.copied, result.responses, result.migrated)
         : tf(msgKey, result.copied, result.responses);
-    addToast(msg, 'success');
-    if (result.errors.length > 0) {
+    if (!result.errors.length) addToast(msg, 'success');
+    const issues = visibleSyncIssues(result.errors);
+    if (result.errors.length && (result.copied > 0 || result.responses > 0 || result.migrated > 0)) {
+      addToast(tf('sync.partial', result.copied, result.responses, result.migrated), 'info');
+    }
+    if (issues.length > 0) {
       // T-000198: one translated line per issue under a counted header.
-      const header = tf('sync.errors', result.errors.length);
-      toastSyncIssues(`${header}\n{0}`, result.errors, 'warning');
+      const header = tf('sync.errors', issues.length);
+      toastSyncIssues(`${header}\n{0}`, issues, 'warning');
     }
     // F-000039: report REQ pairs auto-closed via .impl.md acknowledgement.
     if (result.auto_closed.length > 0) {
@@ -50,7 +54,9 @@ export async function runProjectSync(projectId: number): Promise<SyncResult | nu
     toastRulesFindings({ taken: result.rules_taken, lost: result.rules_lost, superseded: [] });
     return result;
   } catch (e) {
-    addToast(String(e), 'error');
+    console.warn('Project sync:', e);
+    const auth = String(e).startsWith('Auth:');
+    addToast(tf(auth ? 'sync.authRequired' : 'sync.notCompleted'), auth ? 'error' : 'info');
     return null;
   } finally {
     // F-000044: statuses of shared repos are settled by the sync, and it may
@@ -69,13 +75,15 @@ export async function runSharedProbe(): Promise<void> {
   isSyncing.set(true);
   try {
     const result = await probeSharedCore();
-    if (result.errors.length > 0) {
-      const header = tf('sync.errors', result.errors.length);
-      toastSyncIssues(`${header}\n{0}`, result.errors, 'warning');
+    const issues = visibleSyncIssues(result.errors, true);
+    if (issues.length > 0) {
+      const header = tf('sync.errors', issues.length);
+      toastSyncIssues(`${header}\n{0}`, issues, 'warning');
     }
-  } catch {
+  } catch (err) {
     // The probe is a side job of the repo-list sync: a failure must not
     // read as a failed sync.
+    console.warn('Shared discovery:', err);
   } finally {
     isSyncing.set(false);
     await refreshAfterSync();

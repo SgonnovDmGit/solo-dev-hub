@@ -101,6 +101,10 @@ pub enum SyncIssueCode {
     /// ledger froze: corrupt ledger side, far-future quarantine, a cap hit.
     /// subject = repo, target = the shared file, detail = the diagnostic.
     SharedClockDegraded,
+    /// Proof is not ready; automatic maintenance owns the retry.
+    SharedChronologyDeferred,
+    /// The local checkout is not on this installation's enrolled branch.
+    SharedCheckoutBranch,
     /// F-000045: the picked clone target cannot be used (a file, an unreadable
     /// folder, a non-empty non-git folder, another repo's clone, a nested
     /// folder of one). Nothing was touched. subject = repo, target = path.
@@ -588,6 +592,8 @@ mod tests {
             CloneFailed,
             CloneAttachFailed,
             SharedClockDegraded,
+            SharedChronologyDeferred,
+            SharedCheckoutBranch,
         ];
         for code in &all {
             match code {
@@ -623,7 +629,9 @@ mod tests {
                 | CloneTargetInvalid
                 | CloneFailed
                 | CloneAttachFailed
-                | SharedClockDegraded => {}
+                | SharedClockDegraded
+                | SharedChronologyDeferred
+                | SharedCheckoutBranch => {}
             }
         }
         all

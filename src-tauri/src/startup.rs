@@ -62,14 +62,16 @@ pub(crate) fn start_chronology_maintenance(app: &AppHandle) {
 }
 
 fn maintain_checkout(app: &AppHandle, attempt: sync::shared::ChronologyAttempt) {
+    use tauri::Emitter;
     let db = app.state::<AppDb>();
     let id = attempt.id;
     let before = db.get_shared_state(id).ok().and_then(|s| s.shared_role);
     if let Some(git) = crate::git_ops::cached_git() {
-        sync::shared::run_chronology_attempt(&db, &git, attempt);
+        if sync::shared::run_chronology_attempt(&db, &git, attempt) {
+            let _ = app.emit("shared-data-imported", id);
+        }
     }
     if before != db.get_shared_state(id).ok().and_then(|s| s.shared_role) {
-        use tauri::Emitter;
         let _ = app.emit("shared-enrollment-changed", id);
     }
 }
@@ -216,8 +218,8 @@ async fn wait(mut done: watch::Receiver<Completion>) -> Result<(), String> {
     }
 }
 
-/// Keep the pre-window ordering for operations that consume or mutate the
-/// canon, binding or checkout. Navigation and DB snapshots do not need it.
+/// Keep the ordering for commands that depend on completed rule delivery.
+/// Rules browsing, local reset and document reconciliation do not.
 pub fn ordered<R: Runtime>(
     handler: impl Fn(Invoke<R>) -> bool + Send + Sync + 'static,
 ) -> impl Fn(Invoke<R>) -> bool + Send + Sync {
@@ -233,8 +235,6 @@ pub fn ordered<R: Runtime>(
                 | "list_template_files"
                 | "get_template_file"
                 | "save_template_file"
-                | "reset_template_file"
-                | "list_rules"
                 | "get_rule_conflict"
                 | "resolve_rule_conflict"
                 | "remove_unknown_skill_marker"
@@ -254,7 +254,6 @@ pub fn ordered<R: Runtime>(
                 | "set_repo_local_path"
                 | "delete_repository"
                 | "set_autocommit_branch"
-                | "reconcile_all_projects"
         );
         if !depends {
             return handler(invoke);

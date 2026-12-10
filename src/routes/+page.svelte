@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { toastSyncIssues } from '$lib/utils/sync-issues';
+  import { toastSyncIssues, visibleSyncIssues } from '$lib/utils/sync-issues';
   import { onMount } from 'svelte';
   import '../app.css';
   import { currentScreen, navigateTo, goBack } from '$lib/stores/ui';
@@ -40,6 +40,7 @@
   import Help from '$lib/components/Help.svelte';
   import InputContextMenu from '$lib/components/InputContextMenu.svelte';
   import logo from '$lib/assets/logo.png';
+  import { reloadBugsList } from '$lib/stores/bugs';
 
   const appWindow = getCurrentWindow();
   const pendingProposals = $derived($proposalsSummary.pending.length);
@@ -76,11 +77,12 @@
       const report = await takeStartupRulesReport();
       if (!report) return;
       toastRulesFindings(report);
-      if (report.errors.length > 0) {
-        toastSyncIssues(t('toast.rulesStartupErrors'), report.errors, 'warning');
+      const issues = visibleSyncIssues(report.errors, true);
+      if (issues.length > 0) {
+        toastSyncIssues(t('toast.rulesStartupErrors'), issues, 'warning');
       }
     } catch (e) {
-      addToast(tf('toast.rulesStartupErrors', String(e)), 'warning');
+      console.warn('Startup rule delivery:', e);
     }
   }
 
@@ -95,6 +97,16 @@
   onMount(() => {
     const listener = listen('shared-enrollment-changed', () => {
       void Promise.all([loadProjects(), loadAllRepos(), refreshShared()]);
+    }).catch(() => undefined);
+    return () => { void listener.then(unlisten => unlisten?.()); };
+  });
+
+  onMount(() => {
+    const listener = listen<number>('shared-data-imported', ({ payload }) => {
+      void reloadBugsList(payload);
+    }).then(unlisten => {
+      void reloadBugsList();
+      return unlisten;
     }).catch(() => undefined);
     return () => { void listener.then(unlisten => unlisten?.()); };
   });

@@ -36,6 +36,8 @@ export const SYNC_ISSUE_CODES = [
   'shared_merge_deferred',
   'shared_no_login',
   'shared_clock_degraded',
+  'shared_chronology_deferred',
+  'shared_checkout_branch',
   'clone_target_invalid',
   'clone_failed',
   'clone_attach_failed',

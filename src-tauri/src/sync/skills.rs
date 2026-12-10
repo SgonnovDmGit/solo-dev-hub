@@ -1297,12 +1297,12 @@ fn collect_approved_skill_edits(
 /// from the remote restored the marker — whose next collection then read as
 /// `lost`, since the copy already equalled the canon.
 ///
-/// The sweep is idempotent and runs on every refresh and at startup (startup
-/// does not go through `refresh_rules_locked`): a marker can arrive later, so
+/// The sweep is idempotent and runs after collection on each refresh and at
+/// startup, without the rules lock. A marker can arrive later, so
 /// there is no "already done" flag and no migration. It takes the FULL list of
 /// repos with a local path, not `rules_repos`: a shared contributor's or
-/// pending helper's checkout renders no copies and collects no markers, but its
-/// branch may still track one. The collection and the render keep their filter.
+/// pending helper's checkout may not receive copies, but its branch may still
+/// track a marker. Existing collection and delivery filters still apply.
 ///
 /// What it does per checkout: read the markers the INDEX still lists
 /// (`git ls-files`, not the disk — the collection may already have deleted the
@@ -1337,10 +1337,16 @@ pub(crate) fn untrack_rule_markers(db: &AppDb, report: &mut RulesRefresh) {
         }
     };
     for repo in &repos {
-        let Some(base) = existing_checkout(repo) else {
+        let Some(base) = existing_checkout(repo).filter(|base| crate::git_ops::is_git_repo(base))
+        else {
             continue;
         };
-        if !crate::git_ops::is_git_repo(base) {
+        let guard = crate::sync::shared::specs_policy_guard(repo.id);
+        let _policy = guard.lock().unwrap();
+        let Ok(current) = db.get_repository(repo.id) else {
+            continue;
+        };
+        if current.local_path != repo.local_path || !crate::git_ops::is_git_repo(base) {
             continue;
         }
         let tracked = match crate::git_ops::list_tracked_files(
@@ -1570,7 +1576,7 @@ pub fn resolve_conflict(
     // The per-repo renders wait for the rules lock — same defer as
     // `refresh_rules` (T-000243 review, nineteenth pass).
     drop(_guard);
-    render_pending_repo_skills(db, &mut report);
+    finish_rule_refresh(db, &mut report);
     let mut errors = out.errors;
     errors.append(&mut report.errors);
     report.errors = errors;
@@ -1621,7 +1627,7 @@ pub fn refresh_rules(
     };
     // The per-repo renders run only now — after the rules lock is released,
     // each serializing on its repo's policy guard (T-000243 review).
-    render_pending_repo_skills(db, &mut report);
+    finish_rule_refresh(db, &mut report);
     report
 }
 
@@ -1639,14 +1645,42 @@ pub(crate) fn refresh_rules_locked(
 
     let collected = collect_approved_skill_edits(db, &repos, settings_edit);
     report.absorb(collected);
-    // T-000244: after the collection, before anything is rendered — the
-    // collection may have taken a marker's worktree file while git still tracks
-    // it, and the render must not be the pass that leaves that behind.
-    untrack_rule_markers(db, &mut report);
     let everywhere = !report.taken.is_empty();
     render_scope(db, claude_dir, scope, everywhere, &mut report);
     reconcile_fork_canon(db, &mut report);
     report
+}
+
+pub(crate) fn finish_rule_refresh(db: &AppDb, report: &mut RulesRefresh) {
+    // Git and repo policy guards must stay outside the global rules lock.
+    untrack_rule_markers(db, report);
+    render_pending_repo_skills(db, report);
+}
+
+const RESET_DELIVERY_KEY: &str = "rules_reset_delivery_pending";
+
+pub(crate) fn mark_reset_delivery(db: &AppDb) -> Result<String, String> {
+    let revision = uuid::Uuid::new_v4().to_string();
+    db.set_setting(RESET_DELIVERY_KEY, &revision)
+        .map_err(|e| e.to_string())?;
+    Ok(revision)
+}
+
+pub(crate) fn finish_reset_delivery(db: &AppDb, revision: &str, report: &RulesRefresh) {
+    if report.errors.iter().any(|issue| {
+        !matches!(
+            issue.code,
+            SyncIssueCode::RuleHeld | SyncIssueCode::RuleConflict | SyncIssueCode::RuleUnknownSkill
+        )
+    }) {
+        return;
+    }
+    let _guard = rules_guard();
+    if db.get_setting(RESET_DELIVERY_KEY).ok().flatten().as_deref() == Some(revision) {
+        if let Err(e) = db.delete_setting(RESET_DELIVERY_KEY) {
+            eprintln!("Could not clear pending rule reset delivery: {e}");
+        }
+    }
 }
 
 /// T-000241 (decision machine, DELIVERY step): render the CURRENT DB canon
@@ -1963,15 +1997,11 @@ fn render_global_skills(db: &AppDb, claude_dir: Option<&Path>) -> (usize, Vec<Sy
 ///
 /// Returns `None` when there is nothing to tell and nothing was rendered.
 pub fn deliver_rules_at_startup(db: &AppDb, claude_dir: Option<&Path>) -> Option<RulesRefresh> {
-    let (mut report, render) = {
+    let (mut report, render, pending_reset) = {
         let _guard = rules_guard();
         let mut report = RulesRefresh::default();
         let repos = portfolio_repos(db, &mut report);
         report.absorb(collect_approved_skill_edits(db, &repos, None));
-        // T-000244: after the collection and before the seed — startup does not go
-        // through `refresh_rules_locked`, so its own sweep lives here.
-        untrack_rule_markers(db, &mut report);
-
         let seeded = match crate::template_seeder::seed_bundled_templates(db) {
             Ok(n) => n,
             Err(e) => {
@@ -1982,15 +2012,22 @@ pub fn deliver_rules_at_startup(db: &AppDb, claude_dir: Option<&Path>) -> Option
             }
         };
         reconcile_fork_canon(db, &mut report);
-        let render = seeded > 0 || !report.taken.is_empty() || !report.lost.is_empty();
+        let pending_reset = db.get_setting(RESET_DELIVERY_KEY).ok().flatten();
+        let render = seeded > 0
+            || !report.taken.is_empty()
+            || !report.lost.is_empty()
+            || pending_reset.is_some();
         if render {
             render_scope(db, claude_dir, RenderScope::UptakeOnly, true, &mut report);
         }
-        (report, render)
+        (report, render, pending_reset)
     };
     // The per-repo renders run only now — after the rules lock is released
     // (T-000243 review, nineteenth pass).
-    render_pending_repo_skills(db, &mut report);
+    finish_rule_refresh(db, &mut report);
+    if let Some(revision) = pending_reset {
+        finish_reset_delivery(db, &revision, &report);
+    }
     if render || !report.errors.is_empty() {
         Some(report)
     } else {

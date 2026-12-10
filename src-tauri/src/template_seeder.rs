@@ -1,4 +1,5 @@
 use crate::db::AppDb;
+use crate::models::TemplateFile;
 use crate::template_meta;
 use include_dir::{include_dir, Dir};
 
@@ -82,6 +83,31 @@ pub fn bundled_file_content(language_key: &str, file_name: &str) -> Option<Strin
     let lang_dir = TEMPLATES_DIR.get_dir(language_key)?;
     let file = lang_dir.get_file(format!("{}/{}", language_key, file_name))?;
     file.contents_utf8().map(|s| s.to_string())
+}
+
+/// Expose built-in rules before the startup hand-back/seed pass. Stored
+/// rules still win, including an older bundle needed to recognize hand-backs.
+pub(crate) fn include_missing_global_templates(files: &mut Vec<TemplateFile>) {
+    let Some(dir) = TEMPLATES_DIR.get_dir("_global") else {
+        return;
+    };
+    for file in dir.files() {
+        let (Some(name), Some(content)) = (
+            file.path().file_name().and_then(|v| v.to_str()),
+            file.contents_utf8(),
+        ) else {
+            continue;
+        };
+        if !files.iter().any(|row| row.file_name == name) {
+            files.push(TemplateFile {
+                language_key: "_global".into(),
+                file_name: name.into(),
+                content: content.into(),
+                is_custom: false,
+                updated_at: String::new(),
+            });
+        }
+    }
 }
 
 #[cfg(test)]

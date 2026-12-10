@@ -15,6 +15,10 @@ import type { SyncIssue } from '$lib/types';
  */
 export function formatSyncIssue(issue: SyncIssue, loc: Locale = get(locale)): string {
   const table = translations[loc] as Record<string, string>;
+  if (isGitAccessIssue(issue)) {
+    const key = issue.code === 'shared_fetch_failed' ? 'syncIssue.gitFetchAccess' : 'syncIssue.gitPushAccess';
+    return fill(table[key], '{subject}', issue.subject);
+  }
   const template = table[`syncIssue.${issue.code}`];
   if (!template) {
     let line = `${issue.code}: ${issue.subject}`;
@@ -100,10 +104,49 @@ function toastUnknownSkillRemoval(issue: SyncIssue): void {
  * in it — every issue was actionable — is not shown at all.
  */
 export function toastSyncIssues(template: string, issues: SyncIssue[], type: 'error' | 'warning'): void {
-  for (const issue of issues.filter(isMarkerRemovalActionable)) {
+  const visible = visibleSyncIssues(issues);
+  for (const issue of visible.filter(isMarkerRemovalActionable)) {
     toastUnknownSkillRemoval(issue);
   }
-  const plain = issues.filter((i) => !isMarkerRemovalActionable(i));
+  const plain = visible.filter((i) => !isMarkerRemovalActionable(i));
   if (plain.length === 0) return;
   addToast(template.replace('{0}', formatSyncIssues(plain)), type);
+}
+
+export function visibleSyncIssues(issues: SyncIssue[], background = false): SyncIssue[] {
+  return issues.filter(issue => {
+    switch (issue.code) {
+      case 'shared_chronology_deferred':
+      case 'shared_clock_degraded':
+      case 'shared_pending_approval':
+      case 'shared_merge_deferred':
+      case 'shared_remote_file_stale':
+      case 'rule_held':
+        console.debug('Sync diagnostic:', issue);
+        return false;
+      case 'shared_fetch_failed':
+      case 'shared_push_failed':
+        if (!background && isGitAccessIssue(issue)) return true;
+        console.debug('Git transfer diagnostic:', issue);
+        return false;
+      case 'lookup_failed':
+      case 'rule_failed':
+      case 'req_auto_close_failed':
+      case 'peer_channel_failed':
+      case 'migration_left_in_place':
+        console.warn('Sync diagnostic:', issue);
+        return false;
+      case 'no_local_path':
+      case 'missing_counterpart':
+        return !background;
+      default:
+        return true;
+    }
+  });
+}
+
+function isGitAccessIssue(issue: SyncIssue): boolean {
+  // NetError's serialized kind, not a match on Git's OS-dependent stderr.
+  return (issue.code === 'shared_fetch_failed' || issue.code === 'shared_push_failed')
+    && issue.detail?.startsWith('Auth:') === true;
 }

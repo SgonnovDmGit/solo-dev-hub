@@ -198,7 +198,10 @@ fn maintenance_bootstraps_with_autosync_off_without_publishing_worktree_files() 
     let before = fx.remote_rev("dev").unwrap();
 
     // A participant appearing first cannot publish from a local-only copy.
-    helper();
+    assert!(
+        !helper(),
+        "waiting for enrollment does not invalidate the UI"
+    );
     assert_eq!(
         maintenance_status(&fx.helper_db, fx.helper_repo).phase,
         "enrollment"
@@ -236,6 +239,10 @@ fn maintenance_bootstraps_with_autosync_off_without_publishing_worktree_files() 
     assert_eq!(remote_chronology(), COMPACT_CHRONOLOGY_VERSION);
     owner();
     assert_eq!(status().state, "verified", "{:?}", status());
+    assert!(
+        !owner(),
+        "unchanged verified data does not invalidate the UI"
+    );
     let verified_tip = fx.remote_rev("dev").unwrap();
     let (commands, proofs) = fixture_maintenance_trace(&fx.main_db, &git, fx.main_repo);
     assert_eq!(
@@ -856,7 +863,10 @@ fn compact_chronology_unavailable_atomic_keeps_background_v2_import_working() {
     });
     assert!(moved.contains("enrolled refs changed"), "{moved}");
     let v2_refs = w.origin_refs();
-    owner("1.25.3");
+    assert!(
+        owner("1.25.3"),
+        "a committed v2 import invalidates the UI even while v3 retries"
+    );
     let waiting = status();
     assert!(
         waiting

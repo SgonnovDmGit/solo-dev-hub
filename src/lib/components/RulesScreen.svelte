@@ -273,7 +273,7 @@
         <strong>{scopeTitle}</strong>
         <button type="button" class="ghost" onclick={showAllRules}>{$tStore('rules.proposals.allRules')}</button>
       </div>
-      {#if proposalFocus === 'attention' && ($proposalsSummary.scan_errors.length || $proposalsSummaryError !== null)}
+      {#if proposalFocus && ($proposalsSummary.scan_errors.length || $proposalsSummaryError !== null)}
         <div class="scan-errors" role="status">
           {#if $proposalsSummaryError !== null}
             <div>{$tStore('rules.chip.readError')}: {$proposalsSummaryError}</div>
@@ -319,7 +319,7 @@
               <RuleProposals rule={{ rule: selectedRule, content: null }} generation={conflictGeneration} focus={proposalFocus} onChanged={() => reload(true)} />
             {/key}
           </div>
-        {:else if proposalFocus && !(proposalFocus === 'attention' && ($proposalsSummary.scan_errors.length || $proposalsSummaryError !== null))}
+        {:else if proposalFocus && !($proposalsSummary.scan_errors.length || $proposalsSummaryError !== null)}
           <div class="loading">{$tStore('rules.proposals.noMatches')}</div>
         {/if}
       </div>

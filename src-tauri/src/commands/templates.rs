@@ -3,7 +3,7 @@ use crate::models::*;
 use crate::sync;
 use crate::template_seeder;
 use std::path::PathBuf;
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 
 // ── Templates (0.6.0) ─────────────────────────────────────────────────────────
 
@@ -227,8 +227,8 @@ fn finish_rule_delivery(
     let Some((mut rules, errors, rendered)) = delivered else {
         return TemplateSaveOutcome::default();
     };
-    sync::render_pending_repo_skills(db, &mut rules);
     if rendered {
+        sync::finish_rule_refresh(db, &mut rules);
         rendered_outcome(rules, errors, home_missing)
     } else {
         TemplateSaveOutcome {
@@ -252,6 +252,7 @@ fn rendered_outcome(
     }
     TemplateSaveOutcome {
         rendered: true,
+        repo_delivery_pending: false,
         skills: rules.skills,
         repos: rules.repos,
         errors,
@@ -272,9 +273,10 @@ pub fn list_rules(db: State<AppDb>) -> Result<RulesOverview, String> {
 
 /// The global CLAUDE.md section first, then the skills alphabetically.
 fn list_rules_in(db: &AppDb) -> Result<RulesOverview, String> {
-    let files = db
+    let mut files = db
         .list_template_files("_global")
         .map_err(|e| e.to_string())?;
+    template_seeder::include_missing_global_templates(&mut files);
     let conflicts = db.open_rule_conflicts().map_err(|e| e.to_string())?;
     let followed = sync::shared_canon::followed_rules(db);
     let fork_canon = sync::rule_canon::read_records(db)?;
@@ -358,15 +360,38 @@ pub async fn take_startup_rules_report(
     state.take_report().await
 }
 
-/// Async for the same reason as a save: resetting a skill re-renders the whole
-/// portfolio.
+/// Restore the local canon without waiting for Git or repo copies.
 #[tauri::command(async)]
 pub fn reset_template_file(
+    app: AppHandle,
     db: State<AppDb>,
     language_key: String,
     file_name: String,
 ) -> Result<TemplateSaveOutcome, String> {
-    reset_template_file_in(&db, dirs::home_dir(), &language_key, &file_name)
+    let home = dirs::home_dir();
+    let home_missing = home.is_none();
+    let (delivery, revision) = reset_local(&db, home, &language_key, &file_name, true)?;
+    let Some((mut rules, errors, rendered)) = delivery else {
+        return Ok(TemplateSaveOutcome::default());
+    };
+    let Some(revision) = revision else {
+        return Ok(finish_rule_delivery(
+            &db,
+            home_missing,
+            Some((rules, errors, rendered)),
+        ));
+    };
+    let mut outcome = rendered_outcome(rules.clone(), errors, home_missing);
+    outcome.repo_delivery_pending = true;
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = app.state::<AppDb>();
+        sync::finish_rule_refresh(&db, &mut rules);
+        sync::finish_reset_delivery(&db, &revision, &rules);
+        for issue in rules.errors {
+            eprintln!("Rule reset delivery: {issue}");
+        }
+    });
+    Ok(outcome)
 }
 
 /// The body of `reset_template_file`, home injected like `save_template_file_in`.
@@ -378,23 +403,45 @@ pub fn reset_template_file(
 /// (2026-10-19) that a reset is an explicit edit like any other; without that
 /// the collection in this very pass would take the agent's text up and the
 /// reset would silently not happen.
+#[cfg(test)]
 fn reset_template_file_in(
     db: &AppDb,
     home: Option<PathBuf>,
     language_key: &str,
     file_name: &str,
 ) -> Result<TemplateSaveOutcome, String> {
+    let home_missing = home.is_none();
+    let (delivery, _) = reset_local(db, home, language_key, file_name, false)?;
+    Ok(finish_rule_delivery(db, home_missing, delivery))
+}
+
+type RuleDelivery = Option<(RulesRefresh, Vec<SyncIssue>, bool)>;
+
+fn reset_local(
+    db: &AppDb,
+    home: Option<PathBuf>,
+    language_key: &str,
+    file_name: &str,
+    defer: bool,
+) -> Result<(RuleDelivery, Option<String>), String> {
     let bundled = template_seeder::bundled_file_content(language_key, file_name)
         .ok_or_else(|| format!("No bundled default for {}/{}", language_key, file_name))?;
     // T-000174: same hold as a save — see `save_template_file_in`.
-    let _guard = rule_of(language_key, file_name).map(|_| sync::rules_guard());
+    let rule = rule_of(language_key, file_name);
+    let _guard = rule.map(|_| sync::rules_guard());
     refuse_followed(db, language_key, file_name)?;
+    if let Some(skill) = rule.and_then(|_| sync::skill_name_of(file_name)) {
+        super::rule_proposals::complete_pending_proposals_before_reset(db, skill)?;
+    }
+    let revision = if defer && rule.is_some() && sync::skill_name_of(file_name).is_some() {
+        Some(sync::mark_reset_delivery(db)?)
+    } else {
+        None
+    };
     db.upsert_template_file(language_key, file_name, &bundled, false)
         .map_err(|e| e.to_string())?;
-    let home_missing = home.is_none();
     let delivered = after_rule_write(db, home, language_key, file_name, Some(rule_event::RESET));
-    drop(_guard);
-    Ok(finish_rule_delivery(db, home_missing, delivered))
+    Ok((delivered, revision))
 }
 
 #[cfg(test)]
@@ -557,6 +604,55 @@ mod tests {
                 ("superseded".to_string(), Some(label)),
             ]
         );
+    }
+
+    #[test]
+    fn rules_list_includes_builtins_before_startup_seed() {
+        let db = AppDb::new(":memory:".into()).unwrap();
+        assert!(db.list_template_files("_global").unwrap().is_empty());
+        let overview = list_rules_in(&db).unwrap();
+        assert!(overview
+            .rules
+            .iter()
+            .any(|rule| rule.rule == "sdh-retro"
+                && rule.canon.as_deref() == Some(rule.content.as_str())));
+        assert!(db.list_template_files("_global").unwrap().is_empty());
+    }
+
+    #[test]
+    fn local_reset_precedes_repo_delivery_and_deferred_render_reads_the_current_canon() {
+        let (db, _db_dir) = seeded();
+        let home = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        let id = db
+            .insert_local_repository(&repo.path().to_string_lossy(), "test", None, None)
+            .unwrap()
+            .id;
+        let id = db.bump_repo_id(id);
+        let file = "skill.sdh-retro.md.tmpl";
+        save_template_file_in(&db, Some(home.path().into()), "_global", file, "OLD").unwrap();
+        let copy = repo.path().join("docs/sdh_skills/sdh-retro.md");
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "OLD");
+
+        let policy = sync::shared::specs_policy_guard(id);
+        let held = policy.lock().unwrap();
+        let (delivery, revision) =
+            reset_local(&db, Some(home.path().into()), "_global", file, true).unwrap();
+        let (mut report, _, _) = delivery.unwrap();
+        let bundle = template_seeder::bundled_file_content("_global", file).unwrap();
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "OLD");
+        assert_eq!(
+            fs::read_to_string(home.path().join(".claude/skills/sdh-retro/SKILL.md")).unwrap(),
+            bundle,
+        );
+        drop(held);
+
+        // A later valid write wins even if the older reset's delivery runs last.
+        db.upsert_template_file("_global", file, "NEW", true)
+            .unwrap();
+        sync::finish_rule_refresh(&db, &mut report);
+        sync::finish_reset_delivery(&db, &revision.unwrap(), &report);
+        assert_eq!(fs::read_to_string(copy).unwrap(), "NEW");
     }
 
     /// The global CLAUDE.md section is a rule too: its reset is recorded, but
