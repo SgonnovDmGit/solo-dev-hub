@@ -5,7 +5,7 @@ use crate::sync::clock_stamp::committed_edit_delta;
 use crate::sync::edit_clocks::{
     compact_ledger_path, encoded_ledger_path, header_key, ledger_locations, ledger_path,
     pick_winner, read_compact, value_hash, ClockEntry, ClockLedger, COMPACT_FORMAT_VERSION,
-    MAX_BYTES, STRUCTURE_KEY,
+    FILE_KEY, MAX_BYTES, STRUCTURE_KEY,
 };
 use crate::sync::heading_occurrences::{self, Occurrence, OccurrenceEdit};
 use crate::sync::merge_by_id::{kind_for_path, merge_shared_file_projection, parse};
@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub(super) const BATCH_COMMITS: usize = 200;
+pub(super) const REPLAY_PENDING: &str = "shared edit history pending; checked";
 pub(super) const SEED_HOLD: &str = "activation observation needs a v2 repair";
 pub(super) const COMPACT_SUBJECT: &str = "chore(sdh-sync): compact edit-clock journals";
 pub(super) const COMPACT_RECOVERY_SUBJECT: &str = "chore(sdh-sync): recover compact chronology";
@@ -699,7 +700,7 @@ impl Replay {
                 .find(|path| clocked_path(path, &self.scope))
                 .map_or(crate::sync::edit_clocks::CLOCKS_DIR, String::as_str);
             return Err(format!(
-                "{next_path}: shared edit history pending; checked {} of {} commits",
+                "{next_path}: {REPLAY_PENDING} {} of {} commits",
                 self.cursor,
                 self.history.len()
             ));
@@ -1192,6 +1193,59 @@ pub(super) struct HistoryPlan {
     pub(super) holds: Vec<String>,
 }
 
+/// Older writers stamped the checkout before Git cleaned its line endings.
+/// Only translate a hash if its exact input reduces to these committed bytes.
+fn legacy_text_stamp_matches(root: &Path, path: &str, bytes: &[u8], hash: &str) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    if bytes.contains(&0) || !bytes.contains(&b'\n') {
+        return false;
+    }
+    if value_hash(text.replace('\n', "\r\n").as_bytes()) == hash {
+        return true;
+    }
+    if !crate::sync::fs::is_safe_subpath(path)
+        || (path.contains('/')
+            && crate::sync::edit_clocks::check_clock_parents(root, path).is_err())
+    {
+        return false;
+    }
+    let Ok(Some(raw)) = crate::sync::edit_clocks::read_worktree_file(
+        root,
+        path,
+        Some(bytes.len().saturating_mul(2)),
+    ) else {
+        return false;
+    };
+    value_hash(&raw) == hash && super::normalize(raw) == bytes
+}
+
+/// Prefer an exact committed binding anywhere in the pinned history. Only if it
+/// is absent may the initial migration translate the old Windows representation.
+fn initial_text_binding<'a>(
+    root: &Path,
+    path: &str,
+    stamp: Option<&ClockEntry>,
+    candidates: impl IntoIterator<Item = Result<Cow<'a, [u8]>, String>>,
+) -> Result<Option<String>, String> {
+    let Some(stamp) = stamp.filter(|stamp| !stamp.del && stamp.src.starts_with("w:")) else {
+        return Ok(None);
+    };
+    let mut translated = None;
+    for bytes in candidates {
+        let bytes = bytes?;
+        let hash = value_hash(&bytes);
+        if hash == stamp.h {
+            return Ok(None);
+        }
+        if legacy_text_stamp_matches(root, path, &bytes, &stamp.h) {
+            translated = Some(hash);
+        }
+    }
+    Ok(translated)
+}
+
 impl HistoryPlan {
     fn require_complete(self) -> Result<Vec<FileChange>, String> {
         match self.holds.into_iter().next() {
@@ -1448,17 +1502,42 @@ fn recovery_plan(
         }
         journals.extend(load_blobs(git, root, batch.to_vec())?);
     }
+    let mut plan = HistoryPlan::default();
     if compact_output && write_objects {
         // A conversion covers the live namespace, including absent documents
         // with tombstones. Don't silently erase an unknown journal owner.
-        for tree in &inventories {
+        let all_shared = super::shared_pathspec(super::Role::Main, "", true);
+        let mut local_ledgers: BTreeMap<String, ClockLedger> = BTreeMap::new();
+        for (index, tree) in inventories.iter().enumerate() {
             for (location, (_, oid)) in tree {
-                // Post-cutover remote REQ journals have their own checked
-                // publication scope. Do not sweep them into generic repair.
-                if compact && !known_ledgers.contains(location) {
+                if !known_ledgers.contains(location) {
                     let bytes = super::git_sync::blob_capped(git, root, oid, MAX_BYTES as u64)?;
                     let ledger = ClockLedger::parse_at(&bytes, location)?;
-                    if super::req_lanes::historical_delta(&ledger.file, [location]) {
+                    if compact && super::req_lanes::historical_delta(&ledger.file, [location]) {
+                        continue;
+                    }
+                    // The owner also stamped managed root files and private-to-owner
+                    // rule files. Convert their metadata on the branch that already
+                    // carries it, without sourcing or publishing document contents.
+                    if activation.is_some()
+                        && !key.independent
+                        && clocked_path(&ledger.file, &all_shared)
+                        && !clocked_path(&ledger.file, &key.scope)
+                    {
+                        if (ledger.format == COMPACT_FORMAT_VERSION) != compact {
+                            return Err(format!("{location}: wrong journal format for chronology"));
+                        }
+                        if index == 0 && !compact {
+                            ledger.require_unfrozen(now)?;
+                            let combined = local_ledgers
+                                .entry(ledger.file.clone())
+                                .or_insert_with(|| ClockLedger::new(&ledger.file));
+                            *combined = combined.merge(&ledger);
+                            plan.changes.push(FileChange {
+                                rel_path: location.into(),
+                                content: None,
+                            });
+                        }
                         continue;
                     }
                 }
@@ -1476,6 +1555,18 @@ fn recovery_plan(
                     return Err(format!("{location}: compact journal before chronology 3"));
                 }
             }
+        }
+        for (path, mut ledger) in local_ledgers {
+            ledger.format = COMPACT_FORMAT_VERSION;
+            plan.changes.push(FileChange {
+                rel_path: compact_ledger_path(&path)?.into(),
+                content: Some(committed_bytes(
+                    git,
+                    root,
+                    ledger.serialize()?.into_bytes(),
+                    "100644",
+                )?),
+            });
         }
     }
     let mut path_objects = BTreeMap::new();
@@ -1532,7 +1623,6 @@ fn recovery_plan(
             crate::sync::edit_clocks::read_pair(path, encoded.as_deref(), read)
         }
     };
-    let mut plan = HistoryPlan::default();
     if !migrate {
         if let Some((clock, owners)) = super::legacy_clock_owners(paths.keys())
             .into_iter()
@@ -1623,6 +1713,61 @@ fn recovery_plan(
                 ledgers.extend(parent);
             }
         }
+        let load = |oid: &str| match contents {
+            Some(contents) => Ok(Cow::Borrowed(contents[oid].as_slice())),
+            None => load_blobs(git, root, vec![oid])
+                .map(|mut batch| Cow::Owned(batch.remove(oid).unwrap())),
+        };
+        let first_activation = activation.is_none() && !compact_output && write_objects;
+        if first_activation
+            && uses_whole_file_clock(path)
+            && evidence.winners.is_empty()
+            && ledgers.iter().all(|l| l.entries.is_empty())
+        {
+            if let Some(oid) = oids.iter().flatten().next() {
+                for (tip, observed) in tips.iter().zip(&oids) {
+                    if observed.as_ref() == Some(oid) {
+                        continue;
+                    }
+                    // A newly enrolled branch may never have received this file.
+                    // A previously present file that disappeared is ambiguous.
+                    if observed.is_some()
+                        || !super::git_bytes(
+                            git,
+                            root,
+                            &[
+                                "--no-replace-objects",
+                                "--literal-pathspecs",
+                                "log",
+                                "-1",
+                                "--full-history",
+                                "--format=%H",
+                                tip,
+                            ],
+                            &[path.to_owned()],
+                        )?
+                        .is_empty()
+                    {
+                        return Err(format!(
+                            "{path}: enrolled branches disagree on the initial file"
+                        ));
+                    }
+                }
+                // A previously replicated file can have no author event in this repo.
+                // Its agreed initial bytes precede every real edit, including delayed edits.
+                let mut baseline = ClockLedger::new(path);
+                baseline.stamp(
+                    FILE_KEY,
+                    ClockEntry {
+                        h: value_hash(&load(oid)?),
+                        t: i64::MIN,
+                        src: "initial".into(),
+                        del: false,
+                    },
+                );
+                ledgers.push(baseline);
+            }
+        }
         if ledgers.is_empty() && evidence.winners.is_empty() {
             if (checkpoint.is_some() || cutover) && oids.iter().any(Option::is_some) {
                 return Err(format!(
@@ -1642,11 +1787,6 @@ fn recovery_plan(
         if compact_output {
             union.format = COMPACT_FORMAT_VERSION;
         }
-        let load = |oid: &str| match contents {
-            Some(contents) => Ok(Cow::Borrowed(contents[oid].as_slice())),
-            None => load_blobs(git, root, vec![oid])
-                .map(|mut batch| Cow::Owned(batch.remove(oid).unwrap())),
-        };
         if key.independent && !compact {
             for (tip, oid) in tips.iter().zip(&oids) {
                 let Some(oid) = oid else { continue };
@@ -1684,6 +1824,19 @@ fn recovery_plan(
             .filter(|oid| Some(*oid) != oids[0])
             .collect();
         let current = current.as_deref();
+        if first_activation && uses_whole_file_clock(path) {
+            let values = current
+                .map(|bytes| Ok(Cow::Borrowed(bytes)))
+                .into_iter()
+                .chain(candidates.iter().map(|oid| load(oid)));
+            if let Some(hash) = initial_text_binding(root, path, union.get(FILE_KEY), values)? {
+                union
+                    .entries
+                    .get_mut(FILE_KEY)
+                    .expect("translated existing stamp")
+                    .h = hash;
+            }
+        }
         let paired = if let Some(contents) = contents {
             let alternatives = candidates
                 .iter()
@@ -1719,7 +1872,7 @@ fn recovery_plan(
                     });
                 }
             }
-        } else if allow_seed_suppression {
+        } else if allow_seed_suppression || first_activation {
             let legacy = ledger_path(path);
             if legacy != clock
                 && trees[0].get(&legacy).is_some_and(|(_, oid)| {
@@ -2434,6 +2587,118 @@ fn check_journal_size(oid: &str, size: usize) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::sync::shared::test_support::{configure, g, gb, write};
+
+    #[test]
+    fn initial_windows_binding_requires_exact_eol_evidence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let path = "docs/server-api/contract.md";
+        let raw = "one\r\ntwo\n";
+        let clean = b"one\ntwo\n";
+        let stamp = ClockEntry {
+            h: value_hash(raw.as_bytes()),
+            t: 37,
+            src: "w:old".into(),
+            del: false,
+        };
+        let binding = |values: &[&[u8]]| {
+            initial_text_binding(
+                root,
+                path,
+                Some(&stamp),
+                values.iter().map(|b| Ok(Cow::Borrowed(*b))),
+            )
+            .unwrap()
+        };
+        write(root, path, raw);
+        assert_eq!(binding(&[clean]), Some(value_hash(clean)));
+        assert_eq!(binding(&[clean, raw.as_bytes()]), None);
+        write(root, path, "another edit\r\n");
+        assert_eq!(binding(&[clean]), None);
+        assert!(legacy_text_stamp_matches(
+            root,
+            path,
+            clean,
+            &value_hash(b"one\r\ntwo\r\n")
+        ));
+    }
+
+    #[test]
+    fn first_activation_carries_a_transport_copy_until_its_first_authored_edit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let path = "docs/server-api/contract.md";
+        g(root, &["init", "-qb", "dev"]);
+        configure(root);
+        g(root, &["commit", "--allow-empty", "-qm", "root"]);
+        write(root, path, "original\n");
+        g(root, &["add", path]);
+        g(
+            root,
+            &[
+                "-c",
+                &format!("user.name={}", super::super::SDH_COMMIT_NAME),
+                "-c",
+                &format!("user.email={}", super::super::SDH_COMMIT_EMAIL),
+                "commit",
+                "-qm",
+                "chore(sdh-sync): sync cross-repo files",
+            ],
+        );
+        let before = g(root, &["rev-parse", "HEAD"]);
+        let plan = |tip: &str, heads: BTreeSet<String>| {
+            recovery_changes(
+                &gb(),
+                root,
+                tip,
+                heads,
+                vec![
+                    "docs/server-api".into(),
+                    crate::sync::edit_clocks::CLOCKS_DIR.into(),
+                ],
+                BTreeSet::new(),
+                true,
+                super::super::unix_now(),
+                None,
+                false,
+            )
+        };
+        let stamps = |changes: Vec<FileChange>| {
+            let change = changes
+                .into_iter()
+                .find(|c| c.rel_path == Path::new(&ledger_path(path)))
+                .unwrap();
+            let Some(FileContent::Blob { sha: oid, .. }) = change.content else {
+                panic!("expected committed ledger")
+            };
+            ClockLedger::parse_at(
+                &super::super::cat_blob(&gb(), root, &oid).unwrap(),
+                &ledger_path(path),
+            )
+            .unwrap()
+        };
+        let empty_peer = g(root, &["rev-parse", "HEAD^"]);
+        let baseline = stamps(
+            plan(
+                &empty_peer,
+                BTreeSet::from([before.clone(), empty_peer.clone()]),
+            )
+            .unwrap(),
+        );
+        let observation = baseline.get(FILE_KEY).unwrap();
+        assert_eq!(observation.h, value_hash(b"original\n"));
+        assert_eq!(observation.src, "initial");
+        write(root, path, "author edit\n");
+        g(root, &["commit", "-qam", "edit contract"]);
+        let after = g(root, &["rev-parse", "HEAD"]);
+        let merged = stamps(plan(&after, BTreeSet::from([before, after.clone()])).unwrap());
+        let authored = merged.get(FILE_KEY).unwrap();
+        assert_eq!(authored.h, value_hash(b"author edit\n"));
+        assert_eq!(
+            authored.t.to_string(),
+            g(root, &["show", "-s", "--format=%at", "HEAD"])
+        );
+    }
 
     #[test]
     fn replay_windows_share_objects_and_keep_an_oversized_edit_together() {

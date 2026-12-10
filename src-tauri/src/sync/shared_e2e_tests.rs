@@ -484,6 +484,46 @@ fn compact_chronology_waits_for_authoritative_writer_and_retries_atomic_ref_reje
             status()
         );
     }
+    // Earlier owners clocked their own rule files. An address migration must
+    // keep the existing tombstone only on the branch that contained it.
+    let rule = "docs/sdh_skills/old-owner-rule.md";
+    let rule_clock = ledger_path(rule);
+    let mut rule_ledger = ClockLedger::new(rule);
+    rule_ledger.stamp(
+        FILE_KEY,
+        ClockEntry {
+            h: value_hash(b"removed rule"),
+            t: 1_767_225_599,
+            src: "old-owner".into(),
+            del: true,
+        },
+    );
+    let owner_tip = fx.remote_rev("dev").unwrap();
+    let with_rule = commit_files_onto_rev(
+        &git,
+        a,
+        &owner_tip,
+        &[FileChange {
+            rel_path: rule_clock.clone().into(),
+            content: Some(FileContent::Bytes(
+                rule_ledger.serialize().unwrap().into_bytes(),
+            )),
+        }],
+        "existing owner rule journal",
+        "Fixture",
+        "fixture@example.invalid",
+    )
+    .unwrap()
+    .unwrap();
+    g(
+        a,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{with_rule}:refs/heads/dev"),
+        ],
+    );
     helper("1.25.3");
     let pins = w.origin_refs();
     let hook = fx.origin.join("hooks/update");
@@ -520,6 +560,14 @@ fn compact_chronology_waits_for_authoritative_writer_and_retries_atomic_ref_reje
     assert_eq!(compact.activated_at, v2.activated_at);
     assert_eq!(compact.baseline_commit, v2.baseline_commit);
     for branch in ["dev", "helper-dev"] {
+        let migrated_rule = fx.remote_file(branch, &compact_ledger_path(rule).unwrap());
+        assert!(fx.remote_file(branch, &rule_clock).is_none());
+        if branch == "dev" {
+            let ledger = ClockLedger::parse(migrated_rule.unwrap().as_bytes(), rule).unwrap();
+            assert_eq!(ledger.entries, rule_ledger.entries);
+        } else {
+            assert!(migrated_rule.is_none());
+        }
         assert!(fx.remote_file(branch, &old).is_none());
         let content = fx.remote_file(branch, &new).unwrap();
         let compact_ledger = ClockLedger::parse_at(content.as_bytes(), &new).unwrap();

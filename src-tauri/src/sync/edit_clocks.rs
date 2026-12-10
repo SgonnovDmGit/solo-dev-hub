@@ -127,7 +127,8 @@ pub struct ClockEntry {
     /// sha256 of the value this stamp belongs to. Empty when unknown
     /// (legacy bootstrap edges); a mismatched hash invalidates the stamp.
     pub h: String,
-    /// UTC seconds of the edit decision.
+    /// UTC seconds of the edit decision. An agreed initial snapshot without
+    /// an authored edit uses i64::MIN and source "initial" so any edit wins.
     pub t: i64,
     /// Commit (or authoring marker) the decision is provenanced by — the
     /// deterministic tie-breaker when two stamps share `t`.

@@ -327,7 +327,13 @@ fn run(
     let checkout = |e| ChronologyStatus::retry("checkout", e);
     let network = |e| ChronologyStatus::retry("fetch", e);
     let authority = |e| ChronologyStatus::blocked("enrollment", e);
-    let proof = |e| ChronologyStatus::blocked("proof", e);
+    let proof = |e: String| {
+        if e.contains(edit_history::REPLAY_PENDING) {
+            ChronologyStatus::retry("proof", e)
+        } else {
+            ChronologyStatus::blocked("proof", e)
+        }
+    };
     let owner = state.shared_mode;
     let refresh = || fetch_heads(git, root).map_err(|e| e.to_string());
     let fetch = || refresh().map_err(network);
