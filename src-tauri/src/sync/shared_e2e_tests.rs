@@ -92,7 +92,7 @@ pub(super) fn arm_driver(dir: &Path) {
     let driver = format!(
         "[merge \"sdh\"]\n\tdriver = \"{e}\" --exact --nocapture sync::shared_e2e_tests::merge_driver_shim -- sdh-shim %O %A %B %P %S %X %Y\n\
          [merge \"sdhflat\"]\n\tdriver = \"{e}\" --exact --nocapture sync::shared_e2e_tests::merge_driver_shim -- sdh-shim-flat %O %A %B %P\n\
-         [merge \"sdhclocks\"]\n\tdriver = \"{e}\" --exact --nocapture sync::shared_e2e_tests::merge_driver_shim -- sdh-shim-clocks %O %A %B %P\n",
+         [merge \"sdhclocks\"]\n\tdriver = \"{e}\" --exact --nocapture sync::shared_e2e_tests::merge_driver_shim -- sdh-shim-clocks %O %A %B %P %S %X %Y\n",
         e = exe
     );
     fs::write(dir.join(".git").join("sdh-test-driver.config"), driver).unwrap();
@@ -174,6 +174,1070 @@ fn transport_preview_runs_the_driver_on_the_recipient_and_leaves_conflicts_untou
 // ---------------------------------------------------------------------------
 // The world
 // ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn maintenance_bootstraps_with_autosync_off_without_publishing_worktree_files() {
+    use crate::sync::edit_clocks::{
+        parse_protocol, COMPACT_CHRONOLOGY_VERSION, RECOVERED_CHRONOLOGY_VERSION,
+    };
+
+    const PROTOCOL: &str = ".sdh/protocol.json";
+    let w = World::new();
+    let fx = &w.fx;
+    let git = gb();
+    fx.main_db
+        .set_setting("auto_sync_enabled", "false")
+        .unwrap();
+    fx.main_db
+        .set_project_auto_sync(fx.project_id, false)
+        .unwrap();
+    let owner = || maintain_chronology(&fx.main_db, &git, fx.main_repo);
+    let helper = || maintain_chronology(&fx.helper_db, &git, fx.helper_repo);
+    let status = || maintenance_status(&fx.main_db, fx.main_repo);
+    let before = fx.remote_rev("dev").unwrap();
+
+    // A participant appearing first cannot publish from a local-only copy.
+    helper();
+    assert_eq!(
+        maintenance_status(&fx.helper_db, fx.helper_repo).phase,
+        "enrollment"
+    );
+    assert_eq!(fx.remote_rev("dev").as_deref(), Some(before.as_str()));
+    assert!(fx.remote_file("dev", PROTOCOL).is_none());
+    let scheduled = || {
+        maintenance_candidates(&fx.main_db)
+            .iter()
+            .any(|a| a.id == fx.main_repo)
+    };
+    assert!(!scheduled());
+
+    configure_shared_mode(&fx.main_db, &git, fx.main_repo, true, false).unwrap();
+    assert!(scheduled());
+    assert!(fx.remote_file("dev", ss::STRUCTURE_REL_PATH).is_none());
+    write(
+        &fx.main_dir,
+        "docs/ordinary-private.md",
+        "not a maintenance input\n",
+    );
+    owner();
+    assert!(fx.remote_file("dev", ss::STRUCTURE_REL_PATH).is_some());
+    assert!(fx
+        .remote_file("dev", ".sdh/app-versions/owner.json")
+        .is_some());
+    let remote_chronology = || {
+        let marker = fx
+            .remote_file("dev", PROTOCOL)
+            .unwrap_or_else(|| panic!("{:?}", status()));
+        parse_protocol(marker.as_bytes()).unwrap().chronology
+    };
+    assert_eq!(remote_chronology(), RECOVERED_CHRONOLOGY_VERSION);
+    owner();
+    assert_eq!(remote_chronology(), COMPACT_CHRONOLOGY_VERSION);
+    owner();
+    assert_eq!(status().state, "verified", "{:?}", status());
+    let verified_tip = fx.remote_rev("dev").unwrap();
+    let (commands, proofs) = fixture_maintenance_trace(&fx.main_db, &git, fx.main_repo);
+    assert_eq!(
+        commands,
+        [vec![
+            "-c",
+            "http.lowSpeedLimit=1000",
+            "-c",
+            "http.lowSpeedTime=30",
+            "fetch",
+            "origin",
+            "--prune",
+            "--no-tags",
+            "--refmap=",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ]]
+    );
+    assert_eq!(
+        proofs, 0,
+        "unchanged verified tips do not start historical proof"
+    );
+    assert_eq!(fx.remote_rev("dev").as_deref(), Some(verified_tip.as_str()));
+    // New enrollment, using the normal explicit request/approval boundary.
+    // Neither step may make a legacy snapshot travel with its metadata.
+    let mut discovery = ss::read_shared_import(&fx.helper_db, fx.helper_repo);
+    discovery.last_probe_unix = Some(0); // next role-less probe interval
+    ss::write_shared_import(&fx.helper_db, fx.helper_repo, &discovery).unwrap();
+    helper();
+    let helper_project = fx
+        .helper_db
+        .get_repository(fx.helper_repo)
+        .unwrap()
+        .project_id
+        .unwrap();
+    run_phase_a_with_chronology(&fx.helper_db, &git, helper_project)
+        .finish(&fx.helper_db, Some(&git));
+    let request = ".sdh/requests/helper.json";
+    assert!(fx.remote_file("dev", request).is_some());
+    let pending = fixture_queue_chronology_approval(
+        &fx.main_db,
+        Some(&git),
+        &fx.main_db.get_repository(fx.main_repo).unwrap(),
+        &fx.main_dir,
+        "owner",
+        "helper",
+    )
+    .unwrap();
+    assert!(!pending.published);
+    let (commands, _) = fixture_maintenance_trace(&fx.main_db, &git, fx.main_repo);
+    assert!(!commands.is_empty());
+    assert!(
+        fx.remote_file("helper-dev", PROTOCOL).is_some(),
+        "{:?}",
+        status()
+    );
+    assert!(fx.remote_file("dev", request).is_none());
+    owner();
+    assert!(ss::read_shared_import(&fx.main_db, fx.main_repo)
+        .chronology_approvals
+        .is_empty());
+    helper();
+    let (_, changed_proofs) = fixture_maintenance_trace(&fx.main_db, &git, fx.main_repo);
+    assert_eq!(
+        changed_proofs, 1,
+        "an enrolled writer's changed ref reopens proof"
+    );
+    assert_eq!(status().state, "verified", "{:?}", status());
+    assert!(fx.remote_file("dev", "docs/ordinary-private.md").is_none());
+    assert!(
+        fx.remote_file("dev", "docs/done.md").is_none(),
+        "no skeleton/mirror"
+    );
+    assert!(
+        !fx.main_db
+            .get_project(fx.project_id)
+            .unwrap()
+            .auto_sync_enabled
+    );
+    assert_eq!(
+        fx.main_db
+            .get_setting("auto_sync_enabled")
+            .unwrap()
+            .as_deref(),
+        Some("false")
+    );
+    w.check_origin();
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn compact_chronology_waits_for_authoritative_writer_and_retries_atomic_ref_rejection() {
+    use crate::git_sync::{commit_files_onto_rev, FileChange, FileContent};
+    use crate::sync::autocommit::{SDH_COMMIT_EMAIL, SDH_COMMIT_NAME};
+    use crate::sync::edit_clocks::{
+        compact_ledger_path, encoded_ledger_path, ledger_path, parse_protocol, value_hash,
+        ClockEntry, ClockLedger, FILE_KEY,
+    };
+    const PROTOCOL: &str = ".sdh/protocol.json";
+    let w = World::new();
+    let fx = &w.fx;
+    let git = gb();
+    let owner = |version| fixture_maintain_at_version(&fx.main_db, &git, fx.main_repo, version);
+    let helper =
+        |version| fixture_maintain_at_version(&fx.helper_db, &git, fx.helper_repo, version);
+    let status = || maintenance_status(&fx.main_db, fx.main_repo);
+    let a = &fx.main_dir;
+    configure_shared_mode(&fx.main_db, &git, fx.main_repo, true, true).unwrap();
+    write(
+        a,
+        ".sdh/requests/helper.json",
+        r#"{"login":"helper","branch":"helper-dev"}"#,
+    );
+    approve_join_request(&fx.main_db, Some(&git), fx.main_repo, "helper").unwrap();
+    g(&fx.helper_dir, &["push", "-q", "origin", "helper-dev"]);
+    let path = format!("docs/InOutBox/outbox/neighbor/{}--.md", "f".repeat(42));
+    let old = encoded_ledger_path(&path).unwrap();
+    let new = compact_ledger_path(&path).unwrap();
+    assert_eq!(old.len(), 180);
+    write(a, &path, "remove me\n");
+    g(a, &["add", "-f", &path]);
+    g(
+        a,
+        &[
+            "commit",
+            "-qm",
+            "add artifact",
+            "--date=2026-01-01T00:00:00Z",
+            "--",
+            &path,
+        ],
+    );
+    g(a, &["rm", "-q", "--", &path]);
+    g(
+        a,
+        &[
+            "commit",
+            "-qm",
+            "remove artifact",
+            "--date=2026-01-02T00:00:00Z",
+            "--",
+            &path,
+        ],
+    );
+    g(a, &["push", "-q", "origin", "dev"]);
+    owner("1.25.2");
+    helper("1.25.2"); // discovery
+    helper("1.25.2"); // authoritative declaration
+    owner("1.25.2"); // initial v2
+    owner("1.25.2"); // adopt
+    let old_protocol = || {
+        let text = fx.remote_file("dev", PROTOCOL).unwrap_or_else(|| {
+            panic!(
+                "owner {:?}; helper {:?}",
+                status(),
+                maintenance_status(&fx.helper_db, fx.helper_repo),
+            )
+        });
+        parse_protocol(text.as_bytes()).unwrap()
+    };
+    let v2 = old_protocol();
+    assert_eq!(v2.chronology, 2, "{:?}", status());
+    let before = fx.remote_file("dev", &old).unwrap();
+    let old_ledger = ClockLedger::parse_at(before.as_bytes(), &old).unwrap();
+    assert!(old_ledger.entries[FILE_KEY].del);
+
+    #[cfg(windows)]
+    let incomplete = {
+        let deep = fx._tmp.path().join("d".repeat(90));
+        fs::create_dir(&deep).unwrap();
+        let root = deep.join("late-owner");
+        let out = Command::new("git")
+            .args(["-c", "core.longpaths=false", "clone", "-qb", "dev"])
+            .arg(&fx.origin)
+            .arg(&root)
+            .output()
+            .unwrap();
+        let detail = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && detail.contains("Filename too long"),
+            "{detail}"
+        );
+        assert!(
+            !root.join(".git/index").exists(),
+            "baseline must leave no index"
+        );
+        g(&root, &["config", "core.longpaths", "false"]);
+        write(&root, "unrelated-local.txt", "retain me\n");
+        root
+    };
+
+    // A newer mirror on the wrong branch cannot clear the helper's gate.
+    write(
+        a,
+        ".sdh/app-versions/helper.json",
+        "{\"app_version\":\"1.25.3\"}\n",
+    );
+    g(a, &["add", "-f", ".sdh/app-versions/helper.json"]);
+    g(a, &["commit", "-qm", "mirror the helper declaration"]);
+    g(a, &["push", "-q", "origin", "dev"]);
+    owner("1.25.3");
+    assert_eq!(old_protocol(), v2);
+    assert_eq!(status().state, "verified", "{:?}", status());
+    assert!(fx.remote_file("dev", &new).is_none());
+
+    let notes = "docs/todo-notes.md";
+    let v2_notes = ledger_path(notes);
+    let v3_notes = compact_ledger_path(notes).unwrap();
+    let write_v2_edit = |parent: &str, word: &str, time, source: &str| {
+        let body = format!("{word}\n");
+        let binding = value_hash(format!("{parent}:{notes}").as_bytes());
+        let mut journal = ClockLedger::new(notes);
+        let entry = ClockEntry {
+            h: value_hash(body.as_bytes()),
+            t: time,
+            src: format!("{source}:{}", &binding[..16]),
+            del: false,
+        };
+        journal.stamp(FILE_KEY, entry.clone());
+        let set = |rel: &str, bytes: Vec<u8>| FileChange {
+            rel_path: rel.into(),
+            content: Some(FileContent::Bytes(bytes)),
+        };
+        let commit = commit_files_onto_rev(
+            &git,
+            a,
+            parent,
+            &[
+                set(notes, body.into_bytes()),
+                set(&v2_notes, journal.serialize().unwrap().into_bytes()),
+            ],
+            "chore(sdh-sync): sync shared files\n\nSDH-Participant: helper",
+            SDH_COMMIT_NAME,
+            SDH_COMMIT_EMAIL,
+        )
+        .unwrap()
+        .unwrap();
+        g(
+            a,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("{commit}:refs/heads/helper-dev"),
+            ],
+        );
+        (commit, entry)
+    };
+    let helper_v2_tip = fx.remote_rev("helper-dev").unwrap();
+    // The latter legacy stamp has a larger time and matches the text, but
+    // was introduced *after* the original v2 evidence fence.
+    let (accepted, writer_stamp) =
+        write_v2_edit(&helper_v2_tip, "valid writer", 1_767_225_600, "w2");
+    write_v2_edit(&accepted, "late legacy", 1_767_225_601, "w");
+    owner("1.25.3"); // both v2 readers still verify and repair
+    for branch in ["dev", "helper-dev"] {
+        assert_eq!(
+            fx.remote_file(branch, notes).as_deref(),
+            Some("valid writer\n"),
+            "{:?}",
+            status()
+        );
+    }
+    // Earlier owners clocked their own rule files. An address migration must
+    // keep the existing tombstone only on the branch that contained it.
+    let rule = "docs/sdh_skills/old-owner-rule.md";
+    let rule_clock = ledger_path(rule);
+    let mut rule_ledger = ClockLedger::new(rule);
+    rule_ledger.stamp(
+        FILE_KEY,
+        ClockEntry {
+            h: value_hash(b"removed rule"),
+            t: 1_767_225_599,
+            src: "old-owner".into(),
+            del: true,
+        },
+    );
+    let owner_tip = fx.remote_rev("dev").unwrap();
+    let with_rule = commit_files_onto_rev(
+        &git,
+        a,
+        &owner_tip,
+        &[FileChange {
+            rel_path: rule_clock.clone().into(),
+            content: Some(FileContent::Bytes(
+                rule_ledger.serialize().unwrap().into_bytes(),
+            )),
+        }],
+        "existing owner rule journal",
+        "Fixture",
+        "fixture@example.invalid",
+    )
+    .unwrap()
+    .unwrap();
+    g(
+        a,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{with_rule}:refs/heads/dev"),
+        ],
+    );
+    helper("1.25.3");
+    let pins = w.origin_refs();
+    let hook = fx.origin.join("hooks/update");
+    let original_hook = fs::read_to_string(&hook).unwrap();
+    fs::write(
+        &hook,
+        original_hook.replacen(
+            "#!/bin/sh\n",
+            "#!/bin/sh\n[ \"$1\" != refs/heads/helper-dev ] || exit 1\n",
+            1,
+        ),
+    )
+    .unwrap();
+    owner("1.25.3");
+    assert_eq!(
+        w.origin_refs(),
+        pins,
+        "one rejection must leave both refs intact"
+    );
+    let rejection = status();
+    assert!(
+        rejection
+            .detail
+            .as_ref()
+            .is_some_and(|detail| detail.contains("helper-dev") && detail.contains("hook declined")),
+        "{rejection:?}"
+    );
+    assert_eq!(old_protocol(), v2);
+    fs::write(&hook, original_hook).unwrap();
+
+    owner("1.25.3"); // fresh fetch and atomic retry
+    let compact = old_protocol();
+    assert_eq!(compact.chronology, 3, "{:?}", status());
+    assert_eq!(compact.activated_at, v2.activated_at);
+    assert_eq!(compact.baseline_commit, v2.baseline_commit);
+    for branch in ["dev", "helper-dev"] {
+        let migrated_rule = fx.remote_file(branch, &compact_ledger_path(rule).unwrap());
+        assert!(fx.remote_file(branch, &rule_clock).is_none());
+        if branch == "dev" {
+            let ledger = ClockLedger::parse(migrated_rule.unwrap().as_bytes(), rule).unwrap();
+            assert_eq!(ledger.entries, rule_ledger.entries);
+        } else {
+            assert!(migrated_rule.is_none());
+        }
+        assert!(fx.remote_file(branch, &old).is_none());
+        let content = fx.remote_file(branch, &new).unwrap();
+        let compact_ledger = ClockLedger::parse_at(content.as_bytes(), &new).unwrap();
+        assert_eq!(compact_ledger.entries, old_ledger.entries);
+        let notes_data = fx.remote_file(branch, &v3_notes).unwrap();
+        let journal = ClockLedger::parse_at(notes_data.as_bytes(), &v3_notes).unwrap();
+        assert_eq!(journal.entries[FILE_KEY], writer_stamp);
+        assert!(fx.remote_file(branch, &v2_notes).is_none());
+        assert!(fx.remote_file(branch, &path).is_none());
+        let tip = fx.remote_rev(branch).unwrap();
+        assert_eq!(
+            g(a, &["rev-parse", &format!("{tip}^")]),
+            pins[&format!("refs/heads/{branch}")]
+        );
+        assert_eq!(
+            g(
+                a,
+                &[
+                    "check-attr",
+                    &format!("--source={tip}"),
+                    "merge",
+                    "--",
+                    &new
+                ]
+            ),
+            format!("{new}: merge: sdhclocks")
+        );
+    }
+    let published = w.origin_refs();
+    owner("1.25.3"); // maintenance adopts the checked FF
+    helper("1.25.3");
+    assert_eq!(status().state, "verified", "{:?}", status());
+    assert_eq!(g(a, &["rev-parse", "HEAD"]), fx.remote_rev("dev").unwrap());
+    assert_eq!(
+        g(&fx.helper_dir, &["rev-parse", "HEAD"]),
+        fx.remote_rev("helper-dev").unwrap()
+    );
+    assert_eq!(w.origin_refs(), published);
+    #[cfg(windows)]
+    {
+        use crate::git_sync::transport::install_current_old_tree;
+
+        let head = g(&incomplete, &["rev-parse", "HEAD"]);
+        let base = fx.remote_rev("master").unwrap();
+        let target = fx.remote_rev("dev").unwrap();
+        g(&incomplete, &["fetch", "-q", "origin", "dev"]);
+        let still_incomplete = || {
+            assert!(!incomplete.join(".git/index").exists());
+            assert!(!incomplete.join(&old).try_exists().unwrap());
+        };
+        still_incomplete();
+        g(&incomplete, &["branch", "main", &head]);
+        g(&incomplete, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        assert!(
+            install_current_old_tree(&git, &incomplete, "main", &head, &target)
+                .unwrap_err()
+                .contains("protected branch")
+        );
+        still_incomplete();
+        g(&incomplete, &["symbolic-ref", "HEAD", "refs/heads/dev"]);
+        assert!(!install_current_old_tree(&git, &incomplete, "dev", &head, &base).unwrap());
+        still_incomplete();
+        assert_eq!(g(&incomplete, &["rev-parse", "HEAD"]), head);
+
+        fx.main_db
+            .set_repo_local_path(fx.main_repo, Some(incomplete.to_str().unwrap()))
+            .unwrap();
+        owner("1.25.3"); // restart/bind an incomplete old checkout after publication
+        assert_eq!(status().state, "verified", "{:?}", status());
+        assert_eq!(
+            g(&incomplete, &["rev-parse", "HEAD"]),
+            fx.remote_rev("dev").unwrap()
+        );
+        assert_eq!(
+            g(&incomplete, &["status", "--porcelain"]),
+            "?? unrelated-local.txt"
+        );
+        assert_eq!(
+            fs::read_to_string(incomplete.join("unrelated-local.txt")).unwrap(),
+            "retain me\n"
+        );
+        assert_eq!(g(&incomplete, &["config", "core.longpaths"]), "false");
+        assert!(incomplete.join(&new).is_file());
+        let fresh = incomplete.parent().unwrap().join("fresh");
+        g(
+            incomplete.parent().unwrap(),
+            &[
+                "-c",
+                "core.longpaths=false",
+                "clone",
+                "-qb",
+                "dev",
+                fx.origin.to_str().unwrap(),
+                fresh.to_str().unwrap(),
+            ],
+        );
+        g(&fresh, &["-c", "core.longpaths=false", "pull", "--ff-only"]);
+        assert_eq!(g(&fresh, &["status", "--porcelain"]), "");
+        assert!(fresh.join(&new).is_file());
+    }
+    let _version = fixture_writer_version_guard("1.25.3");
+    write(&fx.helper_dir, notes, "ordinary compact edit\n");
+    let out = run_project_sync_with_activation(
+        &fx.helper_db,
+        fx.helper_db
+            .get_repository(fx.helper_repo)
+            .unwrap()
+            .project_id
+            .unwrap(),
+        Some(w.helper_home.path().to_path_buf()),
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        fx.remote_file("helper-dev", notes).as_deref(),
+        Some("ordinary compact edit\n"),
+        "{out:?}",
+    );
+    let data = fx.remote_file("helper-dev", &v3_notes).unwrap();
+    let ledger = ClockLedger::parse_at(data.as_bytes(), &v3_notes).unwrap();
+    assert!(ledger.entries[FILE_KEY].src.starts_with("w2:"));
+    assert!(fx.remote_file("helper-dev", &v2_notes).is_none());
+    w.check_origin();
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn compact_chronology_unavailable_atomic_keeps_background_v2_import_working() {
+    use crate::git_sync::{
+        commit_files_onto_rev, fetch_shared_heads, FileChange, FileContent, NetError, NetErrorKind,
+    };
+    use crate::sync::autocommit::{SDH_COMMIT_EMAIL, SDH_COMMIT_NAME};
+    use crate::sync::clock_stamp::committed_edit_delta;
+    use crate::sync::edit_clocks::{ledger_path, parse_protocol, value_hash, PROTOCOL_PATH};
+
+    const BUGS: &str = "docs/bug-reports.md";
+    let w = World::new();
+    let fx = &w.fx;
+    let root = &fx.main_dir;
+    let git = gb();
+    let owner = |version| fixture_maintain_at_version(&fx.main_db, &git, fx.main_repo, version);
+    let status = || maintenance_status(&fx.main_db, fx.main_repo);
+    let chronology = || {
+        parse_protocol(fx.remote_file("dev", PROTOCOL_PATH).unwrap().as_bytes())
+            .unwrap()
+            .chronology
+    };
+    let bugs = || fx.main_db.list_bugs_by_repo(fx.main_repo, true).unwrap();
+
+    fx.main_db
+        .set_setting("auto_sync_enabled", "false")
+        .unwrap();
+    fx.main_db
+        .set_project_auto_sync(fx.project_id, false)
+        .unwrap();
+    configure_shared_mode(&fx.main_db, &git, fx.main_repo, true, false).unwrap();
+    owner("1.25.2");
+    owner("1.25.2");
+    assert_eq!(status().state, "verified", "{:?}", status());
+    assert_eq!(chronology(), 2);
+    assert!(bugs().is_empty());
+    let before = g(root, &["rev-parse", "HEAD"]);
+    assert_eq!(fx.remote_rev("dev").as_deref(), Some(before.as_str()));
+
+    // Another owner installation has already published a valid v2 bug edit
+    // and its 1.25.3 declaration. The local installation has not fetched it.
+    let body =
+        b"- B-000001 | 2026-12-01 | imported while v3 waits | minor | other | created | 0 | \n";
+    let mut journal =
+        committed_edit_delta(BUGS, None, Some(body), (b"", b""), 1_767_225_600).unwrap();
+    let binding = value_hash(format!("{before}:{BUGS}").as_bytes());
+    for entry in journal.entries.values_mut() {
+        entry.src = format!("w2:{}", &binding[..16]);
+    }
+    let change = |path: &str, bytes| FileChange {
+        rel_path: path.into(),
+        content: Some(FileContent::Bytes(bytes)),
+    };
+    let published_v2 = commit_files_onto_rev(
+        &git,
+        root,
+        &before,
+        &[
+            change(BUGS, body.to_vec()),
+            change(
+                &ledger_path(BUGS),
+                journal.serialize().unwrap().into_bytes(),
+            ),
+            change(
+                ".sdh/app-versions/owner.json",
+                b"{\"app_version\":\"1.25.3\"}\n".to_vec(),
+            ),
+        ],
+        "chore(sdh-sync): sync shared files\n\nSDH-Participant: Owner",
+        SDH_COMMIT_NAME,
+        SDH_COMMIT_EMAIL,
+    )
+    .unwrap()
+    .unwrap();
+    g(&fx.origin, &["config", "receive.advertiseAtomic", "false"]);
+    g(
+        root,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{published_v2}:refs/heads/dev"),
+        ],
+    );
+    assert_eq!(g(root, &["rev-parse", "HEAD"]), before);
+
+    let attempt_with_reobservation = |reobserve: &dyn Fn() -> Result<(), NetError>| {
+        let _version = fixture_writer_version_guard("1.25.3");
+        let fetches = std::cell::Cell::new(0);
+        fixture_maintenance_with_fetch(&fx.main_db, &git, fx.main_repo, &|git, root| {
+            fetches.set(fetches.get() + 1);
+            if fetches.get() == 2 {
+                reobserve()?;
+            }
+            fetch_shared_heads(git, root)
+        });
+        assert_eq!(fetches.get(), 2);
+        let waiting = status();
+        assert!(
+            waiting
+                .detail
+                .as_ref()
+                .unwrap()
+                .contains("does not support --atomic"),
+            "{waiting:?}"
+        );
+        assert_eq!(g(root, &["rev-parse", "HEAD"]), before, "{waiting:?}");
+        assert!(bugs().is_empty());
+        waiting.detail.unwrap()
+    };
+    let unknown = attempt_with_reobservation(&|| {
+        Err(NetError {
+            kind: NetErrorKind::Timeout,
+            message: "fixture post-push fetch timeout".into(),
+        })
+    });
+    assert!(
+        unknown.contains("cannot re-observe enrolled refs"),
+        "{unknown}"
+    );
+
+    let moved_v2 = commit_files_onto_rev(
+        &git,
+        root,
+        &published_v2,
+        &[change(
+            "ordinary.txt",
+            b"advance the owner ref during re-observation\n".to_vec(),
+        )],
+        "ordinary edit",
+        "Owner",
+        "owner@example.com",
+    )
+    .unwrap()
+    .unwrap();
+    let moved = attempt_with_reobservation(&|| {
+        g(
+            root,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("{moved_v2}:refs/heads/dev"),
+            ],
+        );
+        Ok(())
+    });
+    assert!(moved.contains("enrolled refs changed"), "{moved}");
+    let v2_refs = w.origin_refs();
+    owner("1.25.3");
+    let waiting = status();
+    assert!(
+        waiting
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("does not support --atomic")),
+        "{waiting:?}",
+    );
+    assert_eq!(waiting.state, "retrying", "{waiting:?}");
+    assert_eq!(w.origin_refs(), v2_refs);
+    assert_eq!(chronology(), 2);
+    assert_eq!(g(root, &["rev-parse", "HEAD"]), moved_v2, "{waiting:?}");
+    assert_eq!(bugs()[0].description, "imported while v3 waits");
+
+    g(&fx.origin, &["config", "receive.advertiseAtomic", "true"]);
+    let background_pass = || {
+        let _version = fixture_writer_version_guard("1.25.3");
+        let ticket = maintenance_candidates(&fx.main_db)
+            .into_iter()
+            .find(|a| a.id == fx.main_repo)
+            .expect("automatic maintenance remains scheduled with autosync off");
+        run_chronology_attempt(&fx.main_db, &git, ticket);
+    };
+    background_pass();
+    assert_eq!(chronology(), 3, "{:?}", status());
+    background_pass();
+    assert_eq!(status().state, "verified", "{:?}", status());
+    assert_eq!(
+        fx.remote_rev("dev").unwrap(),
+        g(root, &["rev-parse", "HEAD"])
+    );
+    assert_eq!(bugs().len(), 1);
+    w.check_origin();
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn compact_chronology_recovers_missing_origin_only_with_independent_deltas() {
+    use crate::git_sync::{commit_files_onto_rev, FileChange, FileContent};
+    use crate::sync::autocommit::{SDH_COMMIT_EMAIL, SDH_COMMIT_NAME};
+    use crate::sync::edit_clocks::{
+        compact_ledger_path, ledger_path, parse_protocol, value_hash, ClockEntry, ClockLedger,
+        FILE_KEY, PROTOCOL_PATH,
+    };
+    const PATH: &str = "docs/todo-notes.md";
+    for manual in [true, false] {
+        let w = World::new();
+        let fx = &w.fx;
+        let root = &fx.main_dir;
+        let git = gb();
+        configure_shared_mode(&fx.main_db, &git, fx.main_repo, true, true).unwrap();
+        let structure = fs::read(root.join(ss::STRUCTURE_REL_PATH)).unwrap();
+        g(root, &["add", "-f", ss::STRUCTURE_REL_PATH]);
+        g(root, &["commit", "-qm", "trusted owner structure"]);
+        write(root, PATH, "snapshot data\n");
+        g(root, &["add", "-f", PATH]);
+        if manual {
+            g(
+                root,
+                &[
+                    "commit",
+                    "-qm",
+                    "real author delta",
+                    "--date=2026-01-01T00:00:00Z",
+                ],
+            );
+        } else {
+            g(
+                root,
+                &[
+                    "-c",
+                    &format!("user.name={SDH_COMMIT_NAME}"),
+                    "-c",
+                    &format!("user.email={SDH_COMMIT_EMAIL}"),
+                    "commit",
+                    "-qm",
+                    "chore(sdh-sync): sync shared files",
+                    "-m",
+                    "SDH-Participant: Owner",
+                ],
+            );
+        }
+        let old = g(root, &["rev-parse", "HEAD"]);
+        let mut journal = ClockLedger::new(PATH);
+        journal.stamp(
+            FILE_KEY,
+            ClockEntry {
+                h: value_hash(b"snapshot data\n"),
+                t: 42,
+                src: "unproved".into(),
+                del: false,
+            },
+        );
+        let patch = |rel: &str, content: Vec<u8>| FileChange {
+            rel_path: rel.into(),
+            content: Some(FileContent::Bytes(content)),
+        };
+        let version = "{\"app_version\":\"1.25.3\"}\n";
+        let orphan = commit_files_onto_rev(
+            &git, root, &old, &[
+                patch(PROTOCOL_PATH, serde_json::to_vec(&serde_json::json!({
+                    "chronology": 2, "activated_at": "2026-12-01T00:00:00Z", "baseline_commit": old,
+                })).unwrap()),
+                patch(&ledger_path(PATH), journal.serialize().unwrap().into_bytes()),
+                patch(".sdh/app-versions/owner.json", version.as_bytes().to_vec()),
+                patch(ss::STRUCTURE_REL_PATH, structure),
+            ], "unproved old marker", "Fixture", "fixture@example.invalid",
+        ).unwrap().unwrap();
+        g(
+            root,
+            &["push", "-q", "origin", &format!("{orphan}:refs/heads/dev")],
+        );
+        let attempt = || fixture_maintain_at_version(&fx.main_db, &git, fx.main_repo, "1.25.3");
+        let status = || maintenance_status(&fx.main_db, fx.main_repo);
+        attempt();
+        let protocol =
+            parse_protocol(fx.remote_file("dev", PROTOCOL_PATH).unwrap().as_bytes()).unwrap();
+        if manual {
+            assert_eq!(protocol.chronology, 3, "{:?}", status());
+            assert_eq!(protocol.baseline_commit, orphan);
+            let new = compact_ledger_path(PATH).unwrap();
+            let text = fx.remote_file("dev", &new).unwrap();
+            let entry = ClockLedger::parse_at(text.as_bytes(), &new)
+                .unwrap()
+                .entries
+                .remove(FILE_KEY)
+                .unwrap();
+            assert_eq!(entry.t, 1_767_225_600);
+            assert!(entry.src.starts_with("m:"));
+            assert_eq!(
+                fx.remote_file("dev", PATH).as_deref(),
+                Some("snapshot data\n")
+            );
+            let published = fx.remote_rev("dev").unwrap();
+            attempt();
+            assert_eq!(status().state, "verified", "{:?}", status());
+            assert_eq!(fx.remote_rev("dev").unwrap(), published);
+        } else {
+            assert_eq!(protocol.chronology, 2);
+            assert_eq!(fx.remote_rev("dev").unwrap(), orphan);
+            let status = status();
+            assert_eq!(status.state, "blocked", "{status:?}");
+            assert!(status.detail.unwrap().contains(PATH));
+        }
+        w.check_origin();
+    }
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn patched_chronology_maintenance_holds_stale_positional_docs_until_the_writer_arrives() {
+    const REL: &str = "docs/todo.md";
+    const BUGS: &str = "docs/bug-reports.md";
+    let bug_id = format!("B-{:06}", ss::FIRST_PARTICIPANT_BAND);
+    const PROTOCOL: &str = ".sdh/protocol.json";
+    let w = World::new();
+    let fx = &w.fx;
+    let git = gb();
+    configure_shared_mode(&fx.main_db, &git, fx.main_repo, true, true).unwrap();
+    write(
+        &fx.main_dir,
+        ".sdh/requests/helper.json",
+        r#"{"login":"helper","branch":"helper-dev"}"#,
+    );
+    approve_join_request(&fx.main_db, Some(&git), fx.main_repo, "helper").unwrap();
+    let a = &fx.main_dir;
+    let b = &fx.helper_dir;
+    let original = format!(
+        "Ordinary paragraph to remove.\n\nKeep this note.\n\n{}",
+        task_line("T-000001", "seed", "open")
+    );
+    let base_time = chrono::Utc::now().timestamp() - 60;
+    let commit = |dir: &Path, rel: &str, text: &str, subject: &str, offset: i64| {
+        write(dir, rel, text);
+        g(dir, &["add", "-f", rel]);
+        let date = format!("--date=@{} +0000", base_time + offset);
+        g(dir, &["commit", "-qm", subject, &date, "--", rel]);
+    };
+    commit(
+        a,
+        REL,
+        &original,
+        "initialize independent prose and row",
+        10,
+    );
+    commit(
+        a,
+        BUGS,
+        &format!("- {bug_id} | 2026-12-01 | pinned bug | minor | other | created | 0 | \n"),
+        "add a bug in the committed snapshot",
+        20,
+    );
+    g(a, &["push", "-q", "origin", "dev"]);
+    g(b, &["fetch", "-q", "origin"]);
+    g(b, &["merge", "-q", "--ff-only", "origin/dev"]);
+    commit(
+        a,
+        REL,
+        &original.replace("Ordinary paragraph to remove.\n\n", ""),
+        "delete only the paragraph",
+        30,
+    );
+    g(a, &["push", "-q", "origin", "dev"]);
+    commit(
+        b,
+        REL,
+        &original.replace("| open |", "| review |"),
+        "edit only the task",
+        40,
+    );
+    g(b, &["push", "-q", "origin", "helper-dev"]);
+    // This scenario exercises the 1.25.2 writer prerequisite and v2
+    // historical recovery. Compact migration has its own lifecycle tests.
+    let owner = || fixture_maintain_at_version(&fx.main_db, &git, fx.main_repo, "1.25.2");
+    let helper = || fixture_maintain_at_version(&fx.helper_db, &git, fx.helper_repo, "1.25.2");
+    let status = |db, id| maintenance_status(db, id);
+    let helper_tip = fx.remote_rev("helper-dev").unwrap();
+    owner();
+    assert_eq!(status(&fx.main_db, fx.main_repo).phase, "writers");
+    assert!(fx.remote_file("dev", PROTOCOL).is_none());
+    let held_dev = fx.remote_rev("dev").unwrap();
+    let held = run_phase_a_with_chronology(&fx.main_db, &git, fx.project_id)
+        .finish(&fx.main_db, Some(&git));
+    assert!(
+        held.issues
+            .iter()
+            .any(|i| i.target.as_deref() == Some(PROTOCOL)),
+        "{:?}",
+        held.issues
+    );
+    assert_eq!(fx.remote_rev("dev").as_deref(), Some(held_dev.as_str()));
+    assert_eq!(
+        fx.remote_rev("helper-dev").as_deref(),
+        Some(helper_tip.as_str())
+    );
+    assert!(fx
+        .main_db
+        .list_bugs_by_repo(fx.main_repo, true)
+        .unwrap()
+        .is_empty());
+
+    helper(); // discover the trusted structure
+    helper(); // the known-shared lane can now publish its writer version
+    assert_eq!(status(&fx.helper_db, fx.helper_repo).state, "retrying");
+    assert_eq!(fx.remote_rev("dev").as_deref(), Some(held_dev.as_str()));
+    assert!(fx
+        .remote_file("helper-dev", ".sdh/app-versions/helper.json")
+        .is_some());
+    // Compatibility is now sufficient, but a checkout-only bad marker is
+    // not evidence. Hold it byte-for-byte and do not import the pending bug.
+    write(a, PROTOCOL, "not an activation candidate\n");
+    owner();
+    let blocked = status(&fx.main_db, fx.main_repo);
+    assert_eq!(blocked.state, "blocked", "{blocked:?}");
+    assert!(blocked.detail.unwrap().contains(PROTOCOL));
+    assert_eq!(fx.remote_rev("dev").as_deref(), Some(held_dev.as_str()));
+    assert!(fx
+        .main_db
+        .list_bugs_by_repo(fx.main_repo, true)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        fs::read_to_string(a.join(PROTOCOL)).unwrap(),
+        "not an activation candidate\n"
+    );
+    fs::remove_file(a.join(PROTOCOL)).unwrap();
+    owner();
+    assert!(
+        fx.remote_file("dev", PROTOCOL).is_some(),
+        "{:?}",
+        status(&fx.main_db, fx.main_repo)
+    );
+    g(a, &["merge", "-q", "--ff-only", "origin/dev"]); // isolated checkout now carries the verified commit
+    let repo = fx.main_db.get_repository(fx.main_repo).unwrap();
+    let snapshot = chronology_for_mirror(&fx.main_db, &repo, &[REL, "docs/done.md", BUGS])
+        .unwrap()
+        .unwrap();
+    fx.main_db
+        .set_bugs_migrated_at(fx.main_repo, "2026-12-01T00:00:00Z")
+        .unwrap();
+    // Change the exact files the old readers would reopen after a boolean
+    // gate: the docs, the task ledger, and the number-band attribution.
+    let dirty_bug =
+        format!("- {bug_id} | 2026-12-01 | dirty local text | minor | other | testing | 9 | \n");
+    let dirty_todo = task_line("T-000099", "pending local only", "open");
+    write(a, BUGS, &dirty_bug);
+    write(a, REL, &dirty_todo);
+    let clocks = crate::sync::edit_clocks::ledger_path(REL);
+    let old_clocks = fs::read(a.join(&clocks)).ok();
+    write(a, &clocks, "not a ledger");
+    let old_structure = fs::read_to_string(a.join(ss::STRUCTURE_REL_PATH)).unwrap();
+    write(
+        a,
+        ss::STRUCTURE_REL_PATH,
+        &old_structure.replace("\"helper\"", "\"impostor\""),
+    );
+    super::reconcile_bugs_for_snapshot(&fx.main_db, &repo, Some(&snapshot)).unwrap();
+    super::sync_tasks_for_snapshot(&fx.main_db, &repo, Some(&snapshot)).unwrap();
+    let bugs = fx.main_db.list_bugs_by_repo(fx.main_repo, true).unwrap();
+    assert_eq!(
+        (bugs[0].description.as_str(), bugs[0].status.as_str()),
+        ("pinned bug", "created")
+    );
+    assert_eq!(
+        fx.main_db
+            .list_tasks_by_repo(fx.main_repo, "todo")
+            .unwrap()
+            .len(),
+        1
+    );
+    let events = fx
+        .main_db
+        .read_timeline_filtered(
+            &TimelineFilter {
+                start_date: "1970-01-01".into(),
+                end_date: "2100-01-01".into(),
+                event_kinds: None,
+                project_ids: None,
+                repo_ids: Some(vec![fx.main_repo]),
+                search: None,
+                author: None,
+                author_is_me: false,
+            },
+            0,
+            100,
+        )
+        .unwrap();
+    assert!(events
+        .iter()
+        .any(|e| e.bug_display_id.as_deref() == Some(&bug_id)
+            && e.author.as_deref() == Some("helper")
+            && e.event_type == "created"));
+    assert_eq!(fs::read_to_string(a.join(BUGS)).unwrap(), dirty_bug);
+    assert_eq!(fs::read_to_string(a.join(REL)).unwrap(), dirty_todo);
+    match old_clocks {
+        Some(bytes) => fs::write(a.join(&clocks), bytes).unwrap(),
+        None => fs::remove_file(a.join(&clocks)).unwrap(),
+    }
+    write(a, ss::STRUCTURE_REL_PATH, &old_structure);
+    let refs = w.origin_refs();
+    for _ in 0..2 {
+        owner();
+        helper();
+        for branch in ["dev", "helper-dev"] {
+            let text = fx.remote_file(branch, REL).unwrap();
+            assert!(
+                !text.contains("Ordinary paragraph to remove."),
+                "{branch}: {text}"
+            );
+            assert!(
+                text.contains("Keep this note.") && text.contains("| review |"),
+                "{branch}: {text}"
+            );
+        }
+        assert_eq!(
+            refs,
+            w.origin_refs(),
+            "no repeated repair or positional transport"
+        );
+    }
+    assert_eq!(
+        status(&fx.main_db, fx.main_repo).state,
+        "verified",
+        "{:?}",
+        status(&fx.main_db, fx.main_repo)
+    );
+    assert_eq!(
+        status(&fx.helper_db, fx.helper_repo).state,
+        "verified",
+        "{:?}",
+        status(&fx.helper_db, fx.helper_repo)
+    );
+    assert_eq!(
+        fx.main_db.list_bugs_by_repo(fx.main_repo, true).unwrap()[0].description,
+        "pinned bug"
+    );
+    assert!(fs::read_to_string(a.join(BUGS))
+        .unwrap()
+        .contains("dirty local text"));
+    w.check_origin();
+}
 
 #[test]
 #[ignore = "spawns git: slow on Windows; run with --include-ignored"]
@@ -328,10 +1392,12 @@ fn automatic_activation_retries_verified_residue_without_publishing_it() {
             "{p}"
         );
     }
+    let recovered = settle_fixture_history_recovery(&w);
+    assert_eq!(w.fx.remote_file("dev", todo_path).unwrap(), repaired);
     w.sync_owner();
-    assert_eq!(w.fx.remote_rev("dev").as_deref(), Some(activated.as_str()));
+    assert_eq!(w.fx.remote_rev("dev").as_deref(), Some(recovered.as_str()));
     pull();
-    assert_eq!(g(follower, &["rev-parse", "HEAD"]), activated);
+    assert_eq!(g(follower, &["rev-parse", "HEAD"]), recovered);
 
     // A newer hand-authored re-add must win. Publish the owner's updated
     // version with it so this fixture also enters the active repair path.
@@ -381,6 +1447,254 @@ fn automatic_activation_retries_verified_residue_without_publishing_it() {
 
 #[test]
 #[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn req_close_survives_a_rejected_shared_publication_and_keeps_other_lanes() {
+    use crate::sync::edit_clocks::{ledger_locations, ClockEntry, ClockLedger, FILE_KEY};
+
+    let mut w = World::new();
+    w.auto_activate = false;
+    let fx = &w.fx;
+    let root = &fx.main_dir;
+    let sender_root = tempfile::tempdir().unwrap();
+    let sender = sender_root.path();
+    let body = "REQ-141_exact.md";
+    let response = "REQ-141_exact.response.md";
+    let marker = "REQ-141_exact.impl.md";
+    let unified = "docs/InOutBox/inbox/client";
+    let legacy = "docs/client-requirements/client";
+    let sender_out = "docs/InOutBox/outbox/api";
+    let sender_legacy = "docs/backend-requirements";
+    let copies: Vec<_> = [unified, legacy]
+        .into_iter()
+        .flat_map(|dir| [body, response, marker].map(move |f| format!("{dir}/{f}")))
+        .collect();
+    let act = |dir: &Path, name: &str, bytes: &str| write(dir, name, bytes);
+    for (index, path) in copies.iter().enumerate() {
+        act(
+            root,
+            path,
+            ["original sender revision\n", "approved\n", ""][index % 3],
+        );
+    }
+    let neighbors = [
+        (
+            "docs/InOutBox/inbox/unrelated/REQ-141_exact.md",
+            "different sender\n",
+        ),
+        (
+            "docs/InOutBox/inbox/unrelated/REQ-141_exact.response.md",
+            "other reply\n",
+        ),
+        (
+            "docs/InOutBox/inbox/unrelated/REQ-141_exact.impl.md",
+            "other marker\n",
+        ),
+        ("docs/InOutBox/inbox/client/NOTE-142_keep.md", "note\n"),
+        (
+            "docs/InOutBox/inbox/client/HANDOFF-143_keep.md",
+            "handoff\n",
+        ),
+        ("docs/InOutBox/pact/client/PACT-144_keep.md", "pact\n"),
+        (
+            "docs/InOutBox/inbox/client/ANNOUNCE-145_keep.md",
+            "announce\n",
+        ),
+        ("docs/InOutBox/registry/client.md", "registry\n"),
+        (
+            "docs/client-requirements/client/registry.md",
+            "legacy registry\n",
+        ),
+    ];
+    for (path, data) in neighbors {
+        act(root, path, data);
+    }
+    g(root, &["add", "-f", unified, legacy, "docs/InOutBox"]);
+    g(root, &["commit", "-qm", "receipts and stale mirrors"]);
+    g(root, &["push", "-q", "origin", "dev"]);
+    // Settle shared topology before starting the close transaction.
+    // Attaching the sender checkout later is local configuration only.
+    let client = fx
+        .main_db
+        .upsert_repository("Owner/client", None, None, None, None, None)
+        .map(|r| fx.main_db.bump_repo_id(r.id))
+        .unwrap();
+    fx.main_db
+        .assign_repository(client, Some(fx.project_id), Some("client"))
+        .unwrap();
+    w.join();
+    assert!(
+        fixture_activate_chronology(&fx.main_db, &gb(), fx.main_repo)
+            .unwrap()
+            .pushed
+    );
+    settle_fixture_history_recovery(&w);
+    let independent = [
+        (format!("{unified}/{body}"), "independent revision\n"),
+        (format!("{unified}/{response}"), "independent answer\n"),
+        (format!("{unified}/{marker}"), "independent marker\n"),
+    ];
+    let helper = &fx.helper_dir;
+    g(helper, &["pull", "-q", "--ff-only", "origin", "helper-dev"]);
+    for (path, data) in &independent {
+        act(helper, path, data);
+    }
+    let independent_paths: Vec<_> = independent.iter().map(|(path, _)| path.as_str()).collect();
+    let mut commit = vec!["commit", "-qm", "author independent REQ revision", "--"];
+    commit.extend(&independent_paths);
+    g(helper, &commit);
+    g(helper, &["push", "-q", "origin", "helper-dev"]);
+    w.sync_owner(); // let ordinary chronology prove the independent author delta
+    let clock_at = |branch: &str, path: &str| -> Option<ClockEntry> {
+        ledger_locations(path)
+            .filter_map(|p| {
+                fx.remote_file(branch, &p)
+                    .map(|content| ClockLedger::parse_at(content.as_bytes(), &p).unwrap())
+            })
+            .reduce(|a, b| a.merge(&b))
+            .and_then(|l| l.get(FILE_KEY).cloned())
+    };
+    let independent_clock = clock_at("helper-dev", &independent[0].0).unwrap();
+    assert!(!independent_clock.del);
+    g(sender, &["init", "-qb", "own"]);
+    configure(sender);
+    act(
+        sender,
+        &format!("{sender_out}/{body}"),
+        "original sender revision\n",
+    );
+    act(sender, &format!("{sender_out}/{response}"), "approved\n");
+    act(sender, &format!("{sender_out}/{marker}"), "");
+    act(
+        sender,
+        &format!("{sender_legacy}/{body}"),
+        "original sender revision\n",
+    );
+    act(sender, &format!("{sender_legacy}/{response}"), "approved\n");
+    g(sender, &["add", "-f", "."]);
+    g(
+        sender,
+        &[
+            "commit",
+            "-qm",
+            "sender explicitly closes its exact request",
+        ],
+    );
+    let sender_time = g(sender, &["show", "-s", "--format=%at", "HEAD"])
+        .parse::<i64>()
+        .unwrap();
+    assert!(
+        independent_clock.t <= sender_time,
+        "the other revision must predate the effective close stamp"
+    );
+    fx.main_db
+        .set_repo_local_path(client, sender.to_str())
+        .unwrap();
+    act(root, "staged-unrelated.txt", "keep\n");
+    g(root, &["add", "staged-unrelated.txt"]);
+
+    let deny = fx.origin.join("hooks/pre-receive");
+    fs::write(&deny, "#!/bin/sh\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&deny, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let before = fx.remote_rev("dev");
+    let closed = w.sync_owner();
+    assert!(
+        closed.auto_closed.iter().any(|n| n == body),
+        "{:?}",
+        closed.errors
+    );
+    assert!(!sender.join(sender_out).join(marker).exists());
+    for dir in [sender_out, sender_legacy] {
+        for file in [body, response] {
+            assert!(
+                !sender.join(dir).join(file).exists(),
+                "{dir}/{file} must be pruned as an exact duplicate"
+            );
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(root.join(unified).join(body))
+            .ok()
+            .as_deref(),
+        Some(independent[0].1),
+        "closing the original revision must not touch the genuine branch edit"
+    );
+    assert_eq!(
+        fx.remote_rev("dev"),
+        before,
+        "receive hook rejected publication"
+    );
+    assert_eq!(
+        g(root, &["diff", "--cached", "--name-only"]),
+        "staged-unrelated.txt"
+    );
+
+    fs::remove_file(&deny).unwrap();
+    for _ in 0..2 {
+        w.sync_owner();
+        w.sync_helper();
+    }
+    let receipt_key = format!("req-close/v1/{client}/{}", fx.main_repo);
+    assert_eq!(
+        fx.main_db.get_setting(&receipt_key).unwrap(),
+        None,
+        "the independent revision must not hold the original receipt open"
+    );
+    for branch in ["dev", "helper-dev"] {
+        for path in &copies {
+            if let Some((_, data)) = independent.iter().find(|(p, _)| p == path) {
+                assert_eq!(
+                    fx.remote_file(branch, path).as_deref().map(str::trim),
+                    Some(data.trim()),
+                    "{branch}:{path} is a separate body revision or its companion",
+                );
+                continue;
+            }
+            assert_eq!(fx.remote_file(branch, path), None, "{branch}:{path}");
+            assert!(
+                clock_at(branch, path).is_some_and(|e| e.del),
+                "{branch}:{path} needs a tombstone"
+            );
+        }
+        for (path, data) in neighbors {
+            assert_eq!(
+                fx.remote_file(branch, path).as_deref().map(str::trim),
+                Some(data.trim()),
+                "{branch}:{path}"
+            );
+        }
+    }
+    let settled = ["dev", "helper-dev"].map(|branch| fx.remote_rev(branch));
+    assert_eq!(
+        clock_at("helper-dev", &independent[0].0),
+        Some(independent_clock)
+    );
+    let pass = w.sync_owner();
+    let after = ["dev", "helper-dev"].map(|branch| fx.remote_rev(branch));
+    assert_eq!(
+        after,
+        settled,
+        "settled close must not publish repairs on either branch: {:?}; changes: {:?}",
+        pass.errors,
+        settled
+            .iter()
+            .zip(&after)
+            .filter_map(|(before, after)| before.as_ref().zip(after.as_ref()))
+            .map(|(before, after)| (
+                g(
+                    &fx.origin,
+                    &["log", "--format=%s", &format!("{before}..{after}")]
+                ),
+                g(&fx.origin, &["diff", "--name-status", before, after]),
+            ))
+            .collect::<Vec<_>>(),
+    );
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
 fn owner_accepts_a_later_manual_revert_but_repairs_an_sdh_transport_copy() {
     use crate::git_sync::{commit_files_onto_rev, FileChange, FileContent};
     use crate::sync::autocommit::{SDH_COMMIT_EMAIL, SDH_COMMIT_NAME};
@@ -396,7 +1710,7 @@ fn owner_accepts_a_later_manual_revert_but_repairs_an_sdh_transport_copy() {
     let new = old.replace("| open |", "| review |");
     assert_ne!(old, new);
     assert!(
-        crate::sync::shared::activate_chronology(&fx.main_db, &gb(), fx.main_repo)
+        fixture_activate_chronology(&fx.main_db, &gb(), fx.main_repo)
             .unwrap()
             .pushed
     );
@@ -571,6 +1885,675 @@ fn merge_installs_the_clocked_tree_when_the_remote_bytes_equal_base() {
     assert!(g(d, &["status", "--porcelain"]).is_empty());
 }
 
+/// The legacy test activation writes chronology 1. Finish its one-time
+/// conversion before pinning a settled ref.
+fn settle_fixture_history_recovery(w: &World) -> String {
+    use crate::sync::edit_clocks::{
+        parse_protocol, CHRONOLOGY_VERSION, PROTOCOL_PATH, RECOVERED_CHRONOLOGY_VERSION,
+    };
+
+    let fx = &w.fx;
+    let current = || {
+        parse_protocol(fx.remote_file("dev", PROTOCOL_PATH).unwrap().as_bytes())
+            .unwrap()
+            .chronology
+    };
+    if current() == CHRONOLOGY_VERSION {
+        let before = fx.remote_rev("dev").unwrap();
+        let pass = w.sync_owner();
+        let after = fx.remote_rev("dev").unwrap();
+        assert_eq!(current(), RECOVERED_CHRONOLOGY_VERSION, "{:?}", pass.errors);
+        assert_eq!(g(&fx.origin, &["rev-parse", &format!("{after}^")]), before);
+    }
+    assert_eq!(current(), RECOVERED_CHRONOLOGY_VERSION);
+    let recovered = fx.remote_rev("dev").unwrap();
+    let root = &fx.main_dir;
+    g(root, &["fetch", "-q", "origin"]);
+    g(root, &["merge", "-q", "--ff-only", "origin/dev"]);
+    assert_eq!(g(root, &["rev-parse", "HEAD"]), recovered);
+    recovered
+}
+
+fn check_parked_todo_transport(dirty_private: bool) {
+    use crate::git_sync::{
+        commit_files_onto_rev, push_refs_checked, FileChange, FileContent, PushOutcome,
+    };
+    use crate::sync::autocommit::{SDH_COMMIT_EMAIL, SDH_COMMIT_NAME};
+    use crate::sync::edit_clocks::{
+        ledger_path, parse_protocol, ClockLedger, CHRONOLOGY_VERSION, COMPACT_CHRONOLOGY_VERSION,
+        PROTOCOL_PATH,
+    };
+
+    const REL: &str = "docs/todo.md";
+    let mut w = World::new();
+    w.auto_activate = false;
+    let fx = &w.fx;
+    let owner = &fx.main_dir;
+    let writer = &fx.helper_dir;
+    w.owner_shares();
+    write(
+        owner,
+        ".sdh/requests/helper.json",
+        r#"{"login":"helper","branch":"helper-dev"}"#,
+    );
+    approve_join_request(&fx.main_db, Some(&gb()), fx.main_repo, "helper").unwrap();
+    w.sync_helper();
+    w.sync_owner();
+    g(writer, &["config", "user.name", "Participant"]);
+    let start = chrono::Utc::now().timestamp();
+    let task = task_line("T-500019", "Постоянный журнал локальных операций", "open");
+    let media = task_line("T-000013", "Локальные медиа-инструменты", "open");
+    let media_goal = "Цель к 1.0 по владельцу: локальные медиа-инструменты.\n\n";
+    let old_slot =
+        "## v0.6.0 — агентский кодинг, часть 3: терминал и оболочки (владелец 2026-11-23)\n\n";
+    let new_slot =
+        "## v0.7.0 — агент: журнал операций и фоновые процессы (владелец 2026-12-02)\n\n";
+    let goal = "## v1.0.0 — базовый AI-кодинг и генерация медиа (цель владельца 2026-11-04)\n\n";
+    let old_note = "Слот релиза перенесён.\n\n";
+    let original = format!("# Todo\n\n{old_slot}{old_note}{task}\n{new_slot}{goal}");
+    let media_edit = format!("{original}{media_goal}{media}");
+    let moved = media_edit
+        .replace(&format!("{old_slot}{old_note}{task}\n"), old_slot)
+        .replace(new_slot, &format!("{new_slot}{task}\n"));
+    let manual = |dir: &Path, text: &str, message: &str, offset| {
+        write(dir, REL, text);
+        g(dir, &["add", "-f", REL]);
+        let date = format!("--date=@{} +0000", start + offset);
+        g(dir, &["commit", "-qm", message, &date, "--", REL]);
+        g(dir, &["rev-parse", "HEAD"])
+    };
+    let join_published_helper = |dir: &Path| {
+        g(
+            dir,
+            &[
+                "merge",
+                "-q",
+                "-s",
+                "ours",
+                "--no-edit",
+                "origin/helper-dev",
+            ],
+        );
+    };
+    g(owner, &["fetch", "-q", "origin"]);
+    join_published_helper(owner);
+    manual(owner, &original, "establish original slots", 1);
+    g(owner, &["push", "-q", "origin", "dev"]);
+    assert!(
+        fixture_activate_chronology(&fx.main_db, &gb(), fx.main_repo)
+            .unwrap()
+            .pushed
+    );
+    g(owner, &["pull", "-q", "--ff-only", "origin", "dev"]);
+    let base = g(owner, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        parse_protocol(fx.remote_file("dev", PROTOCOL_PATH).unwrap().as_bytes())
+            .unwrap()
+            .chronology,
+        CHRONOLOGY_VERSION,
+    );
+    let clock = ledger_path(REL);
+    let service = |dir: &Path, parent: &str, text: &str| {
+        commit_files_onto_rev(
+            &gb(),
+            dir,
+            parent,
+            &[FileChange {
+                rel_path: REL.into(),
+                content: Some(FileContent::Bytes(text.as_bytes().into())),
+            }],
+            "chore(sdh-sync): sync shared files\n\nSDH-Participant: helper",
+            SDH_COMMIT_NAME,
+            SDH_COMMIT_EMAIL,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let parked_text = original
+        .replace(old_note, "")
+        .replace(new_slot, &format!("{new_slot}{old_note}"));
+    let parked = service(owner, &base, &parked_text);
+    let media_parent = manual(
+        owner,
+        &media_edit,
+        "add independent local media goal and task",
+        2,
+    );
+    g(owner, &["push", "-q", "origin", "dev"]);
+    let detached_text = parked_text.replace(goal, &format!("{goal}{media_goal}{media}"));
+    let detached = service(owner, &media_parent, &detached_text);
+    assert_eq!(g(owner, &["show", "-s", "--format=%P", &parked]), base);
+    assert_eq!(
+        g(owner, &["show", "-s", "--format=%P", &detached]),
+        media_parent
+    );
+    assert_eq!(
+        g(owner, &["rev-parse", &format!("{parked}:{clock}")]),
+        g(owner, &["rev-parse", &format!("{detached}:{clock}")]),
+        "the two service trees carry the exact same journal blob"
+    );
+    assert_eq!(
+        g(owner, &["diff", "--name-only", &base, &media_parent]),
+        REL
+    );
+    assert_eq!(g(owner, &["diff", "--name-only", &parked, &detached]), REL);
+    g(owner, &["switch", "-q", "-C", "dev", &parked]);
+    let push = push_refs_checked(
+        &gb(),
+        owner,
+        "origin",
+        &[(&detached, "dev", Some(&media_parent))],
+    )
+    .unwrap();
+    assert!(matches!(push.as_slice(), [(_, PushOutcome::Pushed)]));
+    assert_eq!(g(owner, &["rev-parse", "HEAD"]), parked);
+    assert_eq!(fx.remote_rev("dev").as_deref(), Some(detached.as_str()));
+    assert!(!g_may_fail(&fx.origin, &["cat-file", "-e", &parked])
+        .status
+        .success());
+    let raw = Command::new("git")
+        .current_dir(owner)
+        .args(["merge-tree", "--write-tree", "HEAD", &detached])
+        .output()
+        .unwrap();
+    assert!(
+        !raw.status.success()
+            && String::from_utf8_lossy(&raw.stderr).contains("identical journals"),
+        "{raw:?}"
+    );
+    g(writer, &["fetch", "-q", "origin"]);
+    g(writer, &["switch", "-q", "--detach", &media_parent]);
+    join_published_helper(writer);
+    g(writer, &["switch", "-q", "-C", "helper-dev"]);
+    assert_eq!(g(writer, &["show", "HEAD:docs/todo.md"]), media_edit.trim());
+    // The divergent, unstamped legacy transport copies intentionally have
+    // identical journals. A recovered checkout rejects that fixture at its
+    // input proof. Keep a real 1.25.2 writer in this historical scenario.
+    let version = ".sdh/app-versions/helper.json";
+    write(writer, version, "{\"app_version\":\"1.25.2\"}\n");
+    g(writer, &["add", "-f", version]);
+    g(
+        writer,
+        &["commit", "-qm", "declare historical helper writer"],
+    );
+    let newer = manual(writer, &moved, "move journal task into v0.7.0", 3);
+    g(writer, &["push", "-q", "origin", "helper-dev"]);
+    // The owner kept the local sync tip while only the detached result was
+    // published. Exercise both the current and the non-current recipients.
+    g(owner, &["update-ref", "refs/heads/helper-dev", &parked]);
+    let private = dirty_private.then(|| {
+        write(owner, "private.rs", "local commit\n");
+        g(owner, &["add", "private.rs"]);
+        g(owner, &["commit", "-qm", "unrelated private commit"]);
+        let tip = g(owner, &["rev-parse", "HEAD"]);
+        write(owner, "private.rs", "staged local WIP\n");
+        g(owner, &["add", "private.rs"]);
+        write(owner, "private.rs", "unstaged local WIP\n");
+        tip
+    });
+    let published = [("dev", &detached), ("helper-dev", &newer)];
+    let first = w.sync_owner();
+    for (branch, parent) in published {
+        assert_eq!(fx.remote_rev(&format!("{branch}^")).as_ref(), Some(parent));
+        let revision = format!("--source=refs/remotes/origin/{branch}");
+        assert_eq!(
+            g(
+                owner,
+                &["check-attr", &revision, "merge", "--", REL, &clock]
+            ),
+            format!("{REL}: merge: sdh\n{clock}: merge: sdhclocks"),
+        );
+        let text = fx.remote_file(branch, REL).unwrap();
+        assert!(
+            text.contains(&format!("{new_slot}{task}")),
+            "{branch}: {text}; {:?}",
+            first.errors
+        );
+        assert!(!text.contains(old_note.trim()), "{branch}: {text}");
+        assert!(
+            text.contains(media_goal) && text.contains(&media),
+            "{branch}: {text}"
+        );
+        let ledger = fx.remote_file(branch, &clock).unwrap();
+        let ledger = ClockLedger::parse_at(ledger.as_bytes(), &clock).unwrap();
+        assert_eq!(ledger.get("r:T-000013").unwrap().t, start + 2);
+        assert_eq!(ledger.get("r:T-500019.s").unwrap().t, start + 3);
+    }
+    let repaired = w.origin_refs();
+    let mut local_tips = None;
+    for _ in 0..2 {
+        let next = w.sync_owner();
+        assert!(!g_may_fail(&fx.origin, &["cat-file", "-e", &parked])
+            .status
+            .success());
+        for branch in ["dev", "helper-dev"] {
+            let name = format!("refs/heads/{branch}");
+            let after = fx.remote_rev(branch).unwrap();
+            let before = &repaired[&name];
+            assert_eq!(
+                &after,
+                before,
+                "{branch}: {:?}; commits: {}; changed: {}",
+                next.errors,
+                g(
+                    &fx.origin,
+                    &["log", "--format=%s %p", &format!("{before}..{after}")]
+                ),
+                g(&fx.origin, &["diff", "--name-status", before, &after])
+            );
+            let check = |p: &str| {
+                assert_eq!(
+                    g(owner, &["rev-parse", &format!("{branch}:{p}")]),
+                    g(&fx.origin, &["rev-parse", &format!("{branch}:{p}")]),
+                    "local {branch}:{p} must converge: {:?}",
+                    next.errors
+                );
+            };
+            if branch == "dev" && dirty_private {
+                let private = private.as_deref().unwrap();
+                assert_eq!(g(owner, &["rev-parse", "HEAD"]), private);
+                assert_eq!(g(owner, &["show", ":private.rs"]), "staged local WIP");
+                assert_eq!(
+                    fs::read_to_string(owner.join("private.rs")).unwrap(),
+                    "unstaged local WIP\n"
+                );
+                assert!(!g_may_fail(&fx.origin, &["cat-file", "-e", private])
+                    .status
+                    .success());
+            } else {
+                check(REL);
+                check(&clock);
+                assert_eq!(g(owner, &["rev-parse", &format!("{branch}^2")]), after);
+            }
+        }
+        let refs = g(owner, &["show-ref", "--heads"]);
+        if let Some(before) = &local_tips {
+            assert_eq!(&refs, before, "repeated sync changed an adopted local ref");
+        }
+        local_tips = Some(refs);
+        g(writer, &["pull", "-q", "--ff-only", "origin", "helper-dev"]);
+        assert_eq!(
+            g(writer, &["rev-parse", "HEAD"]),
+            repaired["refs/heads/helper-dev"]
+        );
+    }
+    g(
+        &fx.origin,
+        &["merge-base", "--is-ancestor", &newer, "helper-dev"],
+    );
+    if !dirty_private {
+        let local_join = g(owner, &["rev-parse", "HEAD"]);
+        let text = fs::read_to_string(owner.join(REL)).unwrap();
+        let edited = text.replace(
+            "Локальные медиа-инструменты |",
+            "Локальные медиа-инструменты: монтаж |",
+        );
+        assert_ne!(edited, text);
+        write(owner, REL, &edited);
+        let pass = w.sync_owner();
+        let local_edit = g(owner, &["rev-parse", "HEAD"]);
+        let published = fx.remote_rev("dev").unwrap();
+        assert_eq!(
+            g(owner, &["rev-parse", "HEAD^"]),
+            local_join,
+            "{:?}",
+            pass.errors
+        );
+        assert_ne!(local_edit, published);
+        assert!(fx
+            .remote_file("dev", REL)
+            .unwrap()
+            .contains("инструменты: монтаж"));
+        assert!(
+            !g_may_fail(&fx.origin, &["cat-file", "-e", &parked])
+                .status
+                .success(),
+            "publishing fresh SDH edit {local_edit} leaked parked ancestor {parked} at {published}"
+        );
+        assert_eq!(fx.remote_rev("dev^").unwrap(), repaired["refs/heads/dev"]);
+        let local_ledger = ClockLedger::parse_at(
+            g(owner, &["show", &format!("{local_edit}:{clock}")]).as_bytes(),
+            &clock,
+        )
+        .unwrap();
+        let published_ledger =
+            ClockLedger::parse_at(fx.remote_file("dev", &clock).unwrap().as_bytes(), &clock)
+                .unwrap();
+        assert_eq!(local_ledger.entries.len(), published_ledger.entries.len());
+        let parent_source = |parent: &str| {
+            let hash = crate::sync::edit_clocks::value_hash(format!("{parent}:{REL}").as_bytes());
+            format!("w:{}", &hash[..16])
+        };
+        let local_source = parent_source(&local_join);
+        let published_source = parent_source(&repaired["refs/heads/dev"]);
+        let mut rebound = false;
+        for (key, local) in &local_ledger.entries {
+            let published = published_ledger.get(key).unwrap();
+            assert_eq!(
+                (&published.h, published.t, published.del),
+                (&local.h, local.t, local.del)
+            );
+            if local.src == local_source {
+                assert_eq!(published.src, published_source, "{key}");
+                rebound = true;
+            } else {
+                assert_eq!(published.src, local.src, "{key}");
+            }
+        }
+        assert!(rebound, "the owner edit must bind to its published parent");
+        let delivery = w.origin_refs();
+        w.sync_owner();
+        let live = w.origin_refs();
+        assert!(delivery.keys().eq(live.keys()));
+        for (branch, after) in &live {
+            let before = &delivery[branch];
+            if before == after {
+                continue;
+            }
+            assert!(matches!(
+                branch.as_str(),
+                "refs/heads/dev" | "refs/heads/helper-dev"
+            ));
+            assert_eq!(
+                g(&fx.origin, &["show", "-s", "--format=%P", after]),
+                *before
+            );
+            assert_eq!(
+                g(&fx.origin, &["show", "-s", "--format=%s", after]),
+                "fix(sdh-sync): recover shared edit chronology"
+            );
+            assert_eq!(
+                g(&fx.origin, &["diff", "--name-only", before, after]),
+                clock
+            );
+            let journal = |tip: &str| {
+                ClockLedger::parse_at(
+                    g(&fx.origin, &["show", &format!("{tip}:{clock}")]).as_bytes(),
+                    &clock,
+                )
+                .unwrap()
+            };
+            let old = journal(before);
+            let new = journal(after);
+            assert_eq!(new.entries, published_ledger.entries);
+            assert_eq!(old.entries.len(), new.entries.len());
+            for (field, entry) in old.entries {
+                let normalized = new.get(&field).unwrap();
+                if normalized != &entry {
+                    assert_eq!(
+                        (entry.t, &entry.h, entry.del),
+                        (normalized.t, &normalized.h, normalized.del)
+                    );
+                    assert_eq!(normalized.src, published_source);
+                }
+            }
+        }
+        g(owner, &["merge-base", "--is-ancestor", &local_edit, "HEAD"]);
+        w.sync_owner();
+        assert_eq!(w.origin_refs(), live);
+        for branch in ["dev", "helper-dev"] {
+            let published = &live[&format!("refs/heads/{branch}")];
+            assert_eq!(
+                g(owner, &["rev-parse", &format!("{branch}^{{tree}}")]),
+                g(&fx.origin, &["rev-parse", &format!("{published}^{{tree}}")]),
+                "{branch} must have adopted the proved published tree"
+            );
+        }
+        g(owner, &["merge-base", "--is-ancestor", &local_edit, "HEAD"]);
+        let local_tips = g(owner, &["show-ref", "--heads"]);
+        w.sync_owner();
+        assert_eq!(w.origin_refs(), live);
+        assert_eq!(g(owner, &["show-ref", "--heads"]), local_tips);
+    }
+
+    // Both installations now advertise the current writer. Exercise the
+    // real maintenance transition on the already recovered legacy history.
+    let branches = ["dev", "helper-dev"];
+    let remote_todo =
+        || branches.map(|branch| g(&fx.origin, &["rev-parse", &format!("{branch}:{REL}")]));
+    let winning_todo = remote_todo();
+    let before_upgrade = g(owner, &["rev-parse", "HEAD"]);
+    g(writer, &["pull", "-q", "--ff-only", "origin", "helper-dev"]);
+    write(writer, version, "{\"app_version\":\"1.25.3\"}\n");
+    g(writer, &["add", "-f", version]);
+    g(writer, &["commit", "-qm", "upgrade the historical helper"]);
+    g(writer, &["push", "-q", "origin", "helper-dev"]);
+    let git = gb();
+    let chronology = || {
+        parse_protocol(fx.remote_file("dev", PROTOCOL_PATH).unwrap().as_bytes())
+            .unwrap()
+            .chronology
+    };
+    for _ in 0..4 {
+        fixture_maintain_at_version(&fx.main_db, &git, fx.main_repo, "1.25.3");
+        fixture_maintain_at_version(&fx.helper_db, &git, fx.helper_repo, "1.25.3");
+        let owner = maintenance_status(&fx.main_db, fx.main_repo);
+        let owner_ready = if dirty_private {
+            owner.phase == "checkout"
+                && owner
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("without disturbing local work"))
+        } else {
+            owner.state == "verified"
+        };
+        if chronology() == COMPACT_CHRONOLOGY_VERSION
+            && maintenance_status(&fx.helper_db, fx.helper_repo).state == "verified"
+            && owner_ready
+        {
+            break;
+        }
+    }
+    let owner_status = maintenance_status(&fx.main_db, fx.main_repo);
+    let helper_status = maintenance_status(&fx.helper_db, fx.helper_repo);
+    let marker = fx.remote_file("dev", PROTOCOL_PATH).unwrap();
+    assert_eq!(
+        chronology(),
+        COMPACT_CHRONOLOGY_VERSION,
+        "owner: {owner_status:?}; helper: {helper_status:?}",
+    );
+    assert_eq!(
+        fx.remote_file("helper-dev", PROTOCOL_PATH).as_deref(),
+        Some(marker.as_str()),
+    );
+    assert_eq!(
+        remote_todo(),
+        winning_todo,
+        "automatic upgrade changed the recovered TODO",
+    );
+    assert_eq!(
+        g(writer, &["rev-parse", &format!("HEAD:{REL}")]),
+        winning_todo[1],
+    );
+    let _version = fixture_writer_version_guard("1.25.3");
+    let settled_upgrade = w.origin_refs();
+    let owner_pass = w.sync_owner();
+    let helper_pass = w.sync_helper();
+    eprintln!(
+        "after upgrading parked TODO history: owner {owner_status:?} {:?}; helper {helper_status:?} {:?}",
+        owner_pass.errors, helper_pass.errors,
+    );
+    assert_eq!(w.origin_refs(), settled_upgrade);
+    assert_eq!(remote_todo(), winning_todo);
+    if let Some(private) = private {
+        assert_eq!(owner_status.phase, "checkout", "{owner_status:?}");
+        assert!(
+            owner_status
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("without disturbing local work")),
+            "{owner_status:?}",
+        );
+        assert_eq!(g(owner, &["rev-parse", "HEAD"]), private);
+        assert_eq!(g(owner, &["show", ":private.rs"]), "staged local WIP");
+        assert_eq!(
+            fs::read_to_string(owner.join("private.rs")).unwrap(),
+            "unstaged local WIP\n",
+        );
+    } else {
+        check_compact_transport_adoption(&w, &before_upgrade);
+        assert_eq!(
+            g(owner, &["rev-parse", &format!("HEAD:{REL}")]),
+            winning_todo[0],
+        );
+        assert_eq!(remote_todo(), winning_todo);
+    }
+}
+
+fn check_compact_transport_adoption(w: &World, before_upgrade: &str) {
+    use crate::git_sync::{
+        commit_files_onto_rev, push_refs_checked, FileChange, FileContent, PushOutcome,
+    };
+    use crate::sync::edit_clocks::PROTOCOL_PATH;
+
+    let fx = &w.fx;
+    let owner = &fx.main_dir;
+    let git = gb();
+    let at = |rev: &str| g(owner, &["rev-parse", rev]);
+    let verify = || {
+        fixture_maintain_at_version(&fx.main_db, &git, fx.main_repo, "1.25.3");
+        let status = maintenance_status(&fx.main_db, fx.main_repo);
+        assert_eq!(status.state, "verified", "{status:?}");
+    };
+    let status = maintenance_status(&fx.main_db, fx.main_repo);
+    assert_eq!(status.state, "verified", "{status:?}");
+    let adopted = at("HEAD");
+    let published = fx.remote_rev("dev").unwrap();
+    assert_eq!(at("HEAD^1"), before_upgrade);
+    assert_eq!(at("HEAD^2"), published);
+    assert_eq!(at("HEAD^{tree}"), at("origin/dev^{tree}"));
+    assert_eq!(
+        at(&format!("HEAD:{PROTOCOL_PATH}")),
+        at(&format!("origin/dev:{PROTOCOL_PATH}"))
+    );
+
+    // Invalidate the cached proof at the same checkout binding.
+    rebind_local_path(&fx.main_db, fx.main_repo, owner.to_str()).unwrap();
+    verify();
+    assert_eq!(at("HEAD"), adopted, "no redundant join for the same tip");
+
+    // Model the next normal Git publication by the owner from a clean
+    // checkout. The parked ancestry must stay on this installation.
+    let next = commit_files_onto_rev(
+        &git,
+        owner,
+        &published,
+        &[FileChange {
+            rel_path: "README.md".into(),
+            content: Some(FileContent::Bytes(b"ordinary published change\n".to_vec())),
+        }],
+        "ordinary published change",
+        "Owner",
+        "owner@example.invalid",
+    )
+    .unwrap()
+    .unwrap();
+    let pushed =
+        push_refs_checked(&git, owner, "origin", &[(&next, "dev", Some(&published))]).unwrap();
+    assert_eq!(pushed, [("dev".into(), PushOutcome::Pushed)]);
+    verify();
+    assert_eq!(at("HEAD^1"), adopted);
+    assert_eq!(at("HEAD^2"), next);
+    assert_eq!(at("HEAD^{tree}"), at("origin/dev^{tree}"));
+    assert_eq!(fx.remote_rev("dev").as_deref(), Some(next.as_str()));
+    let updated = at("HEAD");
+    verify();
+    assert_eq!(at("HEAD"), updated);
+    assert_eq!(fx.remote_rev("dev").as_deref(), Some(next.as_str()));
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn compact_maintenance_keeps_a_clean_parked_checkout_current() {
+    use crate::git_sync::{commit_files_onto_rev, FileChange, FileContent};
+    use crate::sync::autocommit::{SDH_COMMIT_EMAIL, SDH_COMMIT_NAME};
+    use crate::sync::edit_clocks::{
+        parse_protocol, COMPACT_CHRONOLOGY_VERSION, PROTOCOL_PATH, RECOVERED_CHRONOLOGY_VERSION,
+    };
+
+    let w = World::new();
+    let fx = &w.fx;
+    let git = gb();
+    let owner = &fx.main_dir;
+    let rel = "docs/todo.md";
+    write(
+        owner,
+        rel,
+        &task_line("T-000001", "Published baseline", "open"),
+    );
+    write(owner, ".gitignore", "");
+    g(owner, &["add", "-f", rel, ".gitignore"]);
+    g(owner, &["commit", "-qm", "write published baseline"]);
+    g(owner, &["push", "-q", "origin", "dev"]);
+    configure_shared_mode(&fx.main_db, &git, fx.main_repo, true, false).unwrap();
+    let maintain = |version| fixture_maintain_at_version(&fx.main_db, &git, fx.main_repo, version);
+    maintain("1.25.2");
+    maintain("1.25.2");
+    let protocol = fx.remote_file("dev", PROTOCOL_PATH).unwrap();
+    assert_eq!(
+        parse_protocol(protocol.as_bytes()).unwrap().chronology,
+        RECOVERED_CHRONOLOGY_VERSION,
+    );
+    let baseline = fx.remote_rev("dev").unwrap();
+    assert_eq!(g(owner, &["rev-parse", "HEAD"]), baseline);
+    let expected_todo = g(owner, &["rev-parse", &format!("HEAD:{rel}")]);
+    let parked = commit_files_onto_rev(
+        &git,
+        owner,
+        &baseline,
+        &[FileChange {
+            rel_path: rel.into(),
+            content: Some(FileContent::Bytes(b"Unpublished transport copy\n".to_vec())),
+        }],
+        "chore(sdh-sync): sync shared files\n\nSDH-Participant: owner",
+        SDH_COMMIT_NAME,
+        SDH_COMMIT_EMAIL,
+    )
+    .unwrap()
+    .unwrap();
+    let before_upgrade = crate::git_sync::transport::join_published_tree(
+        &git,
+        owner,
+        &parked,
+        &baseline,
+        "chore(sdh-sync): merge transport histories\n\nSDH-Participant: owner",
+        SDH_COMMIT_NAME,
+        SDH_COMMIT_EMAIL,
+    )
+    .unwrap();
+    g(owner, &["merge", "-q", "--ff-only", &before_upgrade]);
+    assert!(g(owner, &["status", "--porcelain"]).is_empty());
+    for _ in 0..4 {
+        maintain("1.25.3");
+        let marker = fx.remote_file("dev", PROTOCOL_PATH).unwrap();
+        if parse_protocol(marker.as_bytes()).unwrap().chronology == COMPACT_CHRONOLOGY_VERSION
+            && maintenance_status(&fx.main_db, fx.main_repo).state == "verified"
+        {
+            break;
+        }
+    }
+    check_compact_transport_adoption(&w, &before_upgrade);
+    assert!(!g_may_fail(&fx.origin, &["cat-file", "-e", &parked])
+        .status
+        .success());
+    assert_eq!(
+        g(owner, &["rev-parse", &format!("HEAD:{rel}")]),
+        expected_todo,
+    );
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn parked_todo_transport_does_not_undo_a_newer_release_slot() {
+    check_parked_todo_transport(false);
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn parked_todo_transport_keeps_dirty_index_and_private_history_local() {
+    check_parked_todo_transport(true);
+}
+
 struct World {
     fx: TwoInstalls,
     auto_activate: bool,
@@ -731,12 +2714,61 @@ impl World {
         self.sync_owner();
     }
 
+    fn request_join(&self) {
+        // A current installation publishes only its request on the owner
+        // ref. The pre-chronology scenarios keep their legacy writer.
+        let _writer = self
+            .auto_activate
+            .then(|| fixture_writer_version_guard(env!("CARGO_PKG_VERSION")));
+        self.sync_helper();
+    }
+
+    fn approve_helper(&self) -> ss::ApproveJoinResult {
+        let fx = &self.fx;
+        let git = gb();
+        if !self.auto_activate {
+            return approve_join_request(&fx.main_db, Some(&git), fx.main_repo, "helper").unwrap();
+        }
+        let owner = || maintain_chronology(&fx.main_db, &git, fx.main_repo);
+        owner();
+        let approval = fixture_queue_chronology_approval(
+            &fx.main_db,
+            Some(&git),
+            &fx.main_db.get_repository(fx.main_repo).unwrap(),
+            &fx.main_dir,
+            "owner",
+            "helper",
+        )
+        .unwrap();
+        // Maintenance publishes the approval and creates the helper's ref
+        // atomically, then observes the enrollment on its following pass.
+        owner();
+        owner();
+        assert!(
+            ss::read_shared_import(&fx.main_db, fx.main_repo)
+                .chronology_approvals
+                .is_empty(),
+            "{:?}",
+            maintenance_status(&fx.main_db, fx.main_repo)
+        );
+        // Each installation's worker observes the new roster, publishes its
+        // writer version and adopts the verified ref into its own checkout.
+        maintain_chronology(&fx.helper_db, &git, fx.helper_repo);
+        owner();
+        maintain_chronology(&fx.helper_db, &git, fx.helper_repo);
+        approval
+    }
+
     /// The helper joined and the owner approved, through real syncs of both.
     fn join(&self) {
         self.owner_shares();
-        self.sync_helper(); // probes the remote: pending, the request goes to dev
+        self.join_shared();
+    }
+
+    fn join_shared(&self) {
+        self.request_join();
         self.sync_owner(); // the request arrives
-        approve_join_request(&self.fx.main_db, Some(&gb()), self.fx.main_repo, "helper").unwrap();
+        self.approve_helper();
         self.sync_owner(); // approval committed and pushed, helper-dev plumbed
         self.sync_helper(); // contributor now, publishes its own branch
         self.sync_owner(); // the structure is plumbed into the helper's branch
@@ -1034,13 +3066,16 @@ fn v1_owner_enables_shared_mode_and_the_sync_publishes_the_structure() {
         .unwrap()
         .success());
     assert!(g(&fx.main_dir, &["config", "--local", "merge.sdh.driver"]).contains("--merge-driver"));
-    // Local and remote dev agree; a second sync has nothing left to do.
+    // Local and remote dev agree at activation. The settled recovered
+    // chronology must then leave the branch unchanged on another sync.
     assert_eq!(
         g(&fx.main_dir, &["rev-parse", "dev"]),
         fx.remote_rev("dev").unwrap()
     );
+    let recovered = settle_fixture_history_recovery(&w);
     let again = w.sync_owner();
     assert!(again.committed.is_empty(), "{:?}", again.committed);
+    assert_eq!(fx.remote_rev("dev").as_deref(), Some(recovered.as_str()));
     assert_eq!(w.fx.main_status(), None);
     w.check_origin();
 }
@@ -1068,7 +3103,7 @@ fn v2_helper_joins_the_owner_approves_and_the_helper_becomes_a_contributor() {
         before.project_id.is_none(),
         "the repo starts outside any project"
     );
-    w.sync_helper();
+    w.request_join();
     assert_eq!(fx.helper_status().as_deref(), Some("pending_approval"));
     assert_eq!(
         shared_role(&fx.helper_db, fx.helper_repo).as_deref(),
@@ -1091,7 +3126,7 @@ fn v2_helper_joins_the_owner_approves_and_the_helper_becomes_a_contributor() {
     assert_eq!(reqs[0].login, "helper");
     assert_eq!(reqs[0].branch, "helper-dev");
 
-    let approved = approve_join_request(&fx.main_db, Some(&gb()), fx.main_repo, "helper").unwrap();
+    let approved = w.approve_helper();
     assert_eq!(approved.structure.participants.len(), 1);
     w.sync_owner(); // approval committed and pushed
     w.sync_helper(); // contributor now, publishes its own branch
@@ -1148,13 +3183,13 @@ fn v2_a_stale_worktree_structure_does_not_keep_the_helper_pending() {
         .set_autocommit_branch(fx.helper_repo, Some("helper-dev"))
         .unwrap();
 
-    w.sync_helper();
+    w.request_join();
     assert_eq!(
         shared_role(&fx.helper_db, fx.helper_repo).as_deref(),
         Some("pending")
     );
     w.sync_owner();
-    approve_join_request(&fx.main_db, Some(&gb()), fx.main_repo, "helper").unwrap();
+    w.approve_helper();
     w.sync_owner(); // approval committed and pushed
     w.sync_helper();
     assert_eq!(
@@ -1264,11 +3299,15 @@ impl World {
                 + &task_line("T-000003", "third task", "open")),
         );
         if self.fx.remote_file("dev", ".sdh/protocol.json").is_some() {
-            assert!(
+            // Opening the tab reads the committed, verified snapshot while
+            // the two new rows are still local edits awaiting publication.
+            let report =
                 crate::sync::tasks::sync_tasks_for_repo(&self.fx.main_db, self.fx.main_repo)
-                    .unwrap_err()
-                    .contains("docs/todo.md")
-            );
+                    .unwrap();
+            assert_eq!(report.imported, 0);
+            for id in ["T-000002", "T-000003"] {
+                assert!(task_db_description(&self.fx.main_db, self.fx.main_repo, id).is_none());
+            }
         } else {
             self.open_owner();
         }
@@ -1627,9 +3666,19 @@ fn v6_a_protected_local_bug_edit_is_held_and_a_committed_task_edit_is_taken() {
 #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
 #[test]
 fn v7_unpushed_code_and_a_helpers_push_auto_merge_by_id() {
+    use crate::sync::edit_clocks::{
+        compact_ledger_path, parse_protocol, row_key, ClockLedger, COMPACT_CHRONOLOGY_VERSION,
+    };
+
     let w = World::new();
     let fx = &w.fx;
     w.participants();
+    let _production_writer = fixture_writer_version_guard(env!("CARGO_PKG_VERSION"));
+    let marker = fx.remote_file("dev", ".sdh/protocol.json").unwrap();
+    assert_eq!(
+        parse_protocol(marker.as_bytes()).unwrap().chronology,
+        COMPACT_CHRONOLOGY_VERSION
+    );
 
     // The owner's local commit: code and a task, at the end of todo.md.
     append(
@@ -1640,6 +3689,10 @@ fn v7_unpushed_code_and_a_helpers_push_auto_merge_by_id() {
     write(&fx.main_dir, "src.rs", "fn main() {}\n");
     g(&fx.main_dir, &["add", "src.rs", "docs/todo.md"]);
     g(&fx.main_dir, &["commit", "-q", "-m", "code and a task"]);
+    let private_tip = g(&fx.main_dir, &["rev-parse", "HEAD"]);
+    let owner_edit_time = g(&fx.main_dir, &["show", "-s", "--format=%at", &private_tip])
+        .parse::<i64>()
+        .unwrap();
 
     // The helper pushes a task, also at the end of the file.
     append(
@@ -1653,6 +3706,13 @@ fn v7_unpushed_code_and_a_helpers_push_auto_merge_by_id() {
         .remote_file("dev", "docs/todo.md")
         .unwrap()
         .contains("T-500000"));
+    let clock = compact_ledger_path("docs/todo.md").unwrap();
+    let remote_clock = || {
+        let bytes = fx.remote_file("dev", &clock).unwrap();
+        ClockLedger::parse_at(bytes.as_bytes(), &clock).unwrap()
+    };
+    let helper_key = row_key("T-500000");
+    let original_helper_stamp = remote_clock().get(&helper_key).unwrap().clone();
 
     // The registered driver is the shim for this clone (see `arm_driver`).
     assert!(g(&fx.main_dir, &["config", "--get", "merge.sdh.driver"]).contains("sdh-shim"));
@@ -1684,6 +3744,20 @@ fn v7_unpushed_code_and_a_helpers_push_auto_merge_by_id() {
     let new_dev = fx.remote_rev("dev").unwrap();
     assert_ne!(new_dev, old_dev);
     g(
+        &fx.main_dir,
+        &["merge-base", "--is-ancestor", &private_tip, "HEAD"],
+    );
+    assert_eq!(
+        g_may_fail(
+            &fx.main_dir,
+            &["merge-base", "--is-ancestor", &private_tip, &new_dev],
+        )
+        .status
+        .code(),
+        Some(1),
+        "shared publication must not expose the owner's private history"
+    );
+    g(
         &fx.origin,
         &["merge-base", "--is-ancestor", &old_dev, &new_dev],
     );
@@ -1694,17 +3768,85 @@ fn v7_unpushed_code_and_a_helpers_push_auto_merge_by_id() {
     );
     let remote_todo = fx.remote_file("dev", "docs/todo.md").unwrap();
     assert!(remote_todo.contains("T-000010") && remote_todo.contains("T-500000"));
+    let published_clock = remote_clock();
+    assert_eq!(
+        published_clock.get(&helper_key),
+        Some(&original_helper_stamp)
+    );
+    let owner_stamp = published_clock.get(&row_key("T-000010")).unwrap();
+    assert_eq!(owner_stamp.t, owner_edit_time);
+    assert!(owner_stamp.src.starts_with("w2:") && !owner_stamp.del);
     assert_eq!(
         fx.remote_rev("master").unwrap(),
         w.master0,
         "master is untouched"
     );
 
-    // The detached commit's planner-canonicalized shared bytes differ from
-    // the driver merge's bytes, so the button merges them in ONCE — then the
-    // remote tip is an ancestor and a second press finds nothing left, and a
-    // repeated sync merges nothing new.
-    let res = merge_shared_upstream(&fx.main_db, &gb(), fx.main_repo).unwrap();
+    // Test the same publication parent with either a foreign path or a
+    // different author time. Neither input can authorize binding adoption.
+    let unchanged_head = g(&fx.main_dir, &["rev-parse", "HEAD"]);
+    let clock_bytes = published_clock.serialize().unwrap().into_bytes();
+    let mut different_time = published_clock.clone();
+    different_time
+        .entries
+        .get_mut(&row_key("T-000010"))
+        .unwrap()
+        .t += 1;
+    let change = |path: &str, bytes| crate::git_sync::FileChange {
+        rel_path: PathBuf::from(path),
+        content: Some(crate::git_sync::FileContent::Bytes(bytes)),
+    };
+    let todo_bytes = remote_todo.into_bytes();
+    for changes in [
+        vec![
+            change("docs/todo.md", todo_bytes.clone()),
+            change(&clock, clock_bytes),
+            change("src.rs", b"foreign source\n".to_vec()),
+        ],
+        vec![
+            change("docs/todo.md", todo_bytes),
+            change(&clock, different_time.serialize().unwrap().into_bytes()),
+        ],
+    ] {
+        let invalid = crate::git_sync::commit_files_onto_rev(
+            &gb(),
+            &fx.main_dir,
+            &old_dev,
+            &changes,
+            "chore(sdh-sync): sync shared files\n\nSDH-Participant: owner",
+            crate::sync::autocommit::SDH_COMMIT_NAME,
+            crate::sync::autocommit::SDH_COMMIT_EMAIL,
+        )
+        .unwrap()
+        .unwrap();
+        g(
+            &fx.main_dir,
+            &["update-ref", "refs/remotes/origin/dev", &invalid, &new_dev],
+        );
+        assert!(merge_shared_upstream(&fx.main_db, &gb(), fx.main_repo).is_err());
+        assert_eq!(g(&fx.main_dir, &["rev-parse", "HEAD"]), unchanged_head);
+        g(
+            &fx.main_dir,
+            &["update-ref", "refs/remotes/origin/dev", &new_dev, &invalid],
+        );
+    }
+
+    // Adopt the proved detached binding once; subsequent sync is a no-op.
+    let res = merge_shared_upstream(&fx.main_db, &gb(), fx.main_repo).unwrap_or_else(|error| {
+        let local = g(&fx.main_dir, &["rev-parse", "HEAD"]);
+        let raw = g(&fx.main_dir, &["show", &format!("{local}:{clock}")]);
+        let local_clock = ClockLedger::parse_at(raw.as_bytes(), &clock).unwrap();
+        let local_todo = g(&fx.main_dir, &["rev-parse", &format!("{local}:docs/todo.md")]);
+        let published_todo = g(&fx.origin, &["rev-parse", &format!("{new_dev}:docs/todo.md")]);
+        let owner_key = row_key("T-000010");
+        panic!(
+            "{error}\nlocal {local} (todo {local_todo}): owner={:?}, helper={:?}\npublished {new_dev} (todo {published_todo}): owner={:?}, helper={:?}",
+            local_clock.get(&owner_key),
+            local_clock.get(&helper_key),
+            published_clock.get(&owner_key),
+            published_clock.get(&helper_key),
+        );
+    });
     assert_eq!(res.outcome, "merged", "{:?}", res);
     let res = merge_shared_upstream(&fx.main_db, &gb(), fx.main_repo).unwrap();
     assert_eq!(res.outcome, "up_to_date", "{:?}", res);
@@ -1725,6 +3867,23 @@ fn v7_unpushed_code_and_a_helpers_push_auto_merge_by_id() {
         "{}",
         helper_todo
     );
+    g(&fx.main_dir, &["fetch", "-q", "origin"]);
+    let published_heads = g(
+        &fx.origin,
+        &["for-each-ref", "--format=%(objectname)", "refs/heads"],
+    );
+    for head in published_heads.lines() {
+        assert_eq!(
+            g_may_fail(
+                &fx.main_dir,
+                &["merge-base", "--is-ancestor", &private_tip, head]
+            )
+            .status
+            .code(),
+            Some(1),
+            "private source commit must stay out of every published branch after retry"
+        );
+    }
     w.check_origin();
 }
 
@@ -1890,9 +4049,9 @@ fn guard_nothing_ever_writes_master_or_main_or_forces_the_remote() {
 fn bug1_a_contributors_rendered_skills_do_not_block_the_fast_forward() {
     let w = World::new();
     w.owner_shares();
-    w.sync_helper();
+    w.request_join();
     w.sync_owner();
-    approve_join_request(&w.fx.main_db, Some(&gb()), w.fx.main_repo, "helper").unwrap();
+    w.approve_helper();
     w.sync_owner();
     w.sync_helper(); // contributor: renders no rule copies, pushes its branch
     w.sync_owner(); // plumbs the owner's files (with the skills) into it
@@ -2151,6 +4310,66 @@ fn no_specs_on(fx: &TwoInstalls, rev: &str) {
     );
 }
 
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
+fn chronology_activates_and_recovers_large_shared_html_revisions() {
+    use crate::sync::edit_clocks::{
+        ledger_locations, parse_protocol, value_hash, ClockLedger, FILE_KEY,
+    };
+
+    const PATH: &str = "docs/superpowers/mockups/ui.html";
+    const PROTOCOL: &str = ".sdh/protocol.json";
+    const SIZE: usize = 6_721_247;
+    const PREFIX: &str = "<!doctype html><html><head><title>Fixture</title></head><body><!--";
+    const SUFFIX: &str = "--><main>Shared mockup</main></body></html>\n";
+    let fx = two_installs();
+    let git = gb();
+    let owner = &fx.main_dir;
+    let mut html = format!(
+        "{PREFIX}{}{SUFFIX}",
+        "a".repeat(SIZE - PREFIX.len() - SUFFIX.len())
+    );
+    assert_eq!(html.len(), SIZE);
+    let historical_hash = value_hash(html.as_bytes());
+    write(owner, PATH, &html);
+    g(owner, &["add", "-f", "--", PATH]);
+    g(owner, &["commit", "-qm", "initial mockup", "--date=2026-01-01T00:00:00Z"]);
+
+    html.replace_range(PREFIX.len()..PREFIX.len() + 1, "b");
+    let current_hash = value_hash(html.as_bytes());
+    write(owner, PATH, &html);
+    g(owner, &["commit", "-qam", "revise mockup", "--date=2026-01-02T00:00:00Z"]);
+    let edit_time: i64 = g(owner, &["show", "-s", "--format=%at", "HEAD"])
+        .parse()
+        .unwrap();
+    g(owner, &["push", "-q", "origin", "dev"]);
+
+    set_repo_share_specs(&fx.main_db, fx.main_repo, true).unwrap();
+    configure_shared_mode(&fx.main_db, &git, fx.main_repo, true, false).unwrap();
+    maintain_chronology(&fx.main_db, &git, fx.main_repo);
+    let status = maintenance_status(&fx.main_db, fx.main_repo);
+    let protocol = fx
+        .remote_file("dev", PROTOCOL)
+        .unwrap_or_else(|| panic!("{status:?}"));
+    let protocol = parse_protocol(protocol.as_bytes()).unwrap();
+    assert!(matches!(protocol.chronology, 2 | 3), "{status:?}");
+    let published = fx.remote_file("dev", PATH).unwrap();
+    assert_eq!(published.len(), SIZE);
+    assert_eq!(value_hash(published.as_bytes()), current_hash);
+    assert_ne!(current_hash, historical_hash);
+    let ledger = ledger_locations(PATH)
+        .find_map(|path| {
+            fx.remote_file("dev", &path)
+                .map(|content| ClockLedger::parse_at(content.as_bytes(), &path).unwrap())
+        })
+        .expect("the shared mockup must have a chronology ledger");
+    let stamp = ledger.get(FILE_KEY).unwrap();
+    assert!(!stamp.del);
+    assert_eq!(stamp.h, current_hash);
+    assert_eq!(stamp.t, edit_time);
+    assert!(stamp.src.starts_with("m:"), "{stamp:?}");
+}
+
 /// T-000243 Part 1, through the real sync (skeleton render included): while the
 /// policy shares specs, the managed `.gitignore` of BOTH installs stops
 /// ignoring the folder (the local-only docs stay ignored), the owner's specs,
@@ -2173,7 +4392,7 @@ fn t000243_specs_are_shared_end_to_end_while_the_flag_is_on() {
         "<html><body>mock</body></html>\n",
     );
     w.owner_shares();
-    w.join();
+    w.join_shared();
     w.settle();
 
     // The managed .gitignore of both installs stopped ignoring the shared
@@ -2258,7 +4477,7 @@ fn t000243_off_before_the_first_commit_keeps_specs_local_on_both_installs() {
         no_specs_on(fx, rev);
     }
 
-    w.join();
+    w.join_shared();
     // After the helper's join and the approval: still nothing, on either side.
     for rev in ["dev", "helper-dev"] {
         no_specs_on(fx, rev);
@@ -2354,7 +4573,7 @@ fn t000243_a_role_less_shared_repo_publishes_its_off_policy() {
         no_specs_on(fx, rev);
     }
 
-    w.join();
+    w.join_shared();
     // The helper's effective policy is the entry's OFF, not the missing-entry
     // default: nothing under the folder on any branch, never tracked, and the
     // managed render keeps ignoring it on BOTH installs.

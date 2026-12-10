@@ -5,8 +5,7 @@
   import { tStore, locale } from '$lib/i18n';
   import type { ParticipantRow } from '$lib/utils/shared-mode';
   import { formatRelativeTime, nowTick } from '$lib/utils/time-format';
-  import type { ChronologyGate } from '$lib/types';
-  import ConfirmDialog from './ConfirmDialog.svelte';
+  import type { ChronologyStatus } from '$lib/types';
 
   interface Props {
     rows: ParticipantRow[];
@@ -19,12 +18,7 @@
     onApprove: (login: string) => void;
     /** Last push + app version per login, keyed by lower-cased login (owner's install only). */
     activity?: Map<string, { last_at: string | null; app_version: string | null }>;
-    /** T-000266: chronology-activation readiness (owner's install only; null while loading). */
-    gate?: ChronologyGate | null;
-    /** Activation commit in flight. */
-    activating?: boolean;
-    /** The owner confirmed the activation dialog. */
-    onActivate?: () => void;
+    chronology?: ChronologyStatus | null;
   }
 
   let {
@@ -35,13 +29,8 @@
     approving,
     onApprove,
     activity = new Map(),
-    gate = null,
-    activating = false,
-    onActivate = () => {},
+    chronology = null,
   }: Props = $props();
-
-  // T-000266: the activation is a one-way door — the button always confirms.
-  let confirmingActivation = $state(false);
 
   // The column is the owner's view: a contributor's install has no such data.
   const lastPush = (row: ParticipantRow): string | null =>
@@ -58,37 +47,13 @@
 </script>
 
 <div class="participants">
-  {#if isOwnerInstall && gate}
-    <div class="chrono" class:chrono-active={gate.active}>
-      {#if gate.active}
-        <div class="chrono-line" title={$tStore('shared.chrono.activeHint' as any)}>
-          {$tStore('shared.chrono.active' as any)}
-        </div>
-      {:else}
-        <div class="chrono-line">
-          {#if gate.ready}
-            {$tStore('shared.chrono.ready' as any)}
-          {:else}
-            {$tStore('shared.chrono.blocked' as any)}
-          {/if}
-        </div>
-        {#if gate.blockers.length > 0}
-          <ul class="chrono-blockers">
-            {#each gate.blockers as blocker}
-              <li>{blocker}</li>
-            {/each}
-          </ul>
-        {/if}
-        <div class="chrono-what">{$tStore('shared.chrono.what' as any)}</div>
-        <button
-          type="button"
-          class="chrono-btn"
-          disabled={!gate.ready || activating}
-          onclick={() => (confirmingActivation = true)}
-        >
-          {activating ? $tStore('shared.chrono.working' as any) : $tStore('shared.chrono.activate' as any)}
-        </button>
-      {/if}
+  {#if chronology}
+    <div class="chrono" class:chrono-active={chronology.state === 'verified'} role="status">
+      <div class="chrono-line">
+        {$tStore(`shared.chrono.${chronology.state}`)}
+        {#if chronology.state !== 'verified'} — {$tStore(`shared.chrono.phase.${chronology.phase}`)}{/if}
+      </div>
+      {#if chronology.detail}<div class="chrono-detail">{chronology.detail}</div>{/if}
     </div>
   {/if}
   {#if rows.length === 0 && loading}
@@ -165,18 +130,6 @@
     {/if}
   {/if}
 </div>
-
-{#if confirmingActivation}
-  <ConfirmDialog
-    title={$tStore('shared.chrono.confirmTitle' as any)}
-    message={$tStore('shared.chrono.confirmBody' as any)}
-    onConfirm={() => {
-      confirmingActivation = false;
-      onActivate();
-    }}
-    onCancel={() => (confirmingActivation = false)}
-  />
-{/if}
 
 <style>
   .participants {
@@ -299,39 +252,11 @@
     font-weight: 600;
   }
 
-  .chrono-blockers {
-    margin: 6px 0 0;
-    padding-left: 18px;
-    color: var(--text-muted);
-    font-size: 12px;
-  }
-
-  .chrono-what {
+  .chrono-detail {
     margin-top: 8px;
     color: var(--text-muted);
     font-size: 12px;
     line-height: 1.4;
-  }
-
-  .chrono-btn {
-    margin-top: 8px;
-    font-size: 12px;
-    padding: 3px 14px;
-    border-radius: 4px;
-    border: 1px solid var(--accent);
-    background: transparent;
-    color: var(--accent);
-    cursor: pointer;
-  }
-
-  .chrono-btn:hover:not(:disabled) {
-    background: var(--accent);
-    color: white;
-  }
-
-  .chrono-btn:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
   }
 
   .empty {

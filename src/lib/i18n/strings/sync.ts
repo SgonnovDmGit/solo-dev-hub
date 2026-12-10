@@ -21,7 +21,7 @@ export const ru = {
   'sync.microserviceSkipped': 'Микросервис {0} пропущен: {1}',
   'sync.autoClosed': 'Авто-закрыто пар: {0}',
   'sync.committed': 'Авто-коммит в репозиториях: {0}',
-  'sync.willAutoClose': 'Будет авто-закрыт при следующей синхронизации (есть .impl.md)',
+  'sync.willAutoClose': 'Есть .impl.md. В общем репозитории синхронизация сначала проверит происхождение маркера и ревизию REQ.',
   // T-000173: codex broadcast visibility
   'sync.codexIncoming': 'Своды — входящие',
   'sync.codexOutgoing': 'Свод — исходящие',
@@ -59,7 +59,7 @@ export const en: Record<keyof typeof ru, string> = {
   'sync.microserviceSkipped': 'Microservice {0} skipped: {1}',
   'sync.autoClosed': 'Auto-closed pairs: {0}',
   'sync.committed': 'Auto-committed in repos: {0}',
-  'sync.willAutoClose': 'Will auto-close on next sync (.impl.md present)',
+  'sync.willAutoClose': '.impl.md present. Shared sync checks marker origin and the REQ revision before closing.',
   'sync.codexIncoming': 'Codices — incoming',
   'sync.codexOutgoing': 'Codex — outgoing',
   'sync.codexFiles': '{0} files',

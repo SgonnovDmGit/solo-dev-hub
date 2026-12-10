@@ -112,7 +112,11 @@ pub fn reconcile_bugs_for_repo(db: State<AppDb>, repo_id: i64) -> Result<(), Str
 
 fn reconcile_before_bug_action(db: &AppDb, repo_id: i64) -> Result<(), String> {
     let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
-    let active = sync::shared::chronology_for_mirror(db, &repo, &["docs/bug-reports.md"])?;
+    let snapshot = sync::shared::chronology_for_mirror(db, &repo, &["docs/bug-reports.md"])?;
+    if let Some(snapshot) = &snapshot {
+        // The action below can regenerate MD, unlike a read-only import.
+        snapshot.require_clean_for_bug_write()?;
+    }
     if db
         .get_bugs_migrated_at(repo_id)
         .map_err(|e| e.to_string())?
@@ -120,8 +124,8 @@ fn reconcile_before_bug_action(db: &AppDb, repo_id: i64) -> Result<(), String> {
     {
         return Ok(());
     }
-    let result = sync::reconcile_bugs_for_snapshot(db, &repo, active);
-    if active {
+    let result = sync::reconcile_bugs_for_snapshot(db, &repo, snapshot.as_ref());
+    if snapshot.is_some() {
         result
     } else {
         Ok(())
@@ -175,12 +179,12 @@ fn reconcile_portfolio(
                 continue;
             }
         };
-        let active = match sync::shared::chronology_for_mirror(
+        let snapshot = match sync::shared::chronology_for_mirror(
             db,
             &r,
             &["docs/todo.md", "docs/done.md", "docs/bug-reports.md"],
         ) {
-            Ok(active) => active,
+            Ok(snapshot) => snapshot,
             Err(e) => {
                 errors.push(
                     SyncIssue::new(SyncIssueCode::SharedClockDegraded, r.display_name())
@@ -192,7 +196,7 @@ fn reconcile_portfolio(
             }
         };
         // Bugs reconcile — silent-skip pre-migration state.
-        if let Err(e) = sync::reconcile_bugs_for_snapshot(db, &r, active) {
+        if let Err(e) = sync::reconcile_bugs_for_snapshot(db, &r, snapshot.as_ref()) {
             if !e.contains("not migrated") {
                 errors.push(
                     SyncIssue::new(SyncIssueCode::ManagedFileFailed, r.display_name())
@@ -204,7 +208,7 @@ fn reconcile_portfolio(
         // Tasks reconcile — same silent-skip rule. SyncTasksReport.events_emitted
         // is informational; we don't surface it (the user sees the effect in the
         // refreshed Dashboard numbers).
-        if let Err(e) = sync::sync_tasks_for_snapshot(db, &r, active) {
+        if let Err(e) = sync::sync_tasks_for_snapshot(db, &r, snapshot.as_ref()) {
             if !e.contains("not migrated") {
                 errors.push(
                     SyncIssue::new(SyncIssueCode::ManagedFileFailed, r.display_name())

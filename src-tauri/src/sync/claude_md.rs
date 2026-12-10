@@ -474,6 +474,7 @@ mod tests {
                 share_specs: None,
             }],
             microservices: vec![],
+            topology: None,
             participants: participants
                 .iter()
                 .map(|(l, b)| Participant {

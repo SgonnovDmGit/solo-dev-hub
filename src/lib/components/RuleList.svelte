@@ -9,11 +9,13 @@
 
   let {
     rules,
+    proposalOnlyRules = [],
     selected,
     filter = $bindable('all'),
     onSelect,
   }: {
     rules: RuleInfo[];
+    proposalOnlyRules?: string[];
     selected: string | null;
     filter?: RuleFilter;
     onSelect: (rule: string) => void;
@@ -61,6 +63,14 @@
     <div class="sublabel">{tf('rules.groupSkills', skillsAll.length)}</div>
     {#each skills as r (r.rule)}
       {@render item(r, r.rule, true)}
+    {/each}
+  {/if}
+  {#if filter === 'all' && proposalOnlyRules.length > 0}
+    <div class="sublabel">{$tStore('rules.proposals.missingRules')}</div>
+    {#each proposalOnlyRules as name (name)}
+      <button type="button" class="rule-item mono" class:active={selected === name} onclick={() => onSelect(name)}>
+        <span class="rule-name">{name}</span>
+      </button>
     {/each}
   {/if}
 </aside>

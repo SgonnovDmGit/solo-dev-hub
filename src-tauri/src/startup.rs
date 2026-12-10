@@ -1,9 +1,78 @@
 use crate::db::AppDb;
 use crate::models::RulesRefresh;
 use crate::{commands, sync};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tauri::{ipc::Invoke, AppHandle, Manager, Runtime};
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
+
+static CHRONOLOGY_WAKE: Notify = Notify::const_new();
+
+pub(crate) fn wake_chronology() {
+    CHRONOLOGY_WAKE.notify_one();
+}
+
+type ChronologyWorkers = HashMap<i64, tauri::async_runtime::JoinHandle<()>>;
+
+pub(super) fn dispatch_chronology(
+    attempts: impl IntoIterator<Item = sync::shared::ChronologyAttempt>,
+    workers: &mut ChronologyWorkers,
+    mut start: impl FnMut(sync::shared::ChronologyAttempt) -> tauri::async_runtime::JoinHandle<()>,
+) {
+    workers.retain(|_, w| !w.inner().is_finished());
+    for attempt in attempts {
+        workers.entry(attempt.id).or_insert_with(|| start(attempt));
+    }
+}
+
+/// Chronology is independent of both autosync settings and of rule delivery.
+/// A portfolio tick only dispatches work; it never waits on a repo's Git scan.
+pub(crate) fn start_chronology_maintenance(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut workers = ChronologyWorkers::new();
+        let mut discovery: Option<tauri::async_runtime::JoinHandle<()>> = None;
+        loop {
+            let db = app.state::<AppDb>();
+            let (known, probes): (Vec<_>, Vec<_>) = sync::shared::maintenance_candidates(&db)
+                .into_iter()
+                .partition(|attempt| attempt.known);
+            dispatch_chronology(known, &mut workers, |attempt| {
+                let app = app.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    maintain_checkout(&app, attempt);
+                })
+            });
+            // Preserve the ordinary discovery path's serial probes.
+            // A slow probe cannot occupy the known-shared workers.
+            if !probes.is_empty() && discovery.as_ref().is_none_or(|w| w.inner().is_finished()) {
+                let app = app.clone();
+                discovery = Some(tauri::async_runtime::spawn_blocking(move || {
+                    for attempt in probes {
+                        maintain_checkout(&app, attempt);
+                    }
+                }));
+            }
+            // Slow/failed refs are polled even if the app receives no UI
+            // events. Explicit lifecycle changes can wake the dispatcher.
+            let _ = tokio::time::timeout(Duration::from_secs(30), CHRONOLOGY_WAKE.notified()).await;
+        }
+    });
+}
+
+fn maintain_checkout(app: &AppHandle, attempt: sync::shared::ChronologyAttempt) {
+    let db = app.state::<AppDb>();
+    let id = attempt.id;
+    let before = db.get_shared_state(id).ok().and_then(|s| s.shared_role);
+    if let Some(git) = crate::git_ops::cached_git() {
+        sync::shared::run_chronology_attempt(&db, &git, attempt);
+    }
+    if before != db.get_shared_state(id).ok().and_then(|s| s.shared_role) {
+        use tauri::Emitter;
+        let _ = app.emit("shared-enrollment-changed", id);
+    }
+}
 
 type Completion = Option<Result<(), String>>;
 
@@ -80,6 +149,60 @@ mod tests {
             .unwrap()
             .is_none());
     }
+
+    #[test]
+    fn chronology_dispatches_the_ready_repo_while_the_first_worker_is_still_busy() {
+        let db = AppDb::new(":memory:".into()).unwrap();
+        db.set_setting("github_login", "owner").unwrap();
+        db.set_setting("auto_sync_enabled", "false").unwrap();
+        let project = db.create_project("shared", None, "standard").unwrap();
+        db.set_project_auto_sync(project.id, false).unwrap();
+        let bind = |name| {
+            let repo = db
+                .upsert_repository(name, None, None, None, None, None)
+                .unwrap();
+            db.assign_repository(repo.id, Some(project.id), Some("server"))
+                .unwrap();
+            db.set_repo_local_path(repo.id, Some(name)).unwrap();
+            db.set_shared_mode(repo.id, true).unwrap();
+            repo.id
+        };
+        let busy = bind("owner/aaa");
+        let ready = bind("owner/zzz");
+        tauri::async_runtime::block_on(async {
+            let (release, parked) = tokio::sync::oneshot::channel::<()>();
+            let (signal, complete) = tokio::sync::oneshot::channel();
+            let mut parked = Some(parked);
+            let mut signal = Some(signal);
+            let mut workers = ChronologyWorkers::new();
+            dispatch_chronology(
+                sync::shared::maintenance_candidates(&db),
+                &mut workers,
+                |attempt| {
+                    if attempt.id == busy {
+                        let wait = parked.take().unwrap();
+                        tauri::async_runtime::spawn(async {
+                            let _ = wait.await;
+                        })
+                    } else {
+                        assert_eq!(attempt.id, ready);
+                        let signal = signal.take().unwrap();
+                        tauri::async_runtime::spawn(async {
+                            let _ = signal.send(());
+                        })
+                    }
+                },
+            );
+            tokio::time::timeout(Duration::from_secs(5), complete)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!workers[&busy].inner().is_finished());
+            release.send(()).unwrap();
+            workers.remove(&busy).unwrap().await.unwrap();
+            workers.remove(&ready).unwrap().await.unwrap();
+        });
+    }
 }
 
 async fn wait(mut done: watch::Receiver<Completion>) -> Result<(), String> {
@@ -125,7 +248,6 @@ pub fn ordered<R: Runtime>(
                 | "disable_shared_mode"
                 | "set_repo_rule_proposals_mode"
                 | "approve_join_request"
-                | "activate_chronology"
                 | "merge_shared_upstream"
                 | "accept_new_main_branch"
                 | "set_repo_share_specs"

@@ -11,6 +11,7 @@
   // T-000201: the dialog compares project types, so it needs the project list.
   import { projects } from '$lib/stores/projects';
   import PeerLinkDialog from './PeerLinkDialog.svelte';
+  import RemoteReqConnections from './RemoteReqConnections.svelte';
   import { type Project, type Repository, type PeerChannelInfo } from '$lib/types';
 
   interface Props {
@@ -164,6 +165,9 @@
     currentScreen.set({ name: 'project' });
   }
 </script>
+
+<RemoteReqConnections projectId={project.id} projectType={project.project_type}
+  microservices={allMicroserviceProjects.filter(ms => connectedMicroserviceIds.includes(ms.id))} />
 
 <!-- Microservices section (connecting other microservice-projects to this one) -->
 <div class="microservices-section">

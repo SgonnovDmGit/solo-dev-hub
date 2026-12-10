@@ -123,6 +123,8 @@ pub struct ProjectStructure {
     /// Names of connected microservice projects.
     pub microservices: Vec<String>,
     pub participants: Vec<Participant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology: Option<super::topology::Pointer>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,6 +333,11 @@ pub fn record_admin_verification(
     let newly = all.set(github_name, login, admin, &chrono::Utc::now().to_rfc3339());
     db.set_setting(ADMIN_VERIFIED_SETTING, &all.to_json())
         .map_err(|e| e.to_string())?;
+    if !admin {
+        db.mark_topology_admin_revoked(github_name, login)
+            .map_err(|e| e.to_string())?;
+        super::topology::remote_req::invalidate_admin(db, github_name, login);
+    }
     Ok(newly)
 }
 
@@ -348,7 +355,7 @@ pub const MAX_REQUEST_FILES: usize = 50;
 const MAX_REQUEST_INSPECTED: usize = 500;
 
 /// The repositories.role CHECK set (db/migrations.rs).
-const REPO_ROLES: &[&str] = &[
+pub(super) const REPO_ROLES: &[&str] = &[
     "server",
     "client",
     "test_client",
@@ -359,7 +366,7 @@ const REPO_ROLES: &[&str] = &[
     "other",
 ];
 /// The project types `update_project_type` accepts.
-const PROJECT_TYPES: &[&str] = &["standard", "microservice", "codex"];
+pub(super) const PROJECT_TYPES: &[&str] = &["standard", "microservice", "codex"];
 
 /// A branch name safe to hand to git and to use as a ref: non-empty, trimmed,
 /// no leading `-` / `/` / `.` per component, no whitespace, control or
@@ -394,7 +401,7 @@ pub fn is_valid_branch_name(name: &str) -> bool {
     !git_sync::is_protected_branch(name)
 }
 
-fn is_valid_repo_full_name(github: &str) -> bool {
+pub(super) fn is_valid_repo_full_name(github: &str) -> bool {
     let Some((owner, name)) = github.split_once('/') else {
         return false;
     };
@@ -408,7 +415,7 @@ fn is_valid_repo_full_name(github: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
 }
 
-fn is_valid_free_text(s: &str) -> bool {
+pub(super) fn is_valid_free_text(s: &str) -> bool {
     !s.trim().is_empty() && s.len() <= 200 && !s.chars().any(|c| c.is_control())
 }
 
@@ -759,6 +766,7 @@ pub fn build_structure(
         repos,
         microservices,
         participants: existing.map(|e| e.participants.clone()).unwrap_or_default(),
+        topology: existing.and_then(|s| s.topology.clone()),
     };
     validate_structure(&built, &github_name, &admins)?;
     Ok(built)
@@ -1180,6 +1188,10 @@ pub struct SharedImport {
     pub pinned_dev_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published_owner_branch: Option<String>,
+    /// Explicit owner approvals waiting for checked publication on the
+    /// canonical ref. A worktree copy is never an enrollment intent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chronology_approvals: Vec<JoinRequest>,
     #[serde(default)]
     pub blobs: BTreeMap<String, String>,
     /// Unix seconds of the last probe of this repo for a shared structure
@@ -1210,6 +1222,18 @@ pub fn parse_shared_import(json: Option<&str>) -> SharedImport {
 
 pub fn read_shared_import(db: &AppDb, repo_id: i64) -> SharedImport {
     parse_shared_import(db.get_shared_import(repo_id).ok().flatten().as_deref())
+}
+
+/// Strict read for authority decisions: a database error or unreadable
+/// evidence must surface as a retry-able failure, never default into an
+/// empty import that would certify "nothing was ever published".
+pub fn read_shared_import_strict(db: &AppDb, repo_id: i64) -> Result<SharedImport, String> {
+    let json = db.get_shared_import(repo_id).map_err(|e| e.to_string())?;
+    match json.as_deref() {
+        None => Ok(SharedImport::default()),
+        Some(text) => serde_json::from_str(text)
+            .map_err(|e| format!("unreadable shared import evidence: {e}")),
+    }
 }
 
 pub fn write_shared_import(db: &AppDb, repo_id: i64, v: &SharedImport) -> Result<(), String> {
@@ -1347,11 +1371,15 @@ pub fn discover_structure(
         }
     }
 
+    let mut legacy_hint = None;
     match read_structure_raw(repo_root) {
         Ok(Some(s)) => match validate_structure(&s, github_name, admins) {
             Ok(()) => match pinned {
                 Some(pin) if s.main.dev_branch != pin => {
                     untrusted = Some(dev_branch_changed_reason(pin, &s.main.dev_branch));
+                }
+                Some(_) if s.topology.is_some() => {
+                    untrusted = Some("topology requires a committed owner structure".into());
                 }
                 Some(_) => return Ok(DiscoverOutcome::Found(s, SOURCE_WORKTREE.to_string())),
                 None => {
@@ -1383,12 +1411,7 @@ pub fn discover_structure(
                                 )));
                             }
                             match validate_structure(&o, github_name, admins) {
-                                Ok(()) => {
-                                    return Ok(DiscoverOutcome::Found(
-                                        o,
-                                        format!("origin/{}", branch),
-                                    ))
-                                }
+                                Ok(()) => legacy_hint = Some((o, format!("origin/{}", branch))),
                                 // T-000243 review (second pass): the origin ref
                                 // matching the work tree's dev branch EXISTS
                                 // but does not validate — fail closed instead
@@ -1403,9 +1426,11 @@ pub fn discover_structure(
                                 }
                             }
                         }
+                        Ok(None) if s.topology.is_none() => {
+                            legacy_hint = Some((s, SOURCE_WORKTREE.to_string()));
+                        }
                         Ok(None) => {}
                     }
-                    return Ok(DiscoverOutcome::Found(s, SOURCE_WORKTREE.to_string()));
                 }
             },
             Err(reason) => {
@@ -1449,6 +1474,13 @@ pub fn discover_structure(
             Err(reason) => {
                 untrusted.get_or_insert(format!("origin/{}: {}", branch, reason));
             }
+        }
+    }
+    // A topology-bearing ref must win by committed evidence alone, never
+    // because a branch happened to be checked out or its copy named a ref.
+    if !candidates.iter().any(|(s, _)| s.topology.is_some()) {
+        if let Some((s, r)) = legacy_hint.filter(|(s, _)| s.topology.is_none()) {
+            return Ok(DiscoverOutcome::Found(s, r));
         }
     }
     if candidates.len() > 1 {
@@ -1562,6 +1594,12 @@ pub fn apply_structure_locally(
     let mine = |github: &str| repo_owner_is(github, &my_login);
     if mine(&called_name) {
         return Err("this install owns the repository: nothing to apply as a contributor".into());
+    }
+    // A topology-bearing enrollment does not confer local project ownership
+    // or authorize same-name assignment. Its committed projection is applied
+    // separately, even when legacy enrollment/chronology is pending.
+    if s.topology.is_some() || super::topology::has_source(db, repo_id)? {
+        return Ok(());
     }
 
     let projects = db.list_projects().map_err(|e| e.to_string())?;
@@ -1703,6 +1741,7 @@ mod tests {
                 },
             ],
             microservices: vec!["mailer".into()],
+            topology: None,
             participants: vec![],
         }
     }

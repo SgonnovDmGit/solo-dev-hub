@@ -371,7 +371,14 @@ fn collect_rel_files(dir: &Path, prefix: &str, out: &mut Vec<String>) {
 /// With a `ledger` the prune removes only files THIS install delivered
 /// (T-000257); without it (tests, roster-less entry points) the historical
 /// unconditional prune stays.
-fn mirror_outbox(src: &Path, dst: &Path, ledger: Option<LaneLedger>, out: &mut PeerChannelOutcome) {
+fn mirror_outbox(
+    src: &Path,
+    dst: &Path,
+    ledger: Option<LaneLedger>,
+    held: &BTreeSet<String>,
+    remote_req: bool,
+    out: &mut PeerChannelOutcome,
+) {
     if !src.exists() {
         return; // no authored outbox — nothing to deliver, nothing to prune
     }
@@ -380,11 +387,11 @@ fn mirror_outbox(src: &Path, dst: &Path, ledger: Option<LaneLedger>, out: &mut P
         return;
     }
     // Copy pass: every source entry except recipient-authored names.
-    if let Err(e) = copy_channel_tree(src, dst, "", ledger, &mut out.copied) {
+    if let Err(e) = copy_channel_tree(src, dst, "", ledger, held, remote_req, &mut out.copied) {
         out.errors.push(peer_issue(dst.display().to_string(), e));
     }
     // Prune pass: dst entries absent from src, except recipient-authored names.
-    if let Err(e) = prune_channel_tree(src, dst, "", ledger, &mut out.pruned) {
+    if let Err(e) = prune_channel_tree(src, dst, "", ledger, held, remote_req, &mut out.pruned) {
         out.errors.push(peer_issue(dst.display().to_string(), e));
     }
     // Sweep rows whose file is gone — marker closes and teardowns remove
@@ -401,6 +408,8 @@ fn copy_channel_tree(
     dst: &Path,
     prefix: &str,
     ledger: Option<LaneLedger>,
+    held: &BTreeSet<String>,
+    remote_req: bool,
     copied: &mut usize,
 ) -> Result<(), String> {
     let entries = std::fs::read_dir(src).map_err(|e| e.to_string())?;
@@ -409,6 +418,13 @@ fn copy_channel_tree(
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
+        if prefix.is_empty()
+            && (held.contains(&name)
+                || super::requirements::ReqName::from_marker(&name).is_some()
+                || (remote_req && remote_req_artifact(&name)))
+        {
+            continue;
+        }
         let src_path = entry.path();
         let dst_path = dst.join(&name);
         if src_path.is_dir() {
@@ -417,6 +433,8 @@ fn copy_channel_tree(
                 &dst_path,
                 &format!("{prefix}{name}/"),
                 ledger,
+                held,
+                remote_req,
                 copied,
             )?;
         } else if src_path.is_file() {
@@ -440,6 +458,8 @@ fn prune_channel_tree(
     dst: &Path,
     prefix: &str,
     ledger: Option<LaneLedger>,
+    held: &BTreeSet<String>,
+    remote_req: bool,
     pruned: &mut usize,
 ) -> Result<(), String> {
     let entries = std::fs::read_dir(dst).map_err(|e| e.to_string())?;
@@ -448,17 +468,40 @@ fn prune_channel_tree(
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
+        if prefix.is_empty()
+            && (held.contains(&name)
+                || super::requirements::ReqName::from_marker(&name).is_some()
+                || (remote_req && remote_req_artifact(&name)))
+        {
+            continue;
+        }
         let rel = format!("{prefix}{name}");
         let dst_path = entry.path();
         let src_path = src.join(&name);
         if dst_path.is_dir() {
             if src_path.is_dir() {
-                prune_channel_tree(&src_path, &dst_path, &format!("{rel}/"), ledger, pruned)?;
+                prune_channel_tree(
+                    &src_path,
+                    &dst_path,
+                    &format!("{rel}/"),
+                    ledger,
+                    held,
+                    remote_req,
+                    pruned,
+                )?;
             } else if ledger.is_some() {
                 // Ledger mode: a dir absent from src prunes file by file, and
                 // the dir itself goes only once empty — a foreign delivery
                 // inside keeps it alive.
-                prune_channel_tree(&src_path, &dst_path, &format!("{rel}/"), ledger, pruned)?;
+                prune_channel_tree(
+                    &src_path,
+                    &dst_path,
+                    &format!("{rel}/"),
+                    ledger,
+                    held,
+                    remote_req,
+                    pruned,
+                )?;
                 if std::fs::remove_dir(&dst_path).is_ok() {
                     *pruned += 1;
                 }
@@ -483,8 +526,17 @@ fn prune_channel_tree(
 /// The recipient's `*.response.md` files flow back to the sender's outbox —
 /// the one place where an inbox is the source of truth (T-000190: the response
 /// is written by the recipient next to the body it answers).
-fn copy_responses_back(inbox: &Path, outbox: &Path, out: &mut PeerChannelOutcome) {
+fn copy_responses_back(
+    inbox: &Path,
+    outbox: &Path,
+    held: &BTreeSet<String>,
+    remote_req: bool,
+    out: &mut PeerChannelOutcome,
+) {
     for name in scan_with_suffix(inbox, ".response.md") {
+        if held.contains(&name) || remote_req && remote_req_artifact(&name) {
+            continue;
+        }
         let src = inbox.join(&name);
         let dst = outbox.join(&name);
         match sync::copy_file_if_changed(&src, &dst) {
@@ -493,6 +545,15 @@ fn copy_responses_back(inbox: &Path, outbox: &Path, out: &mut PeerChannelOutcome
             Err(e) => out.errors.push(peer_issue(dst.display().to_string(), e)),
         }
     }
+}
+
+fn remote_req_artifact(name: &str) -> bool {
+    use super::requirements::ReqName;
+    ReqName::parse(name).is_some()
+        || ReqName::from_marker(name).is_some()
+        || name
+            .strip_suffix(".response.md")
+            .is_some_and(|stem| ReqName::parse(&format!("{stem}.md")).is_some())
 }
 
 // ---------------------------------------------------------------------------
@@ -923,6 +984,8 @@ fn sync_one_direction(
     expected: Option<&BTreeSet<String>>,
     shared: Option<(&GitBinary, &Path)>,
     ledger: Option<LaneLedger>,
+    held: &BTreeSet<String>,
+    remote_req: bool,
     out: &mut PeerChannelOutcome,
 ) {
     // A `.done.md` closes only NOTE-*/HANDOFF-* bodies — never a REQ or an
@@ -934,22 +997,13 @@ fn sync_one_direction(
         |stem| matches!(body_kind(stem), BodyKind::Note | BodyKind::Handoff),
         out,
     );
-    // A `.impl.md` in outbox/inbox closes only a REQ triple (body + response +
-    // marker); the PACT flavour lives in pact/ and is handled separately.
-    close_marked_if(
-        &[a_out.to_path_buf(), b_in.to_path_buf()],
-        ".impl.md",
-        &[".md", ".response.md", ".impl.md"],
-        |stem| body_kind(stem) == BodyKind::Req,
-        out,
-    );
     // T-000245: a revised body invalidates old markers before they can travel
     // back, and a fully-acked announcement closes on both copies together.
     reset_stale_announces(a_out, b_in, out);
     cleanup_fully_acked(a_out, b_in, expected, shared, out);
     copy_acks_back(b_in, a_out, expected, out);
-    copy_responses_back(b_in, a_out, out);
-    mirror_outbox(a_out, b_in, ledger, out);
+    copy_responses_back(b_in, a_out, held, remote_req, out);
+    mirror_outbox(a_out, b_in, ledger, held, remote_req, out);
     drop_orphan_acks(a_out, b_in, out);
 }
 
@@ -1036,6 +1090,17 @@ pub fn sync_peer_pair_ctx(
     a: &Repository,
     b: &Repository,
 ) -> PeerChannelOutcome {
+    sync_peer_pair_after_req_check(db, a, b, &BTreeSet::new())
+}
+
+/// The hierarchical pass can already have checked legacy artifacts for a→b
+/// and must carry that same fence through the unified fallback and mirror.
+pub(crate) fn sync_peer_pair_after_req_check(
+    db: Option<&AppDb>,
+    a: &Repository,
+    b: &Repository,
+    req_holds: &BTreeSet<String>,
+) -> PeerChannelOutcome {
     let mut out = PeerChannelOutcome::default();
 
     let (Some(a_local), Some(b_local)) = (a.local_path.as_deref(), b.local_path.as_deref()) else {
@@ -1073,6 +1138,9 @@ pub fn sync_peer_pair_ctx(
     let b_in = inbox_dir(b_base, &a_name);
     let b_pact = pact_dir(b_base, &a_name);
 
+    let mut a_held = super::local_req_closure::before_mirror(db, a, b, &[], &mut out);
+    a_held.extend(req_holds.iter().cloned());
+    let b_held = super::local_req_closure::before_mirror(db, b, a, &[], &mut out);
     // 1. Teardown, everywhere, before anything is copied.
     //    A PACT closes on the initiator's `.impl.md` and takes the whole
     //    triple — and ONLY a PACT: a stray `.impl.md` must not tear down a
@@ -1113,12 +1181,15 @@ pub fn sync_peer_pair_ctx(
         src: b.id,
         dst: a.id,
     });
+    let remote_req = db.is_some_and(|db| super::topology::remote_req::assigned(db, a, b));
     sync_one_direction(
         &a_out,
         &b_in,
         b_readers.as_ref(),
         b_shared,
         a_to_b,
+        &a_held,
+        remote_req,
         &mut out,
     );
     sync_one_direction(
@@ -1127,6 +1198,8 @@ pub fn sync_peer_pair_ctx(
         a_readers.as_ref(),
         a_shared,
         b_to_a,
+        &b_held,
+        remote_req,
         &mut out,
     );
     let sides = format!("{}, {}", a.display_name(), b.display_name());
@@ -1268,6 +1341,55 @@ mod tests {
             assert!(inbox_dir(&base(me), &n).is_dir());
             assert!(pact_dir(&base(me), &n).is_dir());
         }
+    }
+
+    #[test]
+    #[ignore = "spawns git: slow on Windows"]
+    fn req_recipient_marker_on_divergent_mirrors_is_not_close_intent() {
+        use crate::sync::shared::test_support::{g, write};
+
+        let (_td, a, b) = pair();
+        let sender = base(&a);
+        let recipient = base(&b);
+        let name = "REQ-141_exact.md";
+        let marker = "REQ-141_exact.impl.md";
+        let a_out = "docs/InOutBox/outbox/beta";
+        let b_in = "docs/InOutBox/inbox/alpha";
+        let b_legacy = "docs/client-requirements/alpha";
+        for root in [&sender, &recipient] {
+            g(root, &["init", "-b", "own"]);
+            g(root, &["config", "user.name", "Fixture"]);
+            g(root, &["config", "user.email", "fixture@example.invalid"]);
+        }
+        write(&sender, &format!("{a_out}/{name}"), "body v1");
+        write(&recipient, &format!("{b_in}/{name}"), "body v1");
+        write(&recipient, &format!("{b_legacy}/{name}"), "stale mirror");
+        for root in [&sender, &recipient] {
+            g(root, &["add", "."]);
+            g(root, &["commit", "-m", "existing mirrors"]);
+            g(root, &["branch", "other-participant"]);
+        }
+        g(&recipient, &["switch", "-c", "recipient"]);
+        write(&recipient, &format!("{b_in}/{marker}"), "");
+        write(
+            &recipient,
+            &format!("{b_in}/REQ-141_exact.response.md"),
+            "implemented",
+        );
+        g(&recipient, &["add", "."]);
+        g(
+            &recipient,
+            &["commit", "-m", "recipient response and invalid marker"],
+        );
+
+        let out = sync_peer_pair(&a, &b);
+        assert!(
+            out.closed.is_empty(),
+            "recipient closed another repo's REQ: {out:?}"
+        );
+        assert!(sender.join(a_out).join(name).is_file());
+        assert!(recipient.join(b_in).join(name).is_file());
+        assert!(!sender.join(a_out).join(marker).exists());
     }
 
     #[test]

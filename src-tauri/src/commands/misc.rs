@@ -6,9 +6,9 @@ use tauri::State;
 
 // ── PAT / Keyring commands ────────────────────────────────────────────────────
 
-#[tauri::command]
-pub fn store_pat(token: String) -> Result<(), String> {
-    keyring_store::store_pat(&token)
+#[tauri::command(async)]
+pub fn store_pat(db: State<AppDb>, token: String) -> Result<(), String> {
+    sync::topology::remote_req::change_pat(&db, false, || keyring_store::store_pat(&token))
 }
 
 #[tauri::command]
@@ -16,9 +16,9 @@ pub fn get_pat() -> Result<Option<String>, String> {
     keyring_store::get_pat()
 }
 
-#[tauri::command]
-pub fn delete_pat() -> Result<(), String> {
-    keyring_store::delete_pat()
+#[tauri::command(async)]
+pub fn delete_pat(db: State<AppDb>) -> Result<(), String> {
+    sync::topology::remote_req::change_pat(&db, true, keyring_store::delete_pat)
 }
 
 /// v1.24.1: can this install apply in-app updates at all? On Linux the
@@ -41,8 +41,17 @@ pub fn get_setting(db: State<AppDb>, key: String) -> Result<Option<String>, Stri
     db.get_setting(&key).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_setting(db: State<AppDb>, key: String, value: String) -> Result<(), String> {
+    if crate::sync::topology::remote_req::is_internal_setting(&key) {
+        return Err("remote REQ settings are managed by verified route operations".into());
+    }
+    if crate::sync::topology::is_consent_setting(&key) {
+        return Err("private topology consent is managed by the verified topology review".into());
+    }
+    if key == "github_login" {
+        return crate::sync::topology::remote_req::on_login_change(&db, &value);
+    }
     db.set_setting(&key, &value).map_err(|e| e.to_string())
 }
 

@@ -14,7 +14,7 @@
 //   back).
 
 use super::*;
-use crate::models::{RuleAcceptance, RuleProposal};
+use crate::models::{RuleAcceptance, RuleProposal, RuleProposalDecisionNotice};
 use rusqlite::OptionalExtension;
 
 fn proposal_from_row(row: &Row) -> SqlResult<RuleProposal> {
@@ -604,17 +604,33 @@ impl AppDb {
         Ok(applied && n == 1)
     }
 
-    /// T-000264: receipts whose publication is blocked — the attention
-    /// state of the proposals chip reads this.
-    pub fn count_blocked_rule_receipts(&self) -> SqlResult<u32> {
+    /// Index the visible decision notices without fetching proposal/receipt text.
+    /// The 72-hour window measures deciding (`created_at`), not receipt retries.
+    pub fn rule_proposal_decision_notices(&self) -> SqlResult<Vec<RuleProposalDecisionNotice>> {
+        let cutoff = (chrono::Utc::now() - chrono::Duration::hours(72))
+            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
         let conn = self.conn.lock().unwrap();
-        let n: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM rule_acceptances
-             WHERE (pub_state='blocked' AND status!='expired') OR status='conflicted'",
-            [],
-            |r| r.get(0),
+        let mut stmt = conn.prepare(
+            "SELECT repo_id, rule, proposer_login, decided_rev,
+                    (auto_decided=1 AND created_at >= ?1) AS recent_auto,
+                    (pub_state='blocked' AND status!='expired') AS blocked,
+                    (status='conflicted') AS apply_conflict
+             FROM rule_acceptances
+             WHERE recent_auto OR blocked OR apply_conflict
+             ORDER BY rule, repo_id, created_at DESC, rowid DESC",
         )?;
-        Ok(n as u32)
+        let rows = stmt.query_map([cutoff], |row| {
+            Ok(RuleProposalDecisionNotice {
+                repo_id: row.get(0)?,
+                rule: row.get(1)?,
+                login: row.get(2)?,
+                rev: row.get(3)?,
+                recent_auto: row.get(4)?,
+                blocked: row.get(5)?,
+                apply_conflict: row.get(6)?,
+            })
+        })?;
+        rows.collect()
     }
 
     pub fn block_prepared_rule_receipt(&self, a: &RuleAcceptance) -> SqlResult<()> {
@@ -631,28 +647,6 @@ impl AppDb {
             ],
         )?;
         Ok(())
-    }
-
-    /// T-000264: machine decisions of the last 72 hours — the persisted
-    /// "auto-decided: N" counter, derived from the rows themselves rather
-    /// than a parallel notification store. `created_at`, not `updated_at`:
-    /// the row is born at the decision moment, while updates keep landing
-    /// as the receipt publishes — the window must measure deciding, not
-    /// touching.
-    pub fn count_recent_auto_decided(&self) -> SqlResult<u32> {
-        // The cutoff is computed in Rust: rows are RFC3339 text, and a
-        // SQLite `datetime('now', ...)` string (space-separated, no zone)
-        // would compare against them by byte order — wrong in both
-        // directions. Same-format RFC3339 strings order lexicographically.
-        let cutoff = (chrono::Utc::now() - chrono::Duration::hours(72)).to_rfc3339();
-        let conn = self.conn.lock().unwrap();
-        let n: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM rule_acceptances
-             WHERE auto_decided=1 AND created_at >= ?1",
-            rusqlite::params![cutoff],
-            |r| r.get(0),
-        )?;
-        Ok(n as u32)
     }
 
     /// One acceptance by its primary key.
@@ -847,7 +841,7 @@ mod tests {
         a.auto_decided = true;
         db.insert_rule_acceptance(&a).unwrap();
         db.block_prepared_rule_receipt(&a).unwrap();
-        assert_eq!(db.count_blocked_rule_receipts().unwrap(), 1);
+        assert!(db.rule_proposal_decision_notices().unwrap()[0].blocked);
         db.set_rule_acceptance_status(
             1,
             &a.rule,
@@ -861,7 +855,46 @@ mod tests {
         assert_eq!(row.receipt_json, a.receipt_json);
         assert_eq!(row.decided_rev, a.decided_rev);
         assert_eq!(row.pub_state, "overtaken");
-        assert_eq!(db.count_blocked_rule_receipts().unwrap(), 0);
+        assert!(db.rule_proposal_decision_notices().unwrap().is_empty());
+    }
+
+    #[test]
+    fn proposal_badge_indexes_auto_window_block_and_apply_conflict_independently() {
+        let db = db();
+        let now = chrono::Utc::now();
+        let time = |hours| {
+            (now - chrono::Duration::hours(hours))
+                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+        };
+        for (rev, auto, hours, status, publication) in [
+            ("recent", true, 71, "rendered", "published"),
+            ("old", true, 73, "rendered", "published"),
+            ("manual", false, 0, "decided", "pending"),
+            ("blocked", false, 0, "prepared", "blocked"),
+            ("conflicted", false, 0, "conflicted", "published"),
+            ("overlap", true, 0, "conflicted", "blocked"),
+        ] {
+            let mut row = acceptance(1, "sdh-a", "alice", rev, "accept", status, publication);
+            row.auto_decided = auto;
+            row.created_at = time(hours);
+            row.updated_at = time(0);
+            db.insert_rule_acceptance(&row).unwrap();
+        }
+        let notices: std::collections::BTreeMap<_, _> = db
+            .rule_proposal_decision_notices()
+            .unwrap()
+            .into_iter()
+            .map(|n| (n.rev, (n.recent_auto, n.blocked, n.apply_conflict)))
+            .collect();
+        assert_eq!(
+            notices,
+            std::collections::BTreeMap::from([
+                ("recent".into(), (true, false, false)),
+                ("blocked".into(), (false, true, false)),
+                ("conflicted".into(), (false, false, true)),
+                ("overlap".into(), (true, true, true)),
+            ])
+        );
     }
 
     #[test]
@@ -906,7 +939,14 @@ mod tests {
         outsider.status = "decided".into();
         db.insert_rule_acceptance(&outsider).unwrap();
         assert!(!db.apply_auto_acceptance(&outsider).unwrap());
-        assert_eq!(db.count_blocked_rule_receipts().unwrap(), 1);
+        let notices = db.rule_proposal_decision_notices().unwrap();
+        let conflicts: Vec<_> = notices
+            .iter()
+            .filter(|notice| notice.apply_conflict)
+            .collect();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].rev, outsider.decided_rev);
+        assert!(!conflicts[0].blocked);
     }
 
     #[test]

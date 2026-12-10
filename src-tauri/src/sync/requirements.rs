@@ -2,11 +2,72 @@
 // the T-000190 legacy->InOutBox pair migration, and bilateral pair-deletion
 // (confirm). Called from `sync_project` and `confirm_requirement` in lib.rs.
 
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::{collections::BTreeSet, fs};
 
 use crate::models::{Repository, SyncIssue, SyncIssueCode};
-use crate::sync::fs::{remove_file_if_exists, scan_impl_files};
+use crate::sync::fs::remove_file_if_exists;
+
+/// The full filename, not just the numeric part or the suffix, names a REQ
+/// within an ordered endpoint pair.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub(crate) struct ReqName(String);
+
+impl ReqName {
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        let stem = name.strip_prefix("REQ-")?.strip_suffix(".md")?;
+        if stem.is_empty()
+            || stem.ends_with(".impl")
+            || stem.ends_with(".response")
+            || stem.ends_with(".ack")
+            || stem.ends_with(".done")
+            || name.contains(['/', '\\', ':', '*', '?', '[', ']', '\0'])
+            || name.chars().any(char::is_control)
+        {
+            return None;
+        }
+        Some(Self(name.to_owned()))
+    }
+
+    pub(crate) fn from_marker(name: &str) -> Option<Self> {
+        Self::parse(&format!("{}.md", name.strip_suffix(".impl.md")?))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub(crate) fn files(&self) -> [String; 3] {
+        let stem = self.0.strip_suffix(".md").expect("validated REQ filename");
+        [
+            self.0.clone(),
+            format!("{stem}.response.md"),
+            format!("{stem}.impl.md"),
+        ]
+    }
+}
+
+pub(crate) fn local_legacy_dirs(
+    sender: &Repository,
+    recipient: &Repository,
+) -> Option<(PathBuf, PathBuf)> {
+    let src = Path::new(sender.local_path.as_deref()?);
+    let dst = Path::new(recipient.local_path.as_deref()?);
+    let s = sender.canonical_folder_name();
+    let r = recipient.canonical_folder_name();
+    match (sender.role.as_deref(), recipient.role.as_deref()) {
+        (Some("client" | "admin_client" | "test_client"), Some("server")) => Some((
+            src.join("docs/backend-requirements"),
+            dst.join("docs/client-requirements").join(s),
+        )),
+        (Some("server" | "admin_client"), Some("server" | "admin_client")) => Some((
+            src.join("docs/microservice-requirements").join(r),
+            dst.join("docs/server-requirements").join(s),
+        )),
+        _ => None,
+    }
+}
 
 /// B-000021: bilateral delete of a REQ pair across sender and recipient sides.
 /// Resolves filesystem paths from the sender and recipient `Repository`
@@ -44,8 +105,8 @@ pub fn confirm_pair(
     };
     let source_base = Path::new(source_path);
     let target_base = Path::new(target_path);
-    let response_name = filename.replace(".md", ".response.md");
-    let impl_name = filename.replace(".md", ".impl.md");
+    let name = ReqName::parse(filename).ok_or("invalid REQ filename")?;
+    let [_, response_name, impl_name] = name.files();
     let source_role = source_repo.role.as_deref().unwrap_or("");
     let source_inout = source_base.join("docs").join("InOutBox");
     let target_inout = target_base.join("docs").join("InOutBox");
@@ -112,17 +173,17 @@ pub fn confirm_pair(
 /// `recipient_dir`. Idempotent (remove_file_if_exists is a no-op when absent),
 /// so a pair visible from two sync directions closing twice is harmless.
 /// Returns the base REQ filenames (`REQ-NNN_slug.md`) that were closed.
-pub fn auto_close_impl_pairs(
-    sender_dir: &Path,
-    recipient_dir: &Path,
-) -> Result<Vec<String>, String> {
+#[cfg(test)]
+fn auto_close_impl_pairs(sender_dir: &Path, recipient_dir: &Path) -> Result<Vec<String>, String> {
     let mut closed = Vec::new();
-    for impl_name in scan_impl_files(sender_dir) {
-        let Some(stem) = impl_name.strip_suffix(".impl.md") else {
+    for impl_name in crate::sync::fs::scan_impl_files(sender_dir) {
+        let Some(name) = ReqName::from_marker(&impl_name) else {
             continue;
         };
-        let base = format!("{stem}.md");
-        let response = format!("{stem}.response.md");
+        let [base, response, _] = name.files();
+        if !sender_dir.join(&base).is_file() {
+            continue;
+        }
         remove_file_if_exists(&sender_dir.join(&base))?;
         remove_file_if_exists(&sender_dir.join(&response))?;
         remove_file_if_exists(&sender_dir.join(&impl_name))?;
@@ -238,8 +299,11 @@ fn folder_label(dir: &Path) -> String {
 /// sender's close marker. Only these move to the InOutBox layout; `registry.md`
 /// (the frozen ledger archive), unknown files and subdirectories stay behind.
 fn is_req_channel_file(name: &str) -> bool {
-    name.starts_with("REQ-")
-        && (name.ends_with(".md") || name.ends_with(".response.md") || name.ends_with(".impl.md"))
+    ReqName::parse(name).is_some()
+        || ReqName::from_marker(name).is_some()
+        || name
+            .strip_suffix(".response.md")
+            .is_some_and(|stem| ReqName::parse(&format!("{stem}.md")).is_some())
 }
 
 /// One planned move in a pair migration. `Dedup` means the destination already
@@ -263,6 +327,8 @@ fn plan_dir(
     src_dir: &Path,
     dst_dir: &Path,
     warnings: &mut Vec<SyncIssue>,
+    excluded: &BTreeSet<String>,
+    keep_markers: bool,
 ) -> Result<Vec<Planned>, String> {
     let mut plan = Vec::new();
     if !src_dir.is_dir() {
@@ -277,7 +343,10 @@ fn plan_dir(
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !is_req_channel_file(name) {
+        if !is_req_channel_file(name)
+            || excluded.contains(name)
+            || (keep_markers && ReqName::from_marker(name).is_some())
+        {
             continue;
         }
         let dst = dst_dir.join(name);
@@ -502,6 +571,11 @@ fn plan_cross(
             let Some(name) = post.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
+            // Close intent never crosses into a lane where the copied file
+            // could masquerade as sender-authored.
+            if ReqName::from_marker(name).is_some() {
+                continue;
+            }
             for (j, (src_j, dst_j)) in sides.iter().enumerate() {
                 if i == j || *dst_j == sides[i].1 {
                     continue;
@@ -562,13 +636,23 @@ fn plan_cross(
 /// other side's new dir so no replica is left without its master. Idempotent:
 /// a second call sees an empty source list and returns `channel_ready`
 /// without touching anything.
-pub fn migrate_req_pair(
+#[cfg(test)]
+fn migrate_req_pair(
     sides: &[(&Path, &Path)],
     warnings: &mut Vec<SyncIssue>,
 ) -> Result<ReqMigrationOutcome, String> {
+    migrate_local_req_pair(sides, warnings, &BTreeSet::new(), false)
+}
+
+pub(crate) fn migrate_local_req_pair(
+    sides: &[(&Path, &Path)],
+    warnings: &mut Vec<SyncIssue>,
+    excluded: &BTreeSet<String>,
+    keep_markers: bool,
+) -> Result<ReqMigrationOutcome, String> {
     let mut plans: Vec<Vec<Planned>> = Vec::new();
     for (src, dst) in sides {
-        plans.push(plan_dir(src, dst, warnings)?);
+        plans.push(plan_dir(src, dst, warnings, excluded, keep_markers)?);
     }
     let cross = plan_cross(sides, &plans, warnings)?;
     let mut out = ReqMigrationOutcome {

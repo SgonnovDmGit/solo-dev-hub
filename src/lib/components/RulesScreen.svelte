@@ -2,7 +2,8 @@
   import { onMount, untrack } from 'svelte';
   import { get } from 'svelte/store';
   import { getVersion } from '@tauri-apps/api/app';
-  import { currentScreen, addToast } from '$lib/stores/ui';
+  import { currentScreen, addToast, type ScreenState } from '$lib/stores/ui';
+  import { proposalsSummary, proposalsSummaryError, refreshProposalsSummary } from '$lib/stores/proposals';
   import { aiRulesLastSyncAt } from '$lib/stores/settings';
   import { tStore } from '$lib/i18n';
   import {
@@ -17,9 +18,11 @@
   import { GLOBAL_SECTION_FILE } from '$lib/utils/rules';
   import { ruleSummary } from '$lib/utils/rules-view';
   import { reportRuleOutcome, syncRulesFromApp } from '$lib/utils/rules-actions';
+  import { isProposalFocus, proposalEntries, type ProposalFocus } from '$lib/utils/proposal-badges';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import RuleList, { type RuleFilter } from './RuleList.svelte';
   import RuleDetail from './RuleDetail.svelte';
+  import RuleProposals from './RuleProposals.svelte';
 
   const LANGUAGE_KEY = '_global';
 
@@ -34,10 +37,24 @@
   let busy = $state(false);
   let syncing = $state(false);
   let conflictGeneration = $state(0);
+  let proposalFocus = $state<ProposalFocus | null>(null);
+  let proposalVisit = $state(0);
+  let seenProposalRequest: ScreenState | undefined;
   // An action waiting for the "leave without saving?" answer.
   let pendingLeave = $state<(() => void) | null>(null);
 
   const selected = $derived(overview?.rules.find((r) => r.rule === selectedRule) ?? null);
+  const matchingNames = $derived.by(() => {
+    if (!proposalFocus) return new Set<string>();
+    const { pending, decisions } = proposalEntries($proposalsSummary, proposalFocus);
+    return new Set([...pending, ...decisions].map((entry) => entry.rule));
+  });
+  const visibleRules = $derived((overview?.rules ?? []).filter((rule) => !proposalFocus || matchingNames.has(rule.rule)));
+  const unavailableRules = $derived(
+    [...matchingNames].filter((name) => !overview?.rules.some((rule) => rule.rule === name)).sort()
+  );
+  const scopeTitle = $derived(proposalFocus === 'pending' ? $tStore('rules.chip.pendingHint')
+    : proposalFocus === 'auto' ? $tStore('rules.chip.autoHint') : $tStore('rules.chip.attention'));
   const dirty = $derived(selected !== null && !selected.conflict && edited !== selected.content);
   const syncBlocked = $derived(dirty && selected?.file_name === GLOBAL_SECTION_FILE);
   const lastSync = $derived(
@@ -76,11 +93,11 @@
     }
   }
 
-  function select(rule: string) {
+  function select(rule: string | null) {
     selectedRule = rule;
     edited = overview?.rules.find((r) => r.rule === rule)?.content ?? '';
     events = [];
-    void loadEvents(rule);
+    if (rule && overview?.rules.some((entry) => entry.rule === rule)) void loadEvents(rule);
   }
 
   /** Run `action` now, or after the owner confirms dropping an unsaved edit. */
@@ -92,6 +109,32 @@
   function requestSelect(rule: string) {
     if (rule === selectedRule) return;
     guard(() => select(rule));
+  }
+
+  // Consume navigation even when Rules is already mounted; a poll is not a
+  // navigation event and must not reset the user's selection or editor.
+  $effect(() => {
+    const request = $currentScreen;
+    const focus = request.params?.proposalFocus;
+    if (!overview || request === seenProposalRequest || !isProposalFocus(focus)) return;
+    seenProposalRequest = request;
+    untrack(() => guard(() => {
+      proposalFocus = focus;
+      filter = 'all';
+      select(visibleRules[0]?.rule ?? unavailableRules[0] ?? null);
+      proposalVisit++;
+    }));
+  });
+
+  $effect(() => {
+    if (!overview || !proposalFocus || dirty || (selectedRule && matchingNames.has(selectedRule))) return;
+    const next = visibleRules[0]?.rule ?? unavailableRules[0] ?? null;
+    if (next !== selectedRule) untrack(() => select(next));
+  });
+
+  function showAllRules() {
+    proposalFocus = null;
+    if (!selected) select(overview?.rules[0]?.rule ?? null);
   }
 
   function back() {
@@ -225,8 +268,30 @@
   {:else if !overview}
     <div class="loading">{$tStore('common.loading')}</div>
   {:else}
+    {#if proposalFocus}
+      <div class="proposal-scope">
+        <strong>{scopeTitle}</strong>
+        <button type="button" class="ghost" onclick={showAllRules}>{$tStore('rules.proposals.allRules')}</button>
+      </div>
+      {#if proposalFocus === 'attention' && ($proposalsSummary.scan_errors.length || $proposalsSummaryError !== null)}
+        <div class="scan-errors" role="status">
+          {#if $proposalsSummaryError !== null}
+            <div>{$tStore('rules.chip.readError')}: {$proposalsSummaryError}</div>
+          {/if}
+          {#if $proposalsSummary.scan_errors.length}
+            <div>{$tStore('rules.chip.scanError')}</div>
+            <ul>
+              {#each $proposalsSummary.scan_errors as error}
+                <li>{error}</li>
+              {/each}
+            </ul>
+          {/if}
+          <button type="button" class="ghost" onclick={() => refreshProposalsSummary()}>{$tStore('rules.retry')}</button>
+        </div>
+      {/if}
+    {/if}
     <div class="body">
-      <RuleList rules={overview.rules} selected={selectedRule} bind:filter onSelect={requestSelect} />
+      <RuleList rules={visibleRules} proposalOnlyRules={unavailableRules} selected={selectedRule} bind:filter onSelect={requestSelect} />
       <div class="right">
         {#if selected}
           {#key selected.rule}
@@ -239,12 +304,23 @@
               {dirty}
               {busy}
               {conflictGeneration}
+              {proposalFocus}
+              {proposalVisit}
               onSave={save}
               onReset={reset}
               onResolve={resolve}
               onChanged={() => reload(true)}
             />
           {/key}
+        {:else if proposalFocus && selectedRule && matchingNames.has(selectedRule)}
+          <div class="proposal-only">
+            <h3>{selectedRule}</h3>
+            {#key selectedRule}
+              <RuleProposals rule={{ rule: selectedRule, content: null }} generation={conflictGeneration} focus={proposalFocus} onChanged={() => reload(true)} />
+            {/key}
+          </div>
+        {:else if proposalFocus && !(proposalFocus === 'attention' && ($proposalsSummary.scan_errors.length || $proposalsSummaryError !== null))}
+          <div class="loading">{$tStore('rules.proposals.noMatches')}</div>
         {/if}
       </div>
     </div>
@@ -276,6 +352,10 @@
   /* Grid child: the detail inside is a flex column that must be able to shrink. */
   .right { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
   .right > :global(.detail) { flex: 1; }
+  .proposal-scope { padding: 4px 24px; border-bottom: 1px solid var(--border); display: flex; gap: 12px; align-items: center; font-size: 12px; }
+  .scan-errors { padding: 8px 24px; max-height: 30%; overflow: auto; overflow-wrap: anywhere; color: var(--danger); font-size: 12px; }
+  .scan-errors ul { margin: 4px 0; }
+  .proposal-only { padding: 12px; overflow: auto; }
   .loading { padding: 40px; color: var(--text-muted); text-align: center; }
   .loading.error { color: var(--danger); display: flex; flex-direction: column; align-items: center; gap: 12px; overflow-wrap: anywhere; }
 </style>

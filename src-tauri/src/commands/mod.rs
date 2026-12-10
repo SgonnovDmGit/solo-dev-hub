@@ -3,6 +3,7 @@ pub mod dashboard;
 pub mod deploy;
 pub mod misc;
 pub mod project;
+pub mod remote_req;
 pub mod repo;
 pub mod rule_proposals;
 pub mod shared;

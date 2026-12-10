@@ -158,22 +158,40 @@ pub fn migrate_bugs_for_repo(db: &AppDb, repo_id: i64) -> Result<MigrationReport
         });
     };
 
-    let active = super::shared::chronology_for_mirror(db, &repo, &[BUG_REPORTS_REL])?;
-    if active {
-        let root = Path::new(local_path);
-        if let Some(ledger) = crate::sync::edit_clocks::load_worktree_ledger(
-            root,
-            BUG_REPORTS_REL,
-            bug_reports_path(local_path).exists(),
-        )? {
-            ledger.require_unfrozen(chrono::Utc::now().timestamp())?;
-        }
+    if let Some(snapshot) = super::shared::chronology_for_mirror(db, &repo, &[BUG_REPORTS_REL])? {
+        return snapshot.migrate_bugs(db, repo_id);
     }
-    let now = db::utc_now_rfc3339();
-
     // 3. Parse MD (absent file = empty import, still set marker).
     let path = bug_reports_path(local_path);
-    if !path.exists() {
+    let content = path
+        .exists()
+        .then(|| crate::export::read_to_string_lossy(&path))
+        .transpose()
+        .map_err(|e| format!("Read {} failed: {}", path.display(), e))?;
+    let report = migrate_bugs_from_contents(db, repo_id, content.as_deref())?;
+    // The committed shared snapshot already carried the document. A
+    // formatting-only export here would make a clean pair dirty on open.
+    if content.is_some() {
+        if let Err(e) = regenerate_bugs_md(db, repo_id) {
+            eprintln!(
+                "[migrate_bugs repo={}] regen after commit failed: {} \
+                 — DB is consistent, next reconcile will regen",
+                repo_id, e
+            );
+        }
+    }
+    Ok(report)
+}
+
+/// First import of a verified shared snapshot must take the same pinned Git
+/// bytes as the protocol and the journal, not reopen the mutable checkout.
+pub(super) fn migrate_bugs_from_contents(
+    db: &AppDb,
+    repo_id: i64,
+    content: Option<&str>,
+) -> Result<MigrationReport, String> {
+    let now = db::utc_now_rfc3339();
+    let Some(content) = content else {
         db.set_bugs_migrated_at(repo_id, &now)
             .map_err(|e| e.to_string())?;
         return Ok(MigrationReport {
@@ -181,10 +199,8 @@ pub fn migrate_bugs_for_repo(db: &AppDb, repo_id: i64) -> Result<MigrationReport
             confirmed_archived: 0,
             already: false,
         });
-    }
-    let content = crate::export::read_to_string_lossy(&path)
-        .map_err(|e| format!("Read {} failed: {}", path.display(), e))?;
-    let (file_notes, warnings) = export::parse_bug_reports(&content);
+    };
+    let (file_notes, warnings) = export::parse_bug_reports(content);
     for w in &warnings {
         eprintln!("[migrate_bugs repo={}] parse warn: {}", repo_id, w);
     }
@@ -196,38 +212,21 @@ pub fn migrate_bugs_for_repo(db: &AppDb, repo_id: i64) -> Result<MigrationReport
         let Some(nid) = parse_numeric_id(&note.id) else {
             return Err(format!(
                 "Unparseable bug id '{}' in {}. Fix MD and retry.",
-                note.id,
-                path.display()
+                note.id, BUG_REPORTS_REL
             ));
         };
         if !seen_ids.insert(nid) {
             return Err(format!(
                 "Duplicate bug id '{}' in {}. Fix MD and retry.",
-                note.id,
-                path.display()
+                note.id, BUG_REPORTS_REL
             ));
         }
         rows.push((nid, note));
     }
 
     // 5. Transactional insert + marker.
-    let report = db
-        .migrate_bugs_transactional(repo_id, &rows, &now)
-        .map_err(|e| format!("Migration transaction failed: {}", e))?;
-
-    // The committed shared snapshot already carried the document. A
-    // formatting-only export here would make a clean pair dirty on open.
-    if !active {
-        if let Err(e) = regenerate_bugs_md(db, repo_id) {
-            eprintln!(
-                "[migrate_bugs repo={}] regen after commit failed: {} \
-                 — DB is consistent, next reconcile will regen",
-                repo_id, e
-            );
-        }
-    }
-
-    Ok(report)
+    db.migrate_bugs_transactional(repo_id, &rows, &now)
+        .map_err(|e| format!("Migration transaction failed: {}", e))
 }
 
 /// 2-way sync MD ↔ DB for a repo. Ingests LLM edits of `status` / `comment`
@@ -243,14 +242,14 @@ pub fn migrate_bugs_for_repo(db: &AppDb, repo_id: i64) -> Result<MigrationReport
 ///     have been "deleted"; regen recreates the MD from DB state (self-heals).
 pub fn reconcile_bugs_for_repo(db: &AppDb, repo_id: i64) -> Result<(), String> {
     let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
-    let active = super::shared::chronology_for_mirror(db, &repo, &[BUG_REPORTS_REL])?;
-    reconcile_bugs_for_snapshot(db, &repo, active)
+    let snapshot = super::shared::chronology_for_mirror(db, &repo, &[BUG_REPORTS_REL])?;
+    reconcile_bugs_for_snapshot(db, &repo, snapshot.as_ref())
 }
 
 pub(crate) fn reconcile_bugs_for_snapshot(
     db: &AppDb,
     repo: &crate::models::Repository,
-    active: bool,
+    snapshot: Option<&super::shared::MirrorSnapshot>,
 ) -> Result<(), String> {
     let repo_id = repo.id;
     if db
@@ -268,10 +267,37 @@ pub(crate) fn reconcile_bugs_for_snapshot(
         return Ok(());
     };
 
-    // Ledger tombstones are written before activation but stay inert for the
-    // database until the protocol reaches dev. No git binary or no readable
-    // protocol means inactive here.
-    reconcile_bugs_in_checkout(db, repo_id, local_path, active)
+    if let Some(snapshot) = snapshot {
+        return snapshot.import_bugs(db, repo);
+    }
+    reconcile_bugs_in_checkout(db, repo_id, local_path, false)
+}
+
+pub(super) fn apply_pinned_bug_tombstones(
+    db: &AppDb,
+    repo_id: i64,
+    text: &str,
+    ledger: &crate::sync::edit_clocks::ClockLedger,
+) -> Result<(), String> {
+    let present: std::collections::HashSet<_> = export::parse_bug_reports(text)
+        .0
+        .iter()
+        .filter_map(|note| parse_numeric_id(&note.id))
+        .collect();
+    let now = chrono::Utc::now().timestamp();
+    for bug in db
+        .list_bugs_by_repo(repo_id, true)
+        .map_err(|e| e.to_string())?
+    {
+        if !present.contains(&bug.numeric_id)
+            && ledger
+                .tombstone(&crate::sync::edit_clocks::row_key(&bug.display_id), now)
+                .is_some()
+        {
+            db.delete_bug(bug.id).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 /// The checkout-bound body of `reconcile_bugs_for_repo`, with the activation

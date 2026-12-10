@@ -4,6 +4,37 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 
 ## [Unreleased]
 
+## [1.25.3] — 2026-12-10
+
+### Added
+- Contributors can view the owner's project parts and connections, including repositories that are not cloned locally, without changing their local project assignments or sync targets (F-000046).
+- Connected project servers can approve a remote-only REQ route in Connections and exchange requests, receipts, and sender-confirmed closures through their own `sdh/req-exchange` refs without cloning the other repository or enabling shared mode (F-000046).
+- A shared project owner can approve publication of the exact topology metadata to its verified private GitHub anchor in Connections, separately from REQ delivery (F-000046).
+- Enrolled contributors can review and approve exact REQ drafts and replies for a verified public shared route in Requirements. Unapproved edits stay local rather than entering public source history or the exchange (F-000046).
+
+### Fixed
+- After the first verified task import, newly received tasks appear in the timeline with their author's name.
+- After sending a join request, a participant sees that it is awaiting approval. Owners can see published requests while their local `dev` checkout catches up. The request disappears once the owner's branch records the approval.
+- Large shared documents can activate UTC chronology and sync with their original Git edit timestamps.
+- Whole-file edit clocks now hash the bytes Git stores, including when a working copy contains mixed line endings.
+- Remote REQ routes can be revoked and reopened regardless of the size of their consent and revision history. Revocation clears the published Markdown. Manually closing a request on a reopened private shared route preserves implementation markers from the previous consent (F-000046).
+- Revoking an unpublished shared REQ route leaves an opaque marker on the owner branch. Reopening a previously used private lane requires a fresh edit before an old draft can be sent (F-000046).
+- Shared sync preserves verified paragraph and section deletions, including a single occurrence of a duplicate heading, without discarding a later explicit re-add (T-000293, T-000296).
+- Shared sync keeps detached transport commits from replaying stale copies over newer edits. Equal journals no longer reject independently verified row edits or allow unverified changes to structure (T-000299).
+- Upgrading a shared repository preserves a verified task edit previously delivered from a diverged owner checkout. A clean checkout can adopt the updated chronology while keeping its local Git history.
+- When a local Git commit includes a shared task and private source code, sync can deliver the verified task edit with its original time while keeping the source code and commit ancestry local.
+- Closing a local shared REQ removes only copies of the sender-confirmed revision and its verified replies and markers. Independent edits survive, and shared cleanup can retry after a rejected push (T-000298).
+- The Rules header distinguishes pending proposals, automatic decisions, and reasons requiring attention from rule-text conflicts, and opens the matching proposal view (T-000297).
+
+### Changed
+- Shared repositories check and deliver verified UTC chronology in the background, independently of ordinary project auto-sync. The Participants tab reports the current outcome instead of offering a separate activation action (T-000295).
+- Shared repositories switch to compact edit-clock paths in one checked atomic update once every enrolled writer has declared 1.25.3 or later on its own branch. If the server blocks the atomic update, background checkout and import continue on re-verified v2 refs while the upgrade retries. Existing v2 clocks and deletions are preserved; a missing activation origin is replaced only when independent Git history proves the data (T-000294).
+- At first activation, shared copies with identical committed content and no recorded author edit keep their existing bytes. Their first authored change carries its original UTC time. SDH also recovers legacy Windows text clocks when it can match the stamped line endings to the committed file, preserving the original time.
+- Upgrading an existing repository keeps API contracts delivered by the source before sharing began. A local edit superseded by that delivery on every branch carrying the edit can no longer roll the contract back.
+
+### Known limitations
+- Conflicting initial copies and historical hashes that cannot be matched are reported with the affected path.
+
 ## [1.25.2] — 2026-12-02
 
 ### Fixed

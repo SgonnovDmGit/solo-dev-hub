@@ -5,6 +5,7 @@
   import { currentScreen, navigateTo, goBack } from '$lib/stores/ui';
   import { get } from 'svelte/store';
   import { loadSettings, pat } from '$lib/stores/settings';
+  import { startTopologyEvidence } from '$lib/stores/topology-evidence';
   import { initUiScale } from '$lib/ui-scale';
   import { loadProjects } from '$lib/stores/projects';
   import { startAutoSyncTimer } from '$lib/stores/autosync';
@@ -15,8 +16,10 @@
   import { toastRulesFindings } from '$lib/utils/rules-report';
   import { tStore, tf, t, initLocale } from '$lib/i18n';
   import { getCurrentWindow } from '@tauri-apps/api/window';
+  import { listen } from '@tauri-apps/api/event';
   import { checkForUpdate, updaterStatus } from '$lib/stores/updater';
-  import { proposalsSummary, startProposalsPolling } from '$lib/stores/proposals';
+  import { proposalsSummary, proposalsSummaryError, startProposalsPolling } from '$lib/stores/proposals';
+  import { proposalAttentionReasons, proposalEntries, type ProposalFocus } from '$lib/utils/proposal-badges';
   import Toast from '$lib/components/Toast.svelte';
   import MergeChoiceDialog from '$lib/components/MergeChoiceDialog.svelte';
   import Sidebar from '$lib/components/Sidebar.svelte';
@@ -39,6 +42,16 @@
   import logo from '$lib/assets/logo.png';
 
   const appWindow = getCurrentWindow();
+  const pendingProposals = $derived($proposalsSummary.pending.length);
+  const autoDecisions = $derived(proposalEntries($proposalsSummary, 'auto').decisions.length);
+  const proposalAttention = $derived(proposalAttentionReasons($proposalsSummary, $proposalsSummaryError));
+  const attentionLabel = $derived(proposalAttention.map((key) => $tStore(key)).join(' · '));
+
+  function openProposals(proposalFocus: ProposalFocus) {
+    const target = { name: 'rules', params: { proposalFocus } } as const;
+    if ($currentScreen.name === 'rules') currentScreen.set(target);
+    else navigateTo(target);
+  }
 
   // T-000240: on macOS the window uses the native overlay titlebar — traffic
   // lights on the left, our own min/max/close buttons are hidden.
@@ -79,10 +92,18 @@
     await refreshMaximized();
   }
 
+  onMount(() => {
+    const listener = listen('shared-enrollment-changed', () => {
+      void Promise.all([loadProjects(), loadAllRepos(), refreshShared()]);
+    }).catch(() => undefined);
+    return () => { void listener.then(unlisten => unlisten?.()); };
+  });
+
   onMount(async () => {
     startProposalsPolling();
     await initLocale();
     await loadSettings();
+    startTopologyEvidence();
     await initUiScale();
     await Promise.all([loadProjects(), loadAllRepos(), refreshShared()]);
     // T-000207: the startup rule delivery (after a seed that changed the bundle)
@@ -194,18 +215,23 @@
           ⬇ {tf('about.update.headerCta' as any, $updaterStatus.version)}
         </button>
       {/if}
-      {#if $proposalsSummary.open_manual > 0 || $proposalsSummary.auto_decided_recent > 0 || $proposalsSummary.attention}
-        <!-- T-000264: the rule-proposals chip. Shows while there is anything
-             to tell: open manual-actionable count, or the persisted
-             auto-decided counter, or the attention state alone (a conflict
-             with nothing clickable still must surface). -->
-        <button
-          class="proposals-chip titlebar-btn"
-          class:attention={$proposalsSummary.attention}
-          onclick={() => navigateTo('rules')}
-          title={$tStore('rules.chip.tooltip' as any)}
-        >
-          📜 {#if $proposalsSummary.open_manual > 0}{$proposalsSummary.open_manual}{/if}{#if $proposalsSummary.auto_decided_recent > 0}<span class="auto-count">{tf('rules.chip.autoCount' as any, $proposalsSummary.auto_decided_recent)}</span>{/if}
+      {#if pendingProposals > 0}
+        <button class="proposals-chip titlebar-btn" onclick={() => openProposals('pending')}
+          title={$tStore('rules.chip.pendingHint')}>
+          📜 {$tStore('rules.chip.pendingCount').replace('{0}', String(pendingProposals))}
+        </button>
+      {/if}
+      {#if autoDecisions > 0}
+        <button class="proposals-chip titlebar-btn" onclick={() => openProposals('auto')}
+          title={$tStore('rules.chip.autoHint')}>
+          📜 {$tStore('rules.chip.autoCount').replace('{0}', String(autoDecisions))}
+        </button>
+      {/if}
+      {#if proposalAttention.length > 0}
+        <button class="proposals-chip titlebar-btn attention" onclick={() => openProposals('attention')}
+          title={`${$tStore('rules.chip.attention')}: ${attentionLabel}`}
+          aria-label={`${$tStore('rules.chip.attention')}: ${attentionLabel}`}>
+          ⚠ <span class="attention-reason">{attentionLabel}</span>
         </button>
       {/if}
       <button
@@ -475,12 +501,13 @@
     border-color: #e5534b;
     color: #ffb3ae;
   }
-  .proposals-chip .auto-count {
-    opacity: 0.75;
-    font-weight: 400;
-    margin-left: 4px;
+  .attention-reason {
+    display: inline-block;
+    max-width: 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    vertical-align: middle;
   }
-
   .update-cta {
     font-size: 12px;
     padding: 2px 10px;
@@ -510,6 +537,9 @@
   @media (max-width: 1240px) {
     .tb-label {
       display: none;
+    }
+    .attention-reason {
+      max-width: 112px;
     }
   }
 

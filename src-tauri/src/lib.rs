@@ -83,6 +83,9 @@ fn apply_linux_webkit_env() {
 pub fn run() {
     apply_linux_webkit_env();
     let db = AppDb::new(get_db_path()).expect("Failed to initialize database");
+    if let Err(error) = db.mark_topology_stale_at_startup() {
+        eprintln!("Could not mark cached shared topology for verification: {error}");
+    }
 
     // T-000063: copy legacy PAT from old keyring service to new one. Idempotent;
     // only fires when new service has no entry yet.
@@ -123,6 +126,7 @@ pub fn run() {
             // docs/superpowers/plans/2026-05-24-sdh-icon-v2.html for
             // history.
             startup::Startup::start(app.handle(), ready);
+            startup::start_chronology_maintenance(app.handle());
             Ok(())
         })
         .manage(db)
@@ -130,6 +134,17 @@ pub fn run() {
             // Projects
             commands::project::create_project,
             commands::project::list_projects,
+            commands::project::list_shared_topology,
+            commands::project::list_topology_evidence_requests,
+            commands::project::submit_topology_evidence,
+            commands::project::topology_publication_status,
+            commands::remote_req::prepare_remote_req,
+            commands::remote_req::remote_req_review_status,
+            commands::remote_req::approve_remote_req,
+            commands::remote_req::list_remote_req,
+            commands::remote_req::confirm_remote_req,
+            commands::remote_req::revoke_remote_req,
+            commands::remote_req::publish_public_remote_req,
             commands::project::update_project,
             commands::project::delete_project,
             commands::project::set_project_auto_sync,
@@ -238,8 +253,7 @@ pub fn run() {
             commands::shared::set_shared_admin_verified,
             commands::shared::disable_shared_mode,
             commands::shared::approve_join_request,
-            commands::shared::chronology_gate,
-            commands::shared::activate_chronology,
+            commands::shared::shared_chronology_status,
             commands::shared::accept_new_main_branch,
             commands::shared::merge_shared_upstream,
             commands::shared::list_join_requests,

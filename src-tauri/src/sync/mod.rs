@@ -12,6 +12,8 @@ pub mod edit_clocks;
 pub mod fs;
 pub mod gitattributes;
 pub mod gitignore;
+mod heading_occurrences;
+pub(crate) mod local_req_closure;
 pub mod managed_block;
 pub mod merge_by_id;
 pub mod peer_channels;
@@ -27,6 +29,7 @@ mod shared_e2e_tests;
 pub mod shared_structure;
 pub mod skills;
 pub mod tasks;
+pub mod topology;
 
 pub use autocommit::*;
 pub use bugs::*;

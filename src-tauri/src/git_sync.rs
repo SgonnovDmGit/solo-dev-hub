@@ -19,17 +19,28 @@
 pub(crate) mod transport;
 
 use crate::git_ops::{self, GitBinary, RepoState};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// Default timeout for network commands (fetch / push).
 pub const NET_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bounded budget for the lightweight revocation-path observation. The
+/// advertisement transfers no objects and the single-ref fetch is small,
+/// so even two worst-case attempts leave the pending exchange cleanup a
+/// fresh, bounded opportunity inside the same fresh-evidence ticket
+/// instead of starving it on every retry.
+pub(crate) const REVOCATION_OBSERVE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bounded wait for a revocation control push. The write carries a few
+/// hundred bytes; a push that outlives this budget is a degraded network
+/// to retry on the next pass, not a reason to starve the pending exchange
+/// cleanup inside the same fresh-evidence ticket.
+pub(crate) const REVOCATION_PUSH_TIMEOUT: Duration = Duration::from_secs(25);
 /// Timeout for local commands. Local git ops finish in milliseconds; this only
 /// guards against a wedged process (e.g. a hook waiting on input).
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -362,6 +373,19 @@ fn run_git<S: AsRef<OsStr>>(
     args: &[S],
     opts: &RunOpts,
 ) -> Result<Output, RunError> {
+    run_git_with_spawn(git, repo, args, opts, None, None)
+}
+
+pub(crate) type PushSpawn<'a> = dyn FnMut(&mut Command) -> Result<Child, String> + 'a;
+
+fn run_git_with_spawn<S: AsRef<OsStr>>(
+    git: &GitBinary,
+    repo: &Path,
+    args: &[S],
+    opts: &RunOpts,
+    at_spawn: Option<&mut PushSpawn<'_>>,
+    deadline: Option<Instant>,
+) -> Result<Output, RunError> {
     let label = subcommand(args);
     // Relative paths would be ambiguous for `GIT_INDEX_FILE` and `current_dir`.
     if !repo.is_absolute() {
@@ -394,9 +418,18 @@ fn run_git<S: AsRef<OsStr>>(
     for (k, v) in opts.env {
         cmd.env(k, v);
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| RunError::Spawn(format!("git {} failed to start: {}", label, e)))?;
+    if opts.timeout.is_zero() || deadline.is_some_and(|end| Instant::now() >= end) {
+        return Err(RunError::Timeout {
+            cmd: label,
+            after: opts.timeout,
+        });
+    }
+    let mut child = match at_spawn {
+        Some(spawn) => spawn(&mut cmd).map_err(RunError::Spawn)?,
+        None => cmd
+            .spawn()
+            .map_err(|e| RunError::Spawn(format!("git {} failed to start: {}", label, e)))?,
+    };
 
     if let (Some(mut si), Some(data)) = (child.stdin.take(), opts.stdin) {
         let data = data.to_vec();
@@ -408,7 +441,7 @@ fn run_git<S: AsRef<OsStr>>(
     let out_rx = drain(child.stdout.take());
     let err_rx = drain(child.stderr.take());
 
-    let deadline = Instant::now() + opts.timeout;
+    let deadline = deadline.unwrap_or_else(|| Instant::now() + opts.timeout);
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
@@ -591,7 +624,298 @@ pub fn fetch_with_timeout(
 /// clone. Pruning also lets callers distinguish a deleted head from a tip
 /// that simply has not moved.
 pub(crate) fn fetch_shared_heads(git: &GitBinary, repo: &Path) -> Result<(), NetError> {
-    fetch_args(
+    fetch_shared_heads_observed(git, repo, |_| {})
+}
+
+/// Observe a single structural ref without using a user's checkout, local Git
+/// config, or tracking refs. The caller validates the canonical GitHub name;
+/// the returned commit is meaningful only in the supplied fresh bare repo.
+pub(crate) fn fetch_structural_tip(
+    git: &GitBinary,
+    bare: &Path,
+    url: &str,
+    branch: &str,
+) -> Result<String, String> {
+    fetch_structural_tip_until(git, bare, url, branch, Instant::now() + NET_TIMEOUT)
+}
+
+pub(crate) fn fetch_structural_tip_until(
+    git: &GitBinary,
+    bare: &Path,
+    url: &str,
+    branch: &str,
+    deadline: Instant,
+) -> Result<String, String> {
+    fetch_structural_ref(git, bare, url, branch, "--depth=1", deadline)
+}
+
+pub(crate) fn deepen_structural_tip(
+    git: &GitBinary,
+    bare: &Path,
+    url: &str,
+    branch: &str,
+) -> Result<String, String> {
+    deepen_structural_tip_until(git, bare, url, branch, Instant::now() + NET_TIMEOUT)
+}
+
+pub(crate) fn deepen_structural_tip_until(
+    git: &GitBinary,
+    bare: &Path,
+    url: &str,
+    branch: &str,
+    deadline: Instant,
+) -> Result<String, String> {
+    fetch_structural_ref(git, bare, url, branch, "--deepen=128", deadline)
+}
+
+fn fetch_structural_ref(
+    git: &GitBinary,
+    bare: &Path,
+    url: &str,
+    branch: &str,
+    depth: &str,
+    deadline: Instant,
+) -> Result<String, String> {
+    validate_branch(branch)?;
+    refuse_protected(branch)?;
+    let local_opts = || net_opts(&[], deadline.saturating_duration_since(Instant::now()));
+    run_ok_with(git, bare, &["init", "--bare"], &local_opts())?;
+    let expanded = run_ok_with(
+        git,
+        bare,
+        &["ls-remote", "--get-url", "--", url],
+        &local_opts(),
+    )?;
+    if stdout_text(&expanded) != url {
+        return Err("Git rewrote the bound structural origin".into());
+    }
+    // This ref only records a new observation in a disposable bare store.
+    // The caller must establish continuity against its accepted checkpoint;
+    // shallow Git cannot always compare the two observations itself.
+    let refspec = format!("+refs/heads/{branch}:refs/sdh/structural-tip");
+    let policy = redirect_parameters(url);
+    let env = redirect_env(&policy);
+    let mut args: Vec<String> = LOW_SPEED_ARGS.iter().map(|a| a.to_string()).collect();
+    if !cfg!(test) {
+        for fixed in [
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "protocol.https.allow=always",
+        ] {
+            args.push(fixed.to_string());
+        }
+    }
+    for fixed in [
+        "fetch".to_string(),
+        "--no-tags".to_string(),
+        depth.to_string(),
+        "--no-recurse-submodules".to_string(),
+        "--".to_string(),
+        url.to_string(),
+        refspec.clone(),
+    ] {
+        args.push(fixed);
+    }
+    let out = run_git(
+        git,
+        bare,
+        &args,
+        &net_opts(&env, deadline.saturating_duration_since(Instant::now())),
+    )
+    .map_err(|e| net_error_from_run(e).to_string())?;
+    if !out.status.success() {
+        return Err(net_error_from_output("fetch structural ref", &out).to_string());
+    }
+    let tip = run_ok_with(
+        git,
+        bare,
+        &["rev-parse", "--verify", "refs/sdh/structural-tip^{commit}"],
+        &local_opts(),
+    )?;
+    Ok(stdout_text(&tip))
+}
+
+/// Git's URL matching ignores passwords but gives username-specific keys
+/// precedence at the same path. A username may itself be a token. Supply
+/// command-scope keys via the child's environment, including every push URL.
+fn redirect_parameters(urls: &str) -> OsString {
+    let mut params = std::env::var_os("GIT_CONFIG_PARAMETERS").unwrap_or_default();
+    if !params.is_empty() {
+        params.push(" ");
+    }
+    params.push("'http.followRedirects'='false'");
+    for url in urls.lines() {
+        let Some((scheme, rest)) = url.split_once("://") else {
+            continue;
+        };
+        if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+            continue;
+        }
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (authority, path) = rest.split_at(authority_end);
+        let authority = match authority.rsplit_once('@') {
+            Some((userinfo, host)) => {
+                format!("{}@{host}", userinfo.split(':').next().unwrap_or(""))
+            }
+            None => authority.to_owned(),
+        };
+        let key = format!("http.{scheme}://{authority}{path}.followRedirects");
+        // Git's single-quoted key/value syntax also handles '=' in a URL.
+        params.push(" '");
+        params.push(key.replace('\'', "'\\''"));
+        params.push("'='false'");
+    }
+    params
+}
+
+fn redirect_env(params: &OsStr) -> [(&str, &OsStr); 3] {
+    let [prompt, gcm] = net_env();
+    [prompt, gcm, ("GIT_CONFIG_PARAMETERS", params)]
+}
+
+fn remote_urls(
+    git: &GitBinary,
+    repo: &Path,
+    remote: &str,
+    push: bool,
+    deadline: Instant,
+) -> Result<String, NetError> {
+    let mut args = vec!["remote", "get-url"];
+    if push {
+        args.extend(["--push", "--all"]);
+    }
+    args.push(remote);
+    let out = run_git(
+        git,
+        repo,
+        &args,
+        &net_opts(
+            &net_env(),
+            deadline.saturating_duration_since(Instant::now()),
+        ),
+    )
+    .map_err(net_error_from_run)?;
+    if !out.status.success() {
+        return Err(net_error_from_output("remote get-url", &out));
+    }
+    let urls = stdout_text(&out);
+    if urls.is_empty() {
+        return Err(NetError {
+            kind: NetErrorKind::Other,
+            message: "remote resolved to an empty URL".into(),
+        });
+    }
+    Ok(urls)
+}
+
+/// Lightweight existence check of one remote branch: no object transfer.
+/// `Ok(None)` means the remote answered and the branch is not there.
+/// Redirects are refused the same way as in the structural fetch: an empty
+/// answer at a redirected destination is not evidence about the bound
+/// repository. The pattern argument can tail-match unrelated refs, so every
+/// record is parsed and only the exact ref answers; malformed or merely
+/// nonmatching output is a contradiction to retry, never an absence.
+pub(crate) fn ls_remote_branch_until(
+    git: &GitBinary,
+    repo: &Path,
+    remote: &str,
+    branch: &str,
+    deadline: Instant,
+) -> Result<Option<String>, NetError> {
+    validate_branch(branch).map_err(|message| NetError {
+        kind: NetErrorKind::Other,
+        message,
+    })?;
+    let spec = format!("refs/heads/{branch}");
+    let policy = redirect_parameters(&remote_urls(git, repo, remote, false, deadline)?);
+    let out = run_git(
+        git,
+        repo,
+        &["ls-remote", remote, &spec],
+        &net_opts(
+            &redirect_env(&policy),
+            deadline.saturating_duration_since(Instant::now()),
+        ),
+    )
+    .map_err(net_error_from_run)?;
+    if !out.status.success() {
+        return Err(net_error_from_output("ls-remote", &out));
+    }
+    let text = stdout_text(&out);
+    let mut found = None;
+    for line in text.lines() {
+        let Some((oid, name)) = line.split_once('\t') else {
+            return Err(NetError {
+                kind: NetErrorKind::Other,
+                message: "malformed ls-remote record".into(),
+            });
+        };
+        if name == spec {
+            if found.is_some() {
+                return Err(NetError {
+                    kind: NetErrorKind::Other,
+                    message: "ambiguous ls-remote answer".into(),
+                });
+            }
+            found = Some(oid.to_owned());
+        }
+    }
+    if found.is_none() && !text.is_empty() {
+        return Err(NetError {
+            kind: NetErrorKind::Other,
+            message: "ls-remote answered without the exact ref".into(),
+        });
+    }
+    Ok(found)
+}
+
+/// Fetch exactly one remote branch into its tracking ref. Unlike an
+/// all-heads fetch this costs one ref negotiation, so a revocation pass
+/// does not spend its authority window on unrelated refs.
+pub(crate) fn fetch_one_head_until(
+    git: &GitBinary,
+    repo: &Path,
+    remote: &str,
+    branch: &str,
+    deadline: Instant,
+) -> Result<(), NetError> {
+    validate_branch(branch).map_err(|message| NetError {
+        kind: NetErrorKind::Other,
+        message,
+    })?;
+    let refspec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
+    let policy = redirect_parameters(&remote_urls(git, repo, remote, false, deadline)?);
+    let env = redirect_env(&policy);
+    let spec = refspec.as_str();
+    let mut args: Vec<String> = LOW_SPEED_ARGS.iter().map(|a| a.to_string()).collect();
+    args.extend(
+        [
+            "fetch", remote, "--prune", "--no-tags", "--refmap=", spec,
+        ]
+        .iter()
+        .map(|a| a.to_string()),
+    );
+    let out = run_git(
+        git,
+        repo,
+        &args,
+        &net_opts(&env, deadline.saturating_duration_since(Instant::now())),
+    )
+    .map_err(net_error_from_run)?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(net_error_from_output("fetch", &out))
+    }
+}
+
+pub(crate) fn fetch_shared_heads_observed(
+    git: &GitBinary,
+    repo: &Path,
+    observe: impl FnOnce(&[&str]),
+) -> Result<(), NetError> {
+    fetch_args_observed(
         git,
         repo,
         "origin",
@@ -602,7 +926,40 @@ pub(crate) fn fetch_shared_heads(git: &GitBinary, repo: &Path) -> Result<(), Net
             "--refmap=",
             "+refs/heads/*:refs/remotes/origin/*",
         ],
+        observe,
     )
+}
+
+pub(crate) fn is_shallow(git: &GitBinary, repo: &Path) -> Result<bool, String> {
+    let out = run_ok(git, repo, &["rev-parse", "--is-shallow-repository"])?;
+    Ok(String::from_utf8_lossy(&out.stdout).trim() == "true")
+}
+
+/// Deepen only named heads of the already bound origin. Marker bytes never
+/// supply a Git argument (OID, URL, or refspec) to this operation.
+pub(crate) fn deepen_enrolled_heads(
+    git: &GitBinary,
+    repo: &Path,
+    branches: &[&str],
+) -> Result<(), NetError> {
+    let mut specs = Vec::new();
+    for &branch in branches {
+        validate_branch(branch).map_err(|message| NetError {
+            kind: NetErrorKind::Other,
+            message,
+        })?;
+        refuse_protected(branch).map_err(|message| NetError {
+            kind: NetErrorKind::Other,
+            message,
+        })?;
+        specs.push(format!("+refs/heads/{branch}:refs/remotes/origin/{branch}"));
+    }
+    let extras = ["--deepen=128", "--no-tags", "--refmap="];
+    let args = extras
+        .into_iter()
+        .chain(specs.iter().map(String::as_str))
+        .collect::<Vec<_>>();
+    fetch_args(git, repo, "origin", NET_TIMEOUT, &args)
 }
 
 fn fetch_args(
@@ -612,14 +969,29 @@ fn fetch_args(
     timeout: Duration,
     extra: &[&str],
 ) -> Result<(), NetError> {
+    fetch_args_observed(git, repo, remote, timeout, extra, |_| {})
+}
+
+fn fetch_args_observed(
+    git: &GitBinary,
+    repo: &Path,
+    remote: &str,
+    timeout: Duration,
+    extra: &[&str],
+    observe: impl FnOnce(&[&str]),
+) -> Result<(), NetError> {
     validate_rev(remote).map_err(|m| NetError {
         kind: NetErrorKind::Other,
         message: m,
     })?;
     let env = net_env();
-    let mut args: Vec<&str> = LOW_SPEED_ARGS.to_vec();
-    args.extend(["fetch", remote]);
-    args.extend_from_slice(extra);
+    let args: Vec<&str> = LOW_SPEED_ARGS
+        .iter()
+        .copied()
+        .chain(["fetch", remote].into_iter())
+        .chain(extra.iter().copied())
+        .collect();
+    observe(&args);
     let out = run_git(git, repo, &args, &net_opts(&env, timeout)).map_err(net_error_from_run)?;
     if out.status.success() {
         Ok(())
@@ -699,15 +1071,20 @@ pub fn merge_base(
 
 /// True when `a` is an ancestor of `b` (or equal).
 pub fn is_ancestor(git: &GitBinary, repo: &Path, a: &str, b: &str) -> Result<bool, String> {
+    is_ancestor_with(git, repo, a, b, &RunOpts::LOCAL)
+}
+
+fn is_ancestor_with(
+    git: &GitBinary,
+    repo: &Path,
+    a: &str,
+    b: &str,
+    opts: &RunOpts,
+) -> Result<bool, String> {
     validate_rev(a)?;
     validate_rev(b)?;
-    let out = run_git(
-        git,
-        repo,
-        &["merge-base", "--is-ancestor", a, b],
-        &RunOpts::LOCAL,
-    )
-    .map_err(|e| e.to_string())?;
+    let out = run_git(git, repo, &["merge-base", "--is-ancestor", a, b], opts)
+        .map_err(|e| e.to_string())?;
     match out.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
@@ -1258,6 +1635,57 @@ fn abort_and_verify(git: &GitBinary, repo: &Path, head_before: &str) -> Result<(
 // Writing objects / committing into a branch that is not checked out
 // ---------------------------------------------------------------------------
 
+/// `git hash-object --stdin --path=<rel_path>` WITHOUT `-w`: the blob id the
+/// write path would produce for these bytes, in this repository's own
+/// object format and under the same clean filters, with nothing stored.
+/// Validation compares fetched object ids against exactly this value.
+pub fn hash_object_compute(
+    git: &GitBinary,
+    repo: &Path,
+    rel_path: impl AsRef<Path>,
+    bytes: &[u8],
+) -> Result<String, String> {
+    let path_arg = format!("--path={}", git_path(rel_path.as_ref())?);
+    let opts = RunOpts {
+        env: &[],
+        stdin: Some(bytes),
+        timeout: LOCAL_TIMEOUT,
+    };
+    let out = run_ok_with(
+        git,
+        repo,
+        &["hash-object", "--stdin", path_arg.as_str()],
+        &opts,
+    )?;
+    Ok(stdout_text(&out))
+}
+
+/// `git hash-object --stdin --no-filters` WITHOUT `-w` and WITHOUT `--path`:
+/// the blob id of exactly these raw bytes in this repository's own object
+/// format, with nothing stored and no machine-specific clean/eol/encoding
+/// filter consulted. Validation of fixed canonical payloads compares
+/// against exactly this value, so a machine with different global Git
+/// attributes computes the same id as the writer (which hashes the same
+/// literal bytes with `--no-filters`).
+pub fn hash_object_compute_raw(
+    git: &GitBinary,
+    repo: &Path,
+    bytes: &[u8],
+) -> Result<String, String> {
+    let opts = RunOpts {
+        env: &[],
+        stdin: Some(bytes),
+        timeout: LOCAL_TIMEOUT,
+    };
+    let out = run_ok_with(
+        git,
+        repo,
+        &["hash-object", "--stdin", "--no-filters"],
+        &opts,
+    )?;
+    Ok(stdout_text(&out))
+}
+
 /// `git hash-object -w --stdin --path=<rel_path>`: stores `bytes` as a blob,
 /// applying the path's clean / eol filters exactly like a normal `git add`.
 pub fn hash_object_write(
@@ -1567,7 +1995,7 @@ pub fn push_refs(
     remote: &str,
     refs: &[(&str, &str)],
 ) -> Result<Vec<(String, PushOutcome)>, NetError> {
-    push_refspecs(git, repo, remote, refs, &[], false)
+    push_refspecs(git, repo, remote, refs, &[], false, None, None)
 }
 
 /// A lease is only a compare-and-swap here: we separately prove every
@@ -1578,7 +2006,41 @@ pub(crate) fn push_refs_checked(
     remote: &str,
     refs: &[(&str, &str, Option<&str>)],
 ) -> Result<Vec<(String, PushOutcome)>, NetError> {
-    push_refs_with_leases(git, repo, remote, refs, false)
+    push_refs_with_leases(git, repo, remote, refs, false, None)
+}
+
+/// Run the caller's authority fence at the actual process spawn, after all
+/// local validation. Once spawned, an error is not proof that the ref is unchanged.
+pub(crate) fn push_refs_checked_at_spawn(
+    git: &GitBinary,
+    repo: &Path,
+    remote: &str,
+    refs: &[(&str, &str, Option<&str>)],
+    spawn: &mut PushSpawn<'_>,
+) -> Result<Vec<(String, PushOutcome)>, (bool, NetError)> {
+    push_refs_checked_at_spawn_until(git, repo, remote, refs, spawn, None)
+}
+
+/// Same spawn-fenced push with a bounded wait: revocation control writes
+/// carry a few hundred bytes, so a push that cannot complete in this budget
+/// is a degraded network to retry next pass — it must not eat the pending
+/// exchange cleanup's fresh authority window.
+pub(crate) fn push_refs_checked_at_spawn_until(
+    git: &GitBinary,
+    repo: &Path,
+    remote: &str,
+    refs: &[(&str, &str, Option<&str>)],
+    spawn: &mut PushSpawn<'_>,
+    deadline: Option<Instant>,
+) -> Result<Vec<(String, PushOutcome)>, (bool, NetError)> {
+    let mut dispatched = false;
+    let mut tracked = |cmd: &mut Command| {
+        let child = spawn(cmd)?;
+        dispatched = true;
+        Ok(child)
+    };
+    push_refs_with_leases_until(git, repo, remote, refs, false, Some(&mut tracked), deadline)
+        .map_err(|e| (dispatched, e))
 }
 
 pub(crate) fn push_refs_checked_atomic(
@@ -1587,7 +2049,7 @@ pub(crate) fn push_refs_checked_atomic(
     remote: &str,
     refs: &[(&str, &str, Option<&str>)],
 ) -> Result<Vec<(String, PushOutcome)>, NetError> {
-    push_refs_with_leases(git, repo, remote, refs, true)
+    push_refs_with_leases(git, repo, remote, refs, true, None)
 }
 
 fn push_refs_with_leases(
@@ -1596,12 +2058,37 @@ fn push_refs_with_leases(
     remote: &str,
     refs: &[(&str, &str, Option<&str>)],
     atomic: bool,
+    at_spawn: Option<&mut PushSpawn<'_>>,
+) -> Result<Vec<(String, PushOutcome)>, NetError> {
+    push_refs_with_leases_until(git, repo, remote, refs, atomic, at_spawn, None)
+}
+
+fn push_refs_with_leases_until(
+    git: &GitBinary,
+    repo: &Path,
+    remote: &str,
+    refs: &[(&str, &str, Option<&str>)],
+    atomic: bool,
+    at_spawn: Option<&mut PushSpawn<'_>>,
+    deadline: Option<Instant>,
 ) -> Result<Vec<(String, PushOutcome)>, NetError> {
     let mut pairs = Vec::with_capacity(refs.len());
     let mut leases = Vec::with_capacity(refs.len());
     for &(src, branch, expected) in refs {
         if let Some(old) = expected {
-            if !is_ancestor(git, repo, old, src).map_err(|message| NetError {
+            if !is_ancestor_with(
+                git,
+                repo,
+                old,
+                src,
+                &net_opts(
+                    &[],
+                    deadline.map_or(LOCAL_TIMEOUT, |d| {
+                        d.saturating_duration_since(Instant::now())
+                    }),
+                ),
+            )
+            .map_err(|message| NetError {
                 kind: NetErrorKind::Other,
                 message,
             })? {
@@ -1619,7 +2106,9 @@ fn push_refs_with_leases(
             expected.unwrap_or("")
         ));
     }
-    push_refspecs(git, repo, remote, &pairs, &leases, atomic)
+    push_refspecs(
+        git, repo, remote, &pairs, &leases, atomic, at_spawn, deadline,
+    )
 }
 
 fn push_refspecs(
@@ -1629,6 +2118,8 @@ fn push_refspecs(
     refs: &[(&str, &str)],
     leases: &[String],
     atomic: bool,
+    at_spawn: Option<&mut PushSpawn<'_>>,
+    deadline: Option<Instant>,
 ) -> Result<Vec<(String, PushOutcome)>, NetError> {
     let refuse = |m: String| NetError {
         kind: NetErrorKind::Other,
@@ -1644,6 +2135,13 @@ fn push_refspecs(
         return Ok(Vec::new());
     }
     let mut args: Vec<String> = LOW_SPEED_ARGS.iter().map(|a| a.to_string()).collect();
+    let policy = redirect_parameters(&remote_urls(
+        git,
+        repo,
+        remote,
+        true,
+        deadline.unwrap_or_else(|| Instant::now() + REVOCATION_OBSERVE_TIMEOUT),
+    )?);
     args.extend(["push".into(), "--porcelain".into()]);
     if atomic {
         args.push("--atomic".into());
@@ -1653,9 +2151,16 @@ fn push_refspecs(
     for (src, b) in refs {
         args.push(format!("{}:refs/heads/{}", src, b));
     }
-    let env = net_env();
-    let out =
-        run_git(git, repo, &args, &net_opts(&env, NET_TIMEOUT)).map_err(net_error_from_run)?;
+    let env = redirect_env(&policy);
+    let out = run_git_with_spawn(
+        git,
+        repo,
+        &args,
+        &net_opts(&env, NET_TIMEOUT),
+        at_spawn,
+        deadline,
+    )
+    .map_err(net_error_from_run)?;
     let branches: Vec<&str> = refs.iter().map(|(_, b)| *b).collect();
     parse_push_output(
         &branches,
@@ -4393,5 +4898,60 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(added, ours);
+    }
+}
+
+#[cfg(test)]
+mod redirect_refusal_tests {
+    use super::*;
+
+    #[test]
+    fn exact_user_policy_wins_without_password_or_endpoint_arguments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = git_ops::cached_git().unwrap();
+        let endpoint = "https://reviewer@example.com/r'e=p.git";
+        run_ok(&git, tmp.path(), &["init", "--bare", "-q"]).unwrap();
+        run_ok(
+            &git,
+            tmp.path(),
+            &[
+                "config",
+                "http.https://reviewer@example.com/r'e=p.git.followRedirects",
+                "true",
+            ],
+        )
+        .unwrap();
+        let params = redirect_parameters("https://example.net/another.git\nhttps://reviewer:dummy-password@example.com/r'e=p.git");
+        assert!(!params.to_string_lossy().contains("dummy-password"));
+        let args = ["config", "--get-urlmatch", "http.followRedirects", endpoint];
+        assert_eq!(
+            stdout_text(&run_ok(&git, tmp.path(), &args).unwrap()),
+            "true"
+        );
+        let result = run_ok_with(
+            &git,
+            tmp.path(),
+            &args,
+            &net_opts(&redirect_env(&params), LOCAL_TIMEOUT),
+        )
+        .unwrap();
+        assert_eq!(stdout_text(&result), "false");
+    }
+
+    #[test]
+    fn expired_network_deadline_never_calls_the_push_fence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = git_ops::cached_git().unwrap();
+        let (dispatched, err) = push_refs_checked_at_spawn_until(
+            &git,
+            tmp.path(),
+            "origin",
+            &[("HEAD", "dev", None)],
+            &mut |_| panic!("expired push reached spawn"),
+            Some(Instant::now()),
+        )
+        .unwrap_err();
+        assert!(!dispatched);
+        assert_eq!(err.kind, NetErrorKind::Timeout);
     }
 }

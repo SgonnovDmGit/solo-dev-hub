@@ -857,7 +857,7 @@ fn codex_edge_status(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn confirm_requirement(
     db: State<AppDb>,
     project_id: i64,
@@ -865,18 +865,51 @@ pub fn confirm_requirement(
     source_repo_id: i64,
     target_repo_id: i64,
 ) -> Result<(), String> {
-    // B-000021: paths are derived from source_repo + target_repo directly via
-    // sync::confirm_pair. `project_id` is kept in the signature for frontend
-    // compatibility and audit-trail purposes but plays no role in path
-    // resolution — confirm works symmetrically from either side's SyncScreen.
-    let _ = project_id;
+    // Both IDs are needed: a basename is not an endpoint. Either project's
+    // screen may show the pair; the shared closure service separately checks
+    // that this install is operating the sender's writer checkout.
     let source_repo = db
         .get_repository(source_repo_id)
         .map_err(|e| e.to_string())?;
     let target_repo = db
         .get_repository(target_repo_id)
         .map_err(|e| e.to_string())?;
-    sync::confirm_pair(&source_repo, &target_repo, &filename)
+    if sync::local_req_closure::is_shared(Some(&db), &source_repo)
+        || sync::local_req_closure::is_shared(Some(&db), &target_repo)
+    {
+        let src = source_repo.project_id;
+        let dst = target_repo.project_id;
+        let matches_current_view = src == Some(project_id) || dst == Some(project_id);
+        let hierarchy = match (
+            src,
+            dst,
+            source_repo.role.as_deref(),
+            target_repo.role.as_deref(),
+        ) {
+            (Some(s), Some(d), Some("client" | "admin_client" | "test_client"), Some("server")) => {
+                s == d
+                    && db
+                        .server_repo_of_microservice(d)
+                        .is_ok_and(|r| r.id == target_repo_id)
+            }
+            (Some(s), Some(d), Some("server"), Some("server")) => {
+                db.list_project_microservices(s)
+                    .map_err(|e| e.to_string())?
+                    .contains(&d)
+                    && db
+                        .server_repo_of_microservice(s)
+                        .is_ok_and(|r| r.id == source_repo_id)
+                    && db
+                        .server_repo_of_microservice(d)
+                        .is_ok_and(|r| r.id == target_repo_id)
+            }
+            _ => false,
+        };
+        if !matches_current_view || !hierarchy {
+            return Err("no matching local REQ route for this confirmation".into());
+        }
+    }
+    sync::local_req_closure::confirm(&db, &source_repo, &target_repo, &filename)
 }
 
 // ── Rename log (F-033) ────────────────────────────────────────────────────────

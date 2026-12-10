@@ -40,6 +40,7 @@ pub enum MergeError {
     /// The path is not one of the shared files.
     UnknownKind(String),
     Frozen(String),
+    UnprovenStructure,
 }
 
 impl fmt::Display for MergeError {
@@ -48,6 +49,9 @@ impl fmt::Display for MergeError {
             MergeError::NonUtf8 => write!(f, "input is not valid UTF-8"),
             MergeError::UnknownKind(p) => write!(f, "not a shared file: {}", p),
             MergeError::Frozen(reason) => f.write_str(reason),
+            MergeError::UnprovenStructure => f.write_str(
+                "duplicate heading occurrences need verified edit history; run SDH sync",
+            ),
         }
     }
 }
@@ -314,6 +318,7 @@ pub struct Clocks<'a> {
     /// UTC seconds at the merge start — the reference for far-future
     /// quarantine (T-000267): stamps beyond now+skew never decide resolution.
     pub now: i64,
+    replaying: bool,
 }
 
 impl<'a> Clocks<'a> {
@@ -325,6 +330,7 @@ impl<'a> Clocks<'a> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0),
+            replaying: false,
         }
     }
     fn diag(&self, msg: String) {
@@ -866,7 +872,50 @@ pub fn merge_shared_file_clocked(
     theirs: &str,
     ledger: &ClockLedger,
 ) -> Result<(String, Vec<String>), MergeError> {
-    let clocks = Clocks::new(ledger);
+    merge_clocked(
+        kind, base, ancestry, versions, ours_seq, theirs_seq, ancestors, ours, theirs, ledger,
+        false,
+    )
+}
+
+/// History replay, unlike a pair of snapshots and their legacy journals,
+/// projects occurrence decisions recovered from the authored deltas.
+pub(super) fn merge_shared_file_projection(
+    kind: SharedFileKind,
+    ours: &str,
+    theirs: &str,
+    ledger: &ClockLedger,
+) -> Result<(String, Vec<String>), MergeError> {
+    merge_clocked(
+        kind,
+        "",
+        None,
+        &[],
+        &[],
+        &[],
+        &[],
+        ours,
+        theirs,
+        ledger,
+        true,
+    )
+}
+
+fn merge_clocked(
+    kind: SharedFileKind,
+    base: &str,
+    ancestry: Option<&str>,
+    versions: &[String],
+    ours_seq: &[usize],
+    theirs_seq: &[usize],
+    ancestors: &[Option<String>],
+    ours: &str,
+    theirs: &str,
+    ledger: &ClockLedger,
+    replaying: bool,
+) -> Result<(String, Vec<String>), MergeError> {
+    let mut clocks = Clocks::new(ledger);
+    clocks.replaying = replaying;
     let check = |a: &str, b: &str| {
         crate::sync::clock_stamp::check_frozen(
             Some(kind),
@@ -1322,6 +1371,20 @@ fn merge_with_bases(
     {
         return Ok(ours.to_string());
     }
+    let b = parse(kind, base);
+    let o = parse(kind, ours);
+    let t = parse(kind, theirs);
+    if !clocks.is_some_and(|c| c.replaying)
+        && super::heading_occurrences::differs(&o, &t, |key| {
+            clocks.is_some_and(|c| {
+                c.ledger
+                    .tombstone(&crate::sync::edit_clocks::header_key(key), c.now)
+                    .is_some()
+            })
+        })
+    {
+        return Err(MergeError::UnprovenStructure);
+    }
     if clocks.is_none() && overrides.is_empty() && header_overrides.is_empty() {
         let ours_headers = header_occurrences(ours);
         if base == ours && (ours_headers.is_empty() || ours_headers == header_occurrences(theirs)) {
@@ -1331,10 +1394,6 @@ fn merge_with_bases(
             return Ok(ours.to_string());
         }
     }
-
-    let b = parse(kind, base);
-    let o = parse(kind, ours);
-    let t = parse(kind, theirs);
 
     // Clocked structure (spec D2/T-000267 slice 2): the assembly skeleton is
     // the side with the newer valid `__structure__` stamp — entity resolution

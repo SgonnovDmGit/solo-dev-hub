@@ -1,12 +1,13 @@
 <script lang="ts">
   import { formatSyncIssues, toastSyncIssues } from '$lib/utils/sync-issues';
+  import SharedTopology from './SharedTopology.svelte';
   import { open } from '@tauri-apps/plugin-dialog';
   import { allRepos, assignRepo, loadAllRepos, isSyncing, adminRepos } from '$lib/stores/repos';
   import { projects, loadProjects } from '$lib/stores/projects';
   import { currentScreen, selectedRepoId, deployDrillTarget } from '$lib/stores/ui';
   import { loadBugsForRepo as storeLoadBugsForRepo, clearBugs } from '$lib/stores/bugs';
-  import { setRepoLocalPath, cloneRepoTo, getRepoStatsSummary, deleteRepository, setDeployTarget, listTemplateLanguages, initDocsForRepo, updateRepoDescription, listRenamesForRepo, checkGitAvailableForRepo, getAutocommitBranch, setAutocommitBranch, getRepoCurrentBranch, getRepoStructure, listJoinRequests, approveJoinRequest, sharedParticipantsActivity, setProjectAutoSync, chronologyGate, activateChronology } from '$lib/api/tauri-commands';
-  import type { RepoRename, ProjectStructure, JoinRequest, ParticipantActivity, SyncIssue, ChronologyGate } from '$lib/types';
+  import { setRepoLocalPath, cloneRepoTo, getRepoStatsSummary, deleteRepository, setDeployTarget, listTemplateLanguages, initDocsForRepo, updateRepoDescription, listRenamesForRepo, checkGitAvailableForRepo, getAutocommitBranch, setAutocommitBranch, getRepoCurrentBranch, getRepoStructure, listJoinRequests, approveJoinRequest, sharedParticipantsActivity, setProjectAutoSync, sharedChronologyStatus } from '$lib/api/tauri-commands';
+  import type { RepoRename, ProjectStructure, JoinRequest, ParticipantActivity, SyncIssue, ChronologyStatus } from '$lib/types';
   import { deleteRepoOnGitHub, splitRepoFullName, listBranches, type BranchInfo } from '$lib/api/github';
   import { addToast } from '$lib/stores/ui';
   import { getRoleLabel, getDisplayName, type Role } from '$lib/types';
@@ -78,16 +79,13 @@
   );
   let structure = $state<ProjectStructure | null>(null);
   let joinRequests = $state<JoinRequest[]>([]);
-  // T-000266: chronology gate of this repo (owner's install only).
-  let chronoGate = $state<ChronologyGate | null>(null);
-  let activatingChrono = $state(false);
+  let chronology = $state<ChronologyStatus | null>(null);
   // The repo `structure` and `joinRequests` were loaded for; null while loading.
   let sharedDataRepoId = $state<number | null>(null);
   let sharedRead = 0;
   let structureLoaded = $state(false);
   let structureError = $state('');
   let requestsError = $state('');
-  let gateError = $state('');
   let approving = $state<string | null>(null);
   // Why switching shared mode on was refused (project / dev branch missing).
   let preflightErrors = $state<string[]>([]);
@@ -148,10 +146,9 @@
     if (id === undefined || !isShared) {
       structure = null;
       joinRequests = [];
-      chronoGate = null;
       sharedDataRepoId = null;
       structureLoaded = false;
-      structureError = requestsError = gateError = '';
+      structureError = requestsError = '';
       return;
     }
     const owner = isOwnerInstall;
@@ -162,9 +159,6 @@
       (owner ? listJoinRequests(id) : Promise.resolve([] as JoinRequest[])).then(r => {
         if (current()) { joinRequests = r; sharedDataRepoId = id; requestsError = ''; }
       }, e => { if (current()) { joinRequests = []; sharedDataRepoId = null; requestsError = String(e); } }),
-      (owner ? chronologyGate(id) : Promise.resolve(null)).then(g => {
-        if (current()) { chronoGate = g; gateError = ''; }
-      }, e => { if (current()) { chronoGate = null; gateError = String(e); } }),
     ]);
   }
 
@@ -175,10 +169,9 @@
     void $selectedRepoId;
     structure = null;
     joinRequests = [];
-    chronoGate = null;
     sharedDataRepoId = null;
     structureLoaded = false;
-    structureError = requestsError = gateError = '';
+    structureError = requestsError = '';
     preflightErrors = [];
   });
 
@@ -215,13 +208,11 @@
     approving = login;
     try {
       const res = await approveJoinRequest(repoId, login);
-      // T-000254: the approval publishes itself; `published=false` means it
-      // only rides the next sync — the toast must say which happened.
+      // Distinguish recorded approval from observed publication.
       const key = res.published ? 'shared.approved' : 'shared.approvedPending';
       addToast(
         $tStore(key as any)
-          .replace('{0}', login)
-          .replace('{1}', res.note ?? ''),
+          .replace('{0}', login),
         'success',
       );
       await handleSharedChanged();
@@ -232,24 +223,24 @@
     }
   }
 
-  // T-000266: the owner confirmed the activation — one commit on dev.
-  async function handleActivateChronology() {
-    if (!repo || activatingChrono || !isOwnerInstall || !chronoGate?.ready) return;
-    const repoId = repo.id;
-    activatingChrono = true;
-    try {
-      const res = await activateChronology(repoId);
-      if (res.commit || res.pushed) {
-        const key = res.pushed ? 'shared.chrono.done' : 'shared.chrono.donePending';
-        addToast($tStore(key as any), 'success');
-      }
-      await handleSharedChanged();
-    } catch (err) {
-      addToast($tStore('shared.chrono.failed' as any).replace('{0}', String(err)), 'error');
-    } finally {
-      activatingChrono = false;
-    }
-  }
+  // Read the backend's latest outcome without running maintenance from the UI.
+  $effect(() => {
+    const id = repo?.id;
+    chronology = null;
+    if (id === undefined || !isShared || activeTab !== 'participants') return;
+    let latest = 0;
+    const read = () => {
+      const request = ++latest;
+      void sharedChronologyStatus(id).then(status => {
+        if (request === latest) chronology = status;
+      }, error => {
+        if (request === latest) chronology = { state: 'blocked', phase: 'fetch', detail: String(error) };
+      });
+    };
+    read();
+    const timer = setInterval(read, 3000);
+    return () => { ++latest; clearInterval(timer); };
+  });
 
   async function loadRenames() {
     if (!repo) { renames = []; return; }
@@ -890,6 +881,7 @@
       {/if}
     </div>
 
+    <SharedTopology repoId={repo.id} />
     <!-- F-021: Tabs navigation. Order: Bugs → Tasks → Secrets → Stats (B-003). -->
     <div class="tabs-nav">
       <button
@@ -991,7 +983,6 @@
     {:else if activeTab === 'participants'}
       {#if structureError}<p role="status">{$tStore('shared.structureFailed').replace('{0}', structureError)}</p>{/if}
       {#if requestsError}<p role="status">{$tStore('shared.requestsFailed').replace('{0}', requestsError)}</p>{/if}
-      {#if gateError}<p role="status">{$tStore('shared.gateFailed').replace('{0}', gateError)}</p>{/if}
       <ParticipantsTab
         rows={participantRows}
         loading={!structureError && (!structureLoaded || (!requestsError && sharedDataRepoId !== repo.id))}
@@ -1000,9 +991,7 @@
         {approving}
         onApprove={handleApprove}
         activity={activityMap}
-        gate={chronoGate}
-        activating={activatingChrono}
-        onActivate={handleActivateChronology}
+        {chronology}
       />
     {:else if activeTab === 'deploy'}
       {#if repo.github_name && repo.deploy_target}

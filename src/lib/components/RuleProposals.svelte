@@ -1,9 +1,10 @@
 <script lang="ts">
   // T-000241: the proposal channel of one rule — the owner's decision queue and
   // the contributor's sent/withdraw surface, per shared repo.
+  import { untrack } from 'svelte';
   import { tStore, tf } from '$lib/i18n';
-  import type { RuleInfo, RuleProposalView, RuleAcceptance, RepoSharedState } from '$lib/types';
-  import { refreshProposalsSummary } from '$lib/stores/proposals';
+  import type { RuleProposalView, RuleAcceptance, RuleProposalHold } from '$lib/types';
+  import { proposalsSummary, refreshProposalsSummary } from '$lib/stores/proposals';
   import {
     listRuleProposals,
     listRuleAcceptances,
@@ -16,6 +17,7 @@
   import { isSharedRepo } from '$lib/utils/shared-mode';
   import { buildRuleDiff } from '$lib/utils/rule-diff';
   import { formatRuleDate } from '$lib/utils/rules';
+  import { proposalEntries, matchesPendingVersion, matchesDecisionNotice, isBlockedReceipt, type ProposalFocus } from '$lib/utils/proposal-badges';
   import RuleDiff from './RuleDiff.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
 
@@ -23,22 +25,34 @@
     rule,
     /** Bumped by the parent after a sync — the data may have moved. */
     generation,
+    focus = null,
     onChanged,
   }: {
-    rule: RuleInfo;
+    rule: { rule: string; content: string | null };
     generation: number;
+    focus?: ProposalFocus | null;
     /** The rule text may have changed (an accepted proposal applied) — parent reloads. */
     onChanged: () => void;
   } = $props();
 
   interface RepoBlock {
-    repo: RepoSharedState;
-    proposals: RuleProposalView[];
+    repoId: number;
+    owner: boolean;
+    proposals: { item: RuleProposalView; hold: RuleProposalHold | null }[];
     acceptances: RuleAcceptance[];
   }
 
+  const holdLabels = {
+    no_canon: 'rules.proposals.heldNoCanon',
+    no_provable_base: 'rules.proposals.heldNoBase',
+    competing_proposals: 'rules.proposals.heldCompeting',
+    canon_diverged: 'rules.proposals.heldDiverged',
+  } as const;
+
   let blocks = $state<RepoBlock[]>([]);
-  let loading = $state(false);
+  let loading = $state(true);
+  let loadErrors = $state<string[]>([]);
+  let request = 0;
   let busy = $state(false);
   let openDiff = $state<string | null>(null);
   let confirmDecision = $state<{
@@ -48,48 +62,74 @@
     rev: string;
     action: 'accept' | 'reject';
   } | null>(null);
-  // The last generation already loaded — a parent re-bump re-reads.
-  let loadedFor = $state(-1);
-
   const sharedRepos = $derived(
     [...$sharedStates.values()].filter((st) => isSharedRepo(st) && (st.shared_role === 'main' || st.shared_role === 'contributor'))
   );
   const login = $derived($githubLogin);
+  const selection = $derived.by(() => {
+    if (!focus) return null;
+    const entries = proposalEntries($proposalsSummary, focus);
+    return {
+      pending: entries.pending.filter((p) => p.rule === rule.rule),
+      decisions: entries.decisions.filter((d) => d.rule === rule.rule),
+    };
+  });
+  // Polls with the same indexed versions/flags should not reload or flicker.
+  const loadKey = $derived(JSON.stringify([
+    focus, rule.rule, generation,
+    selection ?? sharedRepos.map(({ repo_id, shared_role }) => [repo_id, shared_role]),
+  ]));
 
   async function load() {
+    const current = ++request;
+    const scoped = selection;
+    const mode = focus;
+    const name = rule.rule;
     loading = true;
-    try {
-      const out = await Promise.all(
-        sharedRepos.map(async (repo) => {
-          const [proposals, acceptances] = await Promise.all([
-            listRuleProposals(repo.repo_id).catch(() => [] as RuleProposalView[]),
-            repo.shared_role === 'main'
-              ? listRuleAcceptances(repo.repo_id).catch(() => [] as RuleAcceptance[])
-              : Promise.resolve([] as RuleAcceptance[]),
-          ]);
-          return { repo, proposals: proposals.filter((p) => p.rule === rule.rule), acceptances };
-        })
-      );
-      blocks = out.filter((b) => b.proposals.length > 0 || b.acceptances.length > 0);
-    } catch (err) {
-      addToast(String(err), 'error');
-    } finally {
-      loading = false;
-    }
+    loadErrors = [];
+    const repos = scoped
+      ? [...new Set([...scoped.pending, ...scoped.decisions].map((item) => item.repo_id))]
+        .map((repoId) => ({ repoId, owner: true }))
+      : sharedRepos.map((repo) => ({ repoId: repo.repo_id, owner: repo.shared_role === 'main' }));
+    const errors: string[] = [];
+    const out = await Promise.all(repos.map(async ({ repoId, owner }) => {
+      const readError = (error: unknown) => {
+        errors.push(String(error));
+        return [];
+      };
+      const [proposals, acceptances] = await Promise.all([
+        !scoped || scoped.pending.some((p) => p.repo_id === repoId)
+          ? listRuleProposals(repoId, scoped !== null).catch(readError) : [],
+        owner && (!scoped || scoped.decisions.some((d) => d.repo_id === repoId))
+          ? listRuleAcceptances(repoId, scoped !== null).catch(readError) : [],
+      ]);
+      return {
+        repoId, owner,
+        proposals: proposals.filter((p) => p.rule === name).flatMap((item) => {
+          if (!scoped) return [{ item, hold: null }];
+          const match = scoped.pending.find((p) => matchesPendingVersion(repoId, item, p));
+          return match ? [{ item, hold: match.held_reason }] : [];
+        }),
+        acceptances: acceptances.filter((a) => a.rule === name && (scoped && mode
+          ? scoped.decisions.some((d) => matchesDecisionNotice(mode, a, d))
+          : a.status === 'conflicted' || isBlockedReceipt(a) || a.pub_state === 'overtaken'
+            || (a.pub_state === 'pending' && a.status !== 'prepared'))),
+      };
+    }));
+    if (request !== current) return;
+    blocks = out.filter((b) => b.proposals.length > 0 || b.acceptances.length > 0);
+    loadErrors = errors;
+    loading = false;
   }
 
   $effect(() => {
-    if (generation !== loadedFor) {
-      loadedFor = generation;
+    void loadKey;
+    untrack(() => {
+      blocks = [];
+      openDiff = null;
       void load();
-    }
+    });
   });
-
-  /** The diff runs against the install's own canon — the saved rule text. For a
-   *  contributor that is the adopted owner's text, never the bundled canon. */
-  function canonFor(): string {
-    return rule.content;
-  }
 
   function askDecision(repoId: number, p: RuleProposalView, action: 'accept' | 'reject') {
     if (!p.rev) return;
@@ -103,13 +143,12 @@
     confirmDecision = null;
     try {
       await decideRuleProposal(d.repoId, d.rule, d.login, d.rev, d.action);
-      void refreshProposalsSummary();
-      await load();
       onChanged();
     } catch (err) {
       addToast(String(err), 'error');
-      await load();
     } finally {
+      await refreshProposalsSummary();
+      await load();
       busy = false;
     }
   }
@@ -133,26 +172,32 @@
     busy = true;
     try {
       await resolveRuleAcceptanceConflict(repoId, a.rule, a.proposer_login, a.decided_rev, resolution);
-      void refreshProposalsSummary();
-      await load();
       onChanged();
     } catch (err) {
       addToast(String(err), 'error');
     } finally {
+      await refreshProposalsSummary();
+      await load();
       busy = false;
     }
   }
 </script>
 
 <div class="proposals">
+  {#if loadErrors.length}
+    <div class="load-error" role="status">
+      <div>{$tStore('rules.proposals.loadError')}</div>
+      {#each loadErrors as error}<div>{error}</div>{/each}
+      <button type="button" class="ghost" onclick={load}>{$tStore('rules.retry')}</button>
+    </div>
+  {/if}
   {#if loading && blocks.length === 0}
     <div class="empty">{$tStore('common.loading')}</div>
-  {:else if blocks.length === 0}
-    <div class="empty">{$tStore('rules.proposals.empty')}</div>
+  {:else if blocks.length === 0 && !loadErrors.length}
+    <div class="empty">{$tStore(focus ? 'rules.proposals.noMatches' : 'rules.proposals.empty')}</div>
   {:else}
-    {#each blocks as block (block.repo.repo_id)}
-      {@const owner = block.repo.shared_role === 'main'}
-      {#each block.proposals as p (p.file_name)}
+    {#each blocks as block (block.repoId)}
+      {#each block.proposals as { item: p, hold } (p.file_name)}
         <div class="proposal" class:withdrawn={p.status === 'withdrawn'}>
           <div class="prow">
             <span class="who">{tf('rules.proposals.from', p.login, formatRuleDate(p.at))}</span>
@@ -168,6 +213,9 @@
             {:else}
               <span class="chip open">{$tStore('rules.proposals.open')}</span>
             {/if}
+            {#if hold}
+              <span class="chip conflict">{$tStore(holdLabels[hold])}</span>
+            {/if}
             <span class="flags">
               {#if p.on_origin}
                 <span class="flag on">{$tStore('rules.proposals.onOrigin')}</span>
@@ -178,65 +226,57 @@
               {/if}
             </span>
             <span class="grow"></span>
-            <button type="button" class="ghost diff-btn" onclick={() => (openDiff = openDiff === p.file_name ? null : p.file_name)}>
-              {openDiff === p.file_name ? $tStore('rules.proposals.hideDiff') : $tStore('rules.proposals.showDiff')}
-            </button>
-            {#if owner && p.status === 'open' && p.resolved_action === null && p.acceptance_status === null && p.rev && p.on_dev}
-              <button type="button" class="primary act" disabled={busy} onclick={() => askDecision(block.repo.repo_id, p, 'accept')}>
+            {#if rule.content !== null}
+              <button type="button" class="ghost diff-btn" onclick={() => (openDiff = openDiff === `${block.repoId}:${p.file_name}` ? null : `${block.repoId}:${p.file_name}`)}>
+                {openDiff === `${block.repoId}:${p.file_name}` ? $tStore('rules.proposals.hideDiff') : $tStore('rules.proposals.showDiff')}
+              </button>
+            {/if}
+            {#if block.owner && p.status === 'open' && p.resolved_action === null && p.acceptance_status === null && p.rev && (p.on_dev || p.on_origin)}
+              <button type="button" class="primary act" disabled={busy} onclick={() => askDecision(block.repoId, p, 'accept')}>
                 {$tStore('rules.proposals.accept')}
               </button>
-              <button type="button" class="ghost act" disabled={busy} onclick={() => askDecision(block.repo.repo_id, p, 'reject')}>
+              <button type="button" class="ghost act" disabled={busy} onclick={() => askDecision(block.repoId, p, 'reject')}>
                 {$tStore('rules.proposals.reject')}
               </button>
             {/if}
-            {#if !owner && p.status === 'open' && p.resolved_action === null && p.login === login}
-              <button type="button" class="ghost act" disabled={busy} onclick={() => withdraw(block.repo.repo_id, p)}>
+            {#if !block.owner && p.status === 'open' && p.resolved_action === null && p.login === login}
+              <button type="button" class="ghost act" disabled={busy} onclick={() => withdraw(block.repoId, p)}>
                 {$tStore('rules.proposals.withdraw')}
               </button>
             {/if}
           </div>
-          {#if openDiff === p.file_name}
-            <RuleDiff diff={buildRuleDiff(canonFor(), p.text)} legend emptyText={$tStore('rules.diffEmpty')} />
+          {#if rule.content !== null && openDiff === `${block.repoId}:${p.file_name}`}
+            <RuleDiff diff={buildRuleDiff(rule.content, p.text)} legend emptyText={$tStore('rules.diffEmpty')} />
           {/if}
         </div>
       {/each}
-      {#each block.acceptances as a (a.rule + a.proposer_login + a.decided_rev)}
-        {#if a.status === 'conflicted'}
-          <div class="proposal conflicted">
-            <div class="prow">
-              <span class="who">{tf('rules.proposals.from', a.proposer_login, formatRuleDate(a.updated_at))}</span>
+      {#each block.acceptances as a (a.proposer_login + a.decided_rev)}
+        <div class="proposal" class:conflicted={a.status === 'conflicted'}>
+          <div class="prow">
+            <span class="who">{tf('rules.proposals.from', a.proposer_login, formatRuleDate(focus === 'auto' ? a.created_at : a.updated_at))}</span>
+            {#if focus === 'auto'}
+              <span class="chip muted">{$tStore('rules.proposals.autoDecision')}</span>
+              <span class="chip muted">{$tStore(a.action === 'accept' ? 'rules.proposals.decisionAccepted' : 'rules.proposals.decisionRejected')}</span>
+            {/if}
+            {#if isBlockedReceipt(a)}
+              <span class="chip conflict">{$tStore('rules.proposals.blocked')}</span>
+            {:else if a.pub_state === 'pending' && a.status !== 'prepared'}
+              <span class="chip queued">{$tStore('rules.proposals.queued')}</span>
+            {:else if a.pub_state === 'overtaken'}
+              <span class="chip muted">{$tStore('rules.proposals.overtaken')}</span>
+            {/if}
+            {#if a.status === 'conflicted'}
               <span class="chip conflict">{$tStore('rules.proposals.conflicted')}</span>
               <span class="grow"></span>
-              <button type="button" class="primary act" disabled={busy} onclick={() => resolveConflict(block.repo.repo_id, a, 'apply')}>
+              <button type="button" class="primary act" disabled={busy} onclick={() => resolveConflict(block.repoId, a, 'apply')}>
                 {$tStore('rules.proposals.conflictApply')}
               </button>
-              <button type="button" class="ghost act" disabled={busy} onclick={() => resolveConflict(block.repo.repo_id, a, 'dismiss')}>
+              <button type="button" class="ghost act" disabled={busy} onclick={() => resolveConflict(block.repoId, a, 'dismiss')}>
                 {$tStore('rules.proposals.conflictDismiss')}
               </button>
-            </div>
+            {/if}
           </div>
-        {:else if a.pub_state === 'blocked'}
-          <div class="proposal">
-            <div class="prow">
-              <span class="who">{tf('rules.proposals.from', a.proposer_login, formatRuleDate(a.updated_at))}</span>
-              <span class="chip conflict">{$tStore('rules.proposals.blocked')}</span>
-            </div>
-          </div>
-        {:else if a.pub_state === 'pending' && a.status !== 'prepared'}
-          <div class="proposal">
-            <div class="prow">
-              <span class="who">{tf('rules.proposals.from', a.proposer_login, formatRuleDate(a.updated_at))}</span>
-              <span class="chip queued">{$tStore('rules.proposals.queued')}</span>
-            </div>
-          </div>
-        {:else if a.pub_state === 'overtaken'}
-          <div class="proposal">
-            <div class="prow">
-              <span class="who">{tf('rules.proposals.from', a.proposer_login, formatRuleDate(a.updated_at))}</span>
-              <span class="chip muted">{$tStore('rules.proposals.overtaken')}</span>
-            </div>
-          </div>
-        {/if}
+        </div>
       {/each}
     {/each}
   {/if}
@@ -254,6 +294,7 @@
 <style>
   .proposals { display: flex; flex-direction: column; gap: 8px; }
   .empty { font-size: 12px; color: var(--text-muted); padding: 12px 0; }
+  .load-error { font-size: 12px; color: var(--danger); overflow-wrap: anywhere; }
   .proposal { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }
   .proposal.withdrawn { opacity: 0.65; }
   .proposal.conflicted { border-color: var(--danger); }
