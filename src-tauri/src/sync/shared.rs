@@ -8874,14 +8874,28 @@ fn ff_current(
     // fast-forward adopts `theirs` wholesale and a merge's `ours == base`
     // shortcut does the same per file — the same check guards both paths.
     let merge_base = git_sync::merge_base(git, root, &local, &incoming)?;
-    let shortcuts = shortcuts::plan(
+    let shortcuts = match shortcuts::plan(
         git,
         root,
         &local,
         &incoming,
         merge_base.as_deref(),
         pathspec,
-    )?;
+    ) {
+        Ok(plan) => plan,
+        Err(error) => {
+            if !merge_only
+                && residue.is_none()
+                && binding_repair_hold(&error)
+                && adopt_detached_manual_bindings(
+                    git, root, expected, remote, &local, &incoming, pathspec, role, login,
+                )?
+            {
+                return Ok(FfResult::Merged);
+            }
+            return Err(error);
+        }
+    };
     if !shortcuts.stale.is_empty() {
         return Ok(FfResult::Stale {
             paths: shortcuts.stale,
@@ -8995,6 +9009,235 @@ fn verify_merge_inputs(
         return Err("merge inputs changed; retry after fetch".into());
     }
     Ok(())
+}
+
+fn binding_repair_hold(error: &str) -> bool {
+    error.contains("no proven clock for") || error.contains("snapshot needs edit-clock repair")
+}
+
+/// Adopt a proved rebind of the checkout's own previously published edit.
+/// Ordinary Git and merge drivers still require fully verified inputs.
+fn adopt_detached_manual_bindings(
+    git: &GitBinary,
+    root: &Path,
+    branch: &str,
+    upstream: &str,
+    local: &str,
+    remote: &str,
+    paths: &[String],
+    role: Role,
+    login: &str,
+) -> Result<bool, String> {
+    if local == remote
+        || !git_bytes(
+            git,
+            root,
+            &[
+                "--no-optional-locks",
+                "status",
+                "--porcelain",
+                "--untracked-files=normal",
+            ],
+            &[],
+        )?
+        .is_empty()
+    {
+        return Ok(false);
+    }
+    let remote_commit = git_bytes(
+        git,
+        root,
+        &[
+            "--no-replace-objects",
+            "show",
+            "-s",
+            "--format=%P%n%s%n%(trailers:key=SDH-Participant,valueonly)",
+            remote,
+        ],
+        &[],
+    )?;
+    let text = std::str::from_utf8(&remote_commit).map_err(|e| e.to_string())?;
+    let mut lines = text.lines();
+    let Some(parent) = lines
+        .next()
+        .filter(|line| !line.is_empty() && !line.contains(' '))
+    else {
+        return Ok(false);
+    };
+    if lines.next() != Some("chore(sdh-sync): sync shared files")
+        || !lines
+            .next()
+            .is_some_and(|writer| ss::logins_equal(writer, login))
+        || lines.any(|line| !line.is_empty())
+        || !git_sync::is_ancestor(git, root, parent, local)?
+        || git_sync::is_ancestor(git, root, remote, local)?
+        || !commits_are_ours(git, root, remote, Some(parent), false, false)?
+    {
+        return Ok(false);
+    }
+    let Some((marker, structure, origin)) = driver_recovered_origin(git, root, &[local, remote])?
+    else {
+        return Ok(false);
+    };
+    let own_branch = if ss::logins_equal(&structure.main.login, login) {
+        Some(structure.main.dev_branch.as_str())
+    } else {
+        structure
+            .participants
+            .iter()
+            .find(|participant| ss::logins_equal(&participant.login, login))
+            .map(|participant| participant.branch.as_str())
+    };
+    if !origin.compact() || !own_branch.is_some_and(|b| same_branch(b, branch)) {
+        return Ok(false);
+    }
+
+    let ours = ls_tree_with_modes(git, root, local, paths)?;
+    let theirs = ls_tree_with_modes(git, root, remote, paths)?;
+    let proofs = recovered_proof_heads(git, root, &structure)?;
+    if !proofs.iter().any(|tip| tip == remote) {
+        return Ok(false);
+    }
+    let mut changed = Vec::new();
+    for path in ours.keys().chain(theirs.keys()).collect::<BTreeSet<_>>() {
+        if ours.get(path) == theirs.get(path) {
+            continue;
+        }
+        if !Path::new(path).starts_with(edit_clocks::CLOCKS_DIR) {
+            return Ok(false);
+        }
+        let Some(old) = shortcuts::read_ledger(git, root, ours.get(path), path)? else {
+            return Ok(false);
+        };
+        let Some(new) = shortcuts::read_ledger(git, root, theirs.get(path), path)? else {
+            return Ok(false);
+        };
+        if old.file != new.file
+            || old.format != new.format
+            || new.format != edit_clocks::COMPACT_FORMAT_VERSION
+            || old.entries.len() != new.entries.len()
+            || edit_clocks::compact_ledger_path(&new.file)? != *path
+            || !ours.contains_key(&new.file)
+            || ours.get(path).map(|node| &node.0) != theirs.get(path).map(|node| &node.0)
+        {
+            return Ok(false);
+        }
+        let mut published_src = stamp_src_marker(parent, &new.file);
+        published_src.insert(1, '2');
+        for (key, entry) in &old.entries {
+            let Some(replacement) = new.get(key) else {
+                return Ok(false);
+            };
+            if entry != replacement
+                && !(entry.src.starts_with("m:")
+                    && replacement.src == published_src
+                    && entry.same_decision(replacement))
+            {
+                return Ok(false);
+            }
+        }
+        changed.push((path, old, new));
+    }
+    if changed.is_empty() {
+        return Ok(false);
+    }
+
+    let published_changes = git_bytes(
+        git,
+        root,
+        &[
+            "--no-replace-objects",
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "--no-renames",
+            "-r",
+            "-z",
+            parent,
+            remote,
+        ],
+        &[],
+    )?;
+    // The verified delivery may not hide incoming changes outside this path
+    // policy: the candidate deliberately keeps every other local path.
+    if split_nul(&published_changes)
+        .iter()
+        .any(|path| !ours.contains_key(path) || !theirs.contains_key(path))
+    {
+        return Ok(false);
+    }
+    let manual_paths = changed
+        .iter()
+        .map(|(_, old, _)| old.file.clone())
+        .collect::<Vec<_>>();
+    let authored =
+        edit_history::unpublished_manual_edits(git, root, local, &proofs, &manual_paths)?;
+    let mut replacements = Vec::new();
+    for (path, old, new) in changed {
+        for (key, entry) in &old.entries {
+            if new.get(key) != Some(entry)
+                && !authored
+                    .get(&old.file)
+                    .is_some_and(|deltas| deltas.iter().any(|delta| delta.get(key) == Some(entry)))
+            {
+                return Ok(false);
+            }
+        }
+        let (mode, sha) = &theirs[path];
+        replacements.push(FileChange {
+            rel_path: PathBuf::from(path),
+            content: Some(FileContent::Blob {
+                sha: sha.clone(),
+                mode: mode.clone(),
+            }),
+        });
+    }
+
+    let scope = plumb_pathspec(Role::Contributor, "", paths.iter().any(|p| p == SPECS_DIR));
+    let prior = proofs
+        .iter()
+        .map(|tip| {
+            if tip == remote {
+                parent.to_owned()
+            } else {
+                tip.clone()
+            }
+        })
+        .collect::<Vec<_>>();
+    verify_recovered_input_with_proofs(
+        git,
+        root,
+        local,
+        &marker,
+        scope.clone(),
+        &structure,
+        &origin,
+        &prior,
+    )?;
+    verify_recovered_input_with_proofs(
+        git,
+        root,
+        remote,
+        &marker,
+        scope.clone(),
+        &structure,
+        &origin,
+        &proofs,
+    )?;
+    let candidate = git_sync::transport::join_local_with_clocks(
+        git,
+        root,
+        local,
+        remote,
+        &sync_merge_msg(role, login, upstream),
+        (SDH_COMMIT_NAME, SDH_COMMIT_EMAIL),
+        &replacements,
+    )?;
+    verify_recovered_input_with_proofs(
+        git, root, &candidate, &marker, scope, &structure, &origin, &proofs,
+    )?;
+    verify_merge_inputs(git, root, branch, local, upstream, remote)?;
+    git_sync::transport::install_current(git, root, branch, local, &candidate)
 }
 
 fn repair_checkout_clocks(
@@ -13265,14 +13508,30 @@ pub fn merge_shared_upstream(
     // close).
     let pathspec = shared_pathspec(role, &login, own_share_specs(db, repo_id));
     let merge_base = git_sync::merge_base(git, &root, &local, &remote)?;
-    let shortcuts = shortcuts::plan(
+    let shortcuts = match shortcuts::plan(
         git,
         &root,
         &local,
         &remote,
         merge_base.as_deref(),
         &pathspec,
-    )?;
+    ) {
+        Ok(plan) => plan,
+        Err(error) => {
+            if binding_repair_hold(&error)
+                && adopt_detached_manual_bindings(
+                    git, &root, &cur, &upstream, &local, &remote, &pathspec, role, &login,
+                )?
+            {
+                settle_checked_merge(db, repo_id, &root)?;
+                return Ok(SharedMergeResult {
+                    outcome: "merged".into(),
+                    files: vec![],
+                });
+            }
+            return Err(error);
+        }
+    };
     if !shortcuts.stale.is_empty() {
         return Err(format!(
             "the remote holds superseded shared content in: {} — it cannot be merged; a sync on a publishing install repairs the remote",
@@ -13322,11 +13581,7 @@ pub fn merge_shared_upstream(
             // not `needs_manual_merge` was persisted. `root` IS the guarded
             // binding, so the clear and the bump apply to the checkout that
             // was actually merged.
-            let st = db.get_shared_state(repo_id).map_err(|e| e.to_string())?;
-            if st.shared_status.as_deref() == Some(SharedStatus::NeedsManualMerge.as_str()) {
-                let _ = db.set_shared_status(repo_id, None);
-            }
-            bump_lifecycle_generation(repo_id, &root);
+            settle_checked_merge(db, repo_id, &root)?;
             SharedMergeResult {
                 outcome: "merged".into(),
                 files: vec![],
@@ -13340,6 +13595,15 @@ pub fn merge_shared_upstream(
             return Err(reason);
         }
     })
+}
+
+fn settle_checked_merge(db: &AppDb, repo_id: i64, root: &Path) -> Result<(), String> {
+    let st = db.get_shared_state(repo_id).map_err(|e| e.to_string())?;
+    if st.shared_status.as_deref() == Some(SharedStatus::NeedsManualMerge.as_str()) {
+        let _ = db.set_shared_status(repo_id, None);
+    }
+    bump_lifecycle_generation(repo_id, root);
+    Ok(())
 }
 
 pub fn list_join_requests(

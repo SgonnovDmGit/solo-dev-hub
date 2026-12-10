@@ -3782,10 +3782,56 @@ fn v7_unpushed_code_and_a_helpers_push_auto_merge_by_id() {
         "master is untouched"
     );
 
-    // The detached commit's planner-canonicalized shared bytes differ from
-    // the driver merge's bytes, so the button merges them in ONCE — then the
-    // remote tip is an ancestor and a second press finds nothing left, and a
-    // repeated sync merges nothing new.
+    // Test the same publication parent with either a foreign path or a
+    // different author time. Neither input can authorize binding adoption.
+    let unchanged_head = g(&fx.main_dir, &["rev-parse", "HEAD"]);
+    let clock_bytes = published_clock.serialize().unwrap().into_bytes();
+    let mut different_time = published_clock.clone();
+    different_time
+        .entries
+        .get_mut(&row_key("T-000010"))
+        .unwrap()
+        .t += 1;
+    let change = |path: &str, bytes| crate::git_sync::FileChange {
+        rel_path: PathBuf::from(path),
+        content: Some(crate::git_sync::FileContent::Bytes(bytes)),
+    };
+    let todo_bytes = remote_todo.into_bytes();
+    for changes in [
+        vec![
+            change("docs/todo.md", todo_bytes.clone()),
+            change(&clock, clock_bytes),
+            change("src.rs", b"foreign source\n".to_vec()),
+        ],
+        vec![
+            change("docs/todo.md", todo_bytes),
+            change(&clock, different_time.serialize().unwrap().into_bytes()),
+        ],
+    ] {
+        let invalid = crate::git_sync::commit_files_onto_rev(
+            &gb(),
+            &fx.main_dir,
+            &old_dev,
+            &changes,
+            "chore(sdh-sync): sync shared files\n\nSDH-Participant: owner",
+            crate::sync::autocommit::SDH_COMMIT_NAME,
+            crate::sync::autocommit::SDH_COMMIT_EMAIL,
+        )
+        .unwrap()
+        .unwrap();
+        g(
+            &fx.main_dir,
+            &["update-ref", "refs/remotes/origin/dev", &invalid, &new_dev],
+        );
+        assert!(merge_shared_upstream(&fx.main_db, &gb(), fx.main_repo).is_err());
+        assert_eq!(g(&fx.main_dir, &["rev-parse", "HEAD"]), unchanged_head);
+        g(
+            &fx.main_dir,
+            &["update-ref", "refs/remotes/origin/dev", &new_dev, &invalid],
+        );
+    }
+
+    // Adopt the proved detached binding once; subsequent sync is a no-op.
     let res = merge_shared_upstream(&fx.main_db, &gb(), fx.main_repo).unwrap_or_else(|error| {
         let local = g(&fx.main_dir, &["rev-parse", "HEAD"]);
         let raw = g(&fx.main_dir, &["show", &format!("{local}:{clock}")]);
@@ -3821,6 +3867,23 @@ fn v7_unpushed_code_and_a_helpers_push_auto_merge_by_id() {
         "{}",
         helper_todo
     );
+    g(&fx.main_dir, &["fetch", "-q", "origin"]);
+    let published_heads = g(
+        &fx.origin,
+        &["for-each-ref", "--format=%(objectname)", "refs/heads"],
+    );
+    for head in published_heads.lines() {
+        assert_eq!(
+            g_may_fail(
+                &fx.main_dir,
+                &["merge-base", "--is-ancestor", &private_tip, head]
+            )
+            .status
+            .code(),
+            Some(1),
+            "private source commit must stay out of every published branch after retry"
+        );
+    }
     w.check_origin();
 }
 

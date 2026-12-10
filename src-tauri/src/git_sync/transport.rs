@@ -221,6 +221,23 @@ pub(crate) fn join_published_tree(
     )
 }
 
+/// Keep the entire private local tree, applying only the caller's verified
+/// journal replacements before recording the published second parent.
+pub(crate) fn join_local_with_clocks(
+    git: &GitBinary,
+    root: &Path,
+    local: &str,
+    published: &str,
+    message: &str,
+    author: (&str, &str),
+    changes: &[super::FileChange],
+) -> Result<String, String> {
+    super::validate_rev(local)?;
+    super::validate_rev(published)?;
+    let tree = super::tree_with_changes(git, root, local, changes)?;
+    commit_merge_tree(git, root, &tree, (local, published), message, author)
+}
+
 fn commit_merge_tree(
     git: &GitBinary,
     root: &Path,
