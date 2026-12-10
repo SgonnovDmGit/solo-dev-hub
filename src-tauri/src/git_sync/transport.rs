@@ -198,6 +198,58 @@ pub(crate) enum Candidate {
     },
 }
 
+/// Prepare a local transport join using the exact, already proved published
+/// tree. Both histories remain reachable in the checkout.
+pub(crate) fn join_published_tree(
+    git: &GitBinary,
+    root: &Path,
+    local: &str,
+    published: &str,
+    message: &str,
+    name: &str,
+    email: &str,
+) -> Result<String, String> {
+    super::validate_rev(local)?;
+    super::validate_rev(published)?;
+    commit_merge_tree(
+        git,
+        root,
+        &format!("{published}^{{tree}}"),
+        (local, published),
+        message,
+        (name, email),
+    )
+}
+
+fn commit_merge_tree(
+    git: &GitBinary,
+    root: &Path,
+    tree: &str,
+    (local, remote): (&str, &str),
+    message: &str,
+    (name, email): (&str, &str),
+) -> Result<String, String> {
+    let commit = run_ok(
+        git,
+        root,
+        &[
+            "-c",
+            &format!("user.name={name}"),
+            "-c",
+            &format!("user.email={email}"),
+            "commit-tree",
+            tree,
+            "-p",
+            local,
+            "-p",
+            remote,
+            "-m",
+            message,
+        ],
+    )?;
+    Ok(stdout_text(&commit))
+}
+
 /// A planned commit is built on an exact tip. Git installs it in
 /// the selected checkout without staging, stashing, or copying user files.
 pub(crate) fn install_planned(
@@ -520,25 +572,8 @@ pub(crate) fn merge_candidate(
             corrected = super::tree_with_changes(git, wt, tree, corrections)?;
             &corrected
         };
-        let commit = run_ok(
-            git,
-            wt,
-            &[
-                "-c",
-                &format!("user.name={name}"),
-                "-c",
-                &format!("user.email={email}"),
-                "commit-tree",
-                tree,
-                "-p",
-                local,
-                "-p",
-                remote,
-                "-m",
-                message,
-            ],
-        )?;
-        Ok(Candidate::Merged(stdout_text(&commit)))
+        commit_merge_tree(git, wt, tree, (local, remote), message, (name, email))
+            .map(Candidate::Merged)
     })();
     if linked.is_none() {
         // Never force removal. If a hook or another process dirtied the scratch

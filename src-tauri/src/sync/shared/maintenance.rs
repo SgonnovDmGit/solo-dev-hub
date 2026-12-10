@@ -763,36 +763,73 @@ fn run(
                 "{branch}: checkout has an operation in progress"
             )));
         }
-        if &head != target {
+        let forward = &head == target
+            || git_sync::is_ancestor(git, root, &head, target).map_err(checkout)?;
+        let published_parent = if !forward && origin.compact() {
+            published_transport_parent(git, root, &head, std::slice::from_ref(target))
+                .map_err(proof)?
+        } else {
+            None
+        };
+        let checkout_tip = if &head == target || published_parent.as_ref() == Some(target) {
+            head
+        } else {
             if let Some(reason) = independent_hold {
                 // Do not adopt a partially proved target just to import a
                 // different path. The existing checkout may still be usable.
                 return Err(proof(reason));
             }
-            let forward = git_sync::is_ancestor(git, root, &head, target).map_err(checkout)?;
-            let old_tree = cfg!(windows)
-                && origin.compact()
-                && !compact_at(git, root, &head).map_err(checkout)?;
+            let old_tree = origin.compact() && !compact_at(git, root, &head).map_err(checkout)?;
+            let install = if forward {
+                target.clone()
+            } else if published_parent.is_some()
+                && git_bytes(
+                    git,
+                    root,
+                    &["--no-optional-locks", "status", "--porcelain", "--untracked-files=no"],
+                    &[],
+                )
+                .map_err(checkout)?
+                .is_empty()
+            {
+                // This join contains no tree changes of its own: its
+                // exact second-parent tree was published and is an ancestor
+                // of today's proved target. Preserve its local first-parent
+                // history while adopting the new publication's tree.
+                let message = format!("{TRANSPORT_MERGE_SUBJECT}\n\nSDH-Participant: {login}");
+                let join = git_sync::transport::join_published_tree(
+                    git, root, &head, target, &message, SDH_COMMIT_NAME, SDH_COMMIT_EMAIL,
+                )
+                .map_err(checkout)?;
+                if pin_enrolled(git, root, &structure).map_err(network)? != pinned {
+                    return Err(network("enrolled refs moved during chronology adoption".into()));
+                }
+                join
+            } else {
+                return Err(checkout(format!(
+                    "{branch}: checkout cannot fast-forward without disturbing local work"
+                )));
+            };
             require_current_v2_pins(&pinned)?;
-            let installed = forward
-                && if old_tree {
-                    git_sync::transport::install_current_old_tree(git, root, &branch, &head, target)
-                        .map_err(checkout)?
-                } else {
-                    git_sync::transport::install_current(git, root, &branch, &head, target)
-                        .map_err(checkout)?
-                };
+            let installed = if cfg!(windows) && old_tree {
+                git_sync::transport::install_current_old_tree(git, root, &branch, &head, &install)
+                    .map_err(checkout)?
+            } else {
+                git_sync::transport::install_current(git, root, &branch, &head, &install)
+                    .map_err(checkout)?
+            };
             if !installed {
                 return Err(checkout(format!(
                     "{branch}: checkout cannot fast-forward without disturbing local work"
                 )));
             }
-        }
+            install
+        };
         let binding = format!("{} {dev}", structure.main.login);
         // Pending local document edits do not substitute for the Git snapshot.
         // A changed protocol marker is different: don't display a verified
         // checkout while its dispatch metadata disagrees with the committed one.
-        verify_clean_import_inputs(git, root, target, &[]).map_err(proof)?;
+        verify_clean_import_inputs(git, root, &checkout_tip, &[]).map_err(proof)?;
         if git_sync::config_get(git, root, DRIVER_AUTHORITY_KEY)
             .map_err(checkout)?
             .as_deref()
@@ -802,7 +839,7 @@ fn run(
         }
         register_merge_driver(git, root).map_err(checkout)?;
         require_current_v2_pins(&pinned)?;
-        import_incoming_verified(db, git, id, root, Some(target)).map_err(proof)?;
+        import_incoming_verified(db, git, id, root, Some(&checkout_tip)).map_err(proof)?;
         if let Some(reason) = independent_hold {
             return Err(proof(reason));
         }
@@ -812,7 +849,7 @@ fn run(
         Ok(VerifiedInput {
             login: login.to_owned(),
             branch,
-            head: target.clone(),
+            head: checkout_tip,
             pinned,
             share_specs: pass.share_specs,
             imported: ss::read_shared_import(db, id).blobs,

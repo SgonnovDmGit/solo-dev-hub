@@ -1293,6 +1293,7 @@ pub(super) fn recovery_changes(
         now,
         activation,
         allow_seed_suppression,
+        None,
     )?
     .require_complete()
 }
@@ -1365,6 +1366,8 @@ impl HistoryPlan {
     }
 }
 
+type OwnerPrimaries<'a> = dyn Fn() -> Result<Option<&'a super::ParkedJoin>, String> + 'a;
+
 pub(super) fn published_recovery_plan(
     git: &GitBinary,
     root: &Path,
@@ -1376,6 +1379,7 @@ pub(super) fn published_recovery_plan(
     now: i64,
     activation: Option<&ActivationOrigin>,
     allow_seed_suppression: bool,
+    local_writer: Option<&OwnerPrimaries<'_>>,
 ) -> Result<HistoryPlan, String> {
     recovery_plan(
         git,
@@ -1390,6 +1394,7 @@ pub(super) fn published_recovery_plan(
         allow_seed_suppression,
         true,
         false,
+        local_writer,
     )
 }
 
@@ -1418,6 +1423,7 @@ pub(super) fn verify_snapshot(
             origin.transition.is_some() || origin.independent(),
             false,
             false,
+            None,
         )?
         .require_complete()
     };
@@ -1466,6 +1472,7 @@ pub(super) fn compact_changes(
         true,
         true,
         true,
+        None,
     )?
     .require_complete()
 }
@@ -1483,6 +1490,7 @@ fn recovery_plan(
     allow_seed_suppression: bool,
     write_objects: bool,
     compact_output: bool,
+    local_writer: Option<&OwnerPrimaries<'_>>,
 ) -> Result<HistoryPlan, String> {
     // Read-only validation must not evict progress on the published union.
     let cache = replay_cache(
@@ -1947,15 +1955,89 @@ fn recovery_plan(
                     .h = hash;
             }
         }
-        let paired = if let Some(contents) = contents {
-            let alternatives = candidates
-                .iter()
-                .map(|oid| Ok(Cow::Borrowed(contents[*oid].as_slice())));
-            evidence.project_recovered(path, current, alternatives, &union, now)?
-        } else {
-            let alternatives = candidates.iter().map(|oid| load(oid));
-            evidence.project_recovered(path, current, alternatives, &union, now)?
+        let project_union = |union: &ClockLedger| {
+            if let Some(contents) = contents {
+                let alternatives = candidates
+                    .iter()
+                    .map(|oid| Ok(Cow::Borrowed(contents[*oid].as_slice())));
+                evidence.project_recovered(path, current, alternatives, union, now)
+            } else {
+                let alternatives = candidates.iter().map(|oid| load(oid));
+                evidence.project_recovered(path, current, alternatives, union, now)
+            }
         };
+        let mut paired = project_union(&union)?;
+        // Old detached deliveries could retain a writer binding to a private
+        // parent. A unanimous published value with a newer matching claim
+        // must survive until its introduction can be proved. The claim itself
+        // cannot supply that proof or authorize a new clock.
+        if cutover
+            && activation.is_some_and(|origin| !origin.independent())
+            && oids.iter().all(|oid| *oid == oids[0])
+            && paired.as_deref() != current
+        {
+            let conflicts = committed_edit_delta(path, paired.as_deref(), current, (b"", b""), 0)?;
+            let published = trees
+                .iter()
+                .map(|tree| read_pair(tree, path, false))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut witnessed = BTreeMap::new();
+            let mut restored = false;
+            for (field, value) in &conflicts.entries {
+                let Some(claim) = published[0].as_ref().and_then(|ledger| ledger.get(field)) else {
+                    continue;
+                };
+                if claim.src.starts_with("w:")
+                    && claim.h == value.h
+                    && claim.del == value.del
+                    && seeds.get(field) != Some(claim)
+                    && union
+                        .get(field)
+                        .is_none_or(|old| pick_winner(old, claim) == claim)
+                    && published.iter().all(|ledger| {
+                        ledger.as_ref().and_then(|ledger| ledger.get(field)) == Some(claim)
+                    })
+                {
+                    let mut proved = false;
+                    for candidate in local_writer
+                        .map(|witness| witness())
+                        .transpose()?
+                        .flatten()
+                        .into_iter()
+                        .flat_map(|parked| &parked.primaries)
+                    {
+                        if !candidate.paths.iter().any(|changed| changed == path)
+                            || super::stamp_src_marker(&candidate.parent, path) != claim.src
+                        {
+                            continue;
+                        }
+                        let entries = match witnessed.entry(&candidate.tip) {
+                            std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+                            std::collections::btree_map::Entry::Vacant(slot) => {
+                                if super::protocol_blob(git, root, &candidate.parent)? != key.marker
+                                {
+                                    continue;
+                                }
+                                slot.insert(candidate.introductions(git, root, path, &claim.src)?)
+                            }
+                        };
+                        if entries.get(field) == Some(claim) {
+                            proved = true;
+                            restored |= union.stamp(field, claim.clone());
+                            break;
+                        }
+                    }
+                    if !proved {
+                        return Err(format!(
+                            "{path}: missing writer introduction for agreed field {field}"
+                        ));
+                    }
+                }
+            }
+            if restored {
+                paired = project_union(&union)?;
+            }
+        }
         if let Some(bytes) = paired
             .as_deref()
             .filter(|_| (checkpoint.is_some() || cutover) && kind_for_path(path).is_some())
@@ -3048,6 +3130,7 @@ mod tests {
                 true,
                 false,
                 false,
+                None,
             )
             .unwrap()
             .require_complete()
@@ -3138,9 +3221,150 @@ mod tests {
             Some(marker.as_str())
         );
 
+        // A pre-fix detached v1 publication could copy an unpublished parent
+        // binding to both branches. A cutover must leave those refs intact.
+        let edited = content.replace(
+            &new_row,
+            &new_row.replace("T-000415 | ", "T-000415 | updated "),
+        );
+        let parked_parent = crate::git_sync::transport::join_published_tree(
+            &git,
+            root,
+            &stale,
+            &activated,
+            &format!(
+                "{}\n\nSDH-Participant: owner",
+                shared::TRANSPORT_MERGE_SUBJECT
+            ),
+            shared::SDH_COMMIT_NAME,
+            shared::SDH_COMMIT_EMAIL,
+        )
+        .unwrap();
+        let old_binding = shared::stamp_src_marker(&parked_parent, path);
+        let mut detached_clock = shared::committed_ledger(&git, root, &activated, path, false)
+            .unwrap()
+            .unwrap();
+        let delta = committed_edit_delta(
+            path,
+            Some(content.as_bytes()),
+            Some(edited.as_bytes()),
+            (b"", b""),
+            0,
+        )
+        .unwrap();
+        assert!(!delta.entries.is_empty());
+        for (field, mut entry) in delta.entries {
+            entry.t = 550;
+            entry.src.clone_from(&old_binding);
+            detached_clock.stamp(&field, entry);
+        }
+        let detached_changes = [
+            FileChange {
+                rel_path: path.into(),
+                content: Some(FileContent::Bytes(edited.into_bytes())),
+            },
+            FileChange {
+                rel_path: clock.as_str().into(),
+                content: Some(FileContent::Bytes(
+                    detached_clock.serialize().unwrap().into_bytes(),
+                )),
+            },
+        ];
+        let detached = [&activated, &delivered].map(|parent| {
+            service_commit(
+                parent,
+                &detached_changes,
+                "chore(sdh-sync): sync shared files",
+            )
+        });
+        let origin = ActivationOrigin::find(&git, root, &activated, &marker, "Owner").unwrap();
+        let cutover = |writer| {
+            published_recovery_plan(
+                &git,
+                root,
+                &detached[0],
+                detached.iter().cloned().collect(),
+                vec![path.into(), crate::sync::edit_clocks::CLOCKS_DIR.into()],
+                BTreeSet::from(["owner".into(), "helper".into()]),
+                true,
+                600,
+                Some(&origin),
+                true,
+                writer,
+            )
+            .unwrap()
+        };
+        let held = cutover(None);
+        assert!(
+            held.holds
+                .iter()
+                .any(|message| message.contains("missing writer introduction")),
+            "{:?}",
+            held.holds
+        );
+        assert!(held
+            .changes
+            .iter()
+            .all(|change| change.rel_path != Path::new(path)));
+        let primary = service_commit(
+            &parked_parent,
+            &detached_changes,
+            "chore(sdh-sync): sync shared files",
+        );
+        let shared::LocalCommits::IncludesParkedJoin(parked) = shared::classify_local_commits(
+            &git,
+            root,
+            &primary,
+            Some(&detached[0]),
+            true,
+            true,
+            true,
+        )
+        .unwrap() else {
+            panic!("expected checked owner parked history")
+        };
+        let witness = || Ok(Some(&parked));
+        let restored = cutover(Some(&witness));
+        assert!(restored.holds.is_empty(), "{:?}", restored.holds);
+        assert!(restored
+            .changes
+            .iter()
+            .all(|change| change.rel_path != Path::new(path)));
+
         // Begin active v2 with a stale canonical document. Exercise actual
         // checked repair publication (the same path ordinary owner sync calls).
         protocol.chronology = shared::RECOVERED_CHRONOLOGY_VERSION;
+        let mut checkpoint_changes = restored.changes;
+        checkpoint_changes.push(marker_change(&protocol));
+        let checkpoint = service_commit(
+            &detached[0],
+            &checkpoint_changes,
+            shared::HISTORY_REPAIR_SUBJECT,
+        );
+        assert!(!git_sync::is_ancestor(&git, root, &primary, &checkpoint).unwrap());
+        let recovered = ActivationOrigin::find(
+            &git,
+            root,
+            &checkpoint,
+            &shared::protocol_blob(&git, root, &checkpoint)
+                .unwrap()
+                .unwrap(),
+            "owner",
+        )
+        .unwrap();
+        let compact = compact_changes(
+            &git,
+            root,
+            &checkpoint,
+            BTreeSet::from([checkpoint.clone()]),
+            vec![path.into(), crate::sync::edit_clocks::CLOCKS_DIR.into()],
+            BTreeSet::from(["owner".into(), "helper".into()]),
+            Some(&recovered),
+        )
+        .unwrap();
+        assert!(compact
+            .iter()
+            .all(|change| change.rel_path != Path::new(path)));
         let transitioned = service_commit(
             &activated,
             &[
@@ -3265,6 +3489,7 @@ mod tests {
                     false,
                     false,
                     false,
+                    None,
                 )
                 .unwrap()
                 .require_complete()

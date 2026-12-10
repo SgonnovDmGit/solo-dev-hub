@@ -2205,10 +2205,32 @@ fn check_parked_todo_transport(dirty_private: bool) {
             "publishing fresh SDH edit {local_edit} leaked parked ancestor {parked} at {published}"
         );
         assert_eq!(fx.remote_rev("dev^").unwrap(), repaired["refs/heads/dev"]);
-        assert_eq!(
-            fx.remote_file("dev", &clock).unwrap(),
-            g(owner, &["show", &format!("{local_edit}:{clock}")])
-        );
+        let local_ledger = ClockLedger::parse_at(
+            g(owner, &["show", &format!("{local_edit}:{clock}")]).as_bytes(),
+            &clock,
+        )
+        .unwrap();
+        let published_ledger =
+            ClockLedger::parse_at(fx.remote_file("dev", &clock).unwrap().as_bytes(), &clock).unwrap();
+        assert_eq!(local_ledger.entries.len(), published_ledger.entries.len());
+        let parent_source = |parent: &str| {
+            let hash = crate::sync::edit_clocks::value_hash(format!("{parent}:{REL}").as_bytes());
+            format!("w:{}", &hash[..16])
+        };
+        let local_source = parent_source(&local_join);
+        let published_source = parent_source(&repaired["refs/heads/dev"]);
+        let mut rebound = false;
+        for (key, local) in &local_ledger.entries {
+            let published = published_ledger.get(key).unwrap();
+            assert_eq!((&published.h, published.t, published.del), (&local.h, local.t, local.del));
+            if local.src == local_source {
+                assert_eq!(published.src, published_source, "{key}");
+                rebound = true;
+            } else {
+                assert_eq!(published.src, local.src, "{key}");
+            }
+        }
+        assert!(rebound, "the owner edit must bind to its published parent");
         let live = w.origin_refs();
         w.sync_owner();
         assert_eq!(w.origin_refs(), live);
@@ -2226,6 +2248,7 @@ fn check_parked_todo_transport(dirty_private: bool) {
         g(&fx.origin, &["rev-parse", &format!("{branch}:{REL}")])
     });
     let winning_todo = remote_todo();
+    let before_upgrade = g(owner, &["rev-parse", "HEAD"]);
     g(writer, &["pull", "-q", "--ff-only", "origin", "helper-dev"]);
     write(writer, version, "{\"app_version\":\"1.25.3\"}\n");
     g(writer, &["add", "-f", version]);
@@ -2240,8 +2263,19 @@ fn check_parked_todo_transport(dirty_private: bool) {
     for _ in 0..4 {
         fixture_maintain_at_version(&fx.main_db, &git, fx.main_repo, "1.25.3");
         fixture_maintain_at_version(&fx.helper_db, &git, fx.helper_repo, "1.25.3");
+        let owner = maintenance_status(&fx.main_db, fx.main_repo);
+        let owner_ready = if dirty_private {
+            owner.phase == "checkout"
+                && owner
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("without disturbing local work"))
+        } else {
+            owner.state == "verified"
+        };
         if chronology() == COMPACT_CHRONOLOGY_VERSION
             && maintenance_status(&fx.helper_db, fx.helper_repo).state == "verified"
+            && owner_ready
         {
             break;
         }
@@ -2277,6 +2311,14 @@ fn check_parked_todo_transport(dirty_private: bool) {
     assert_eq!(w.origin_refs(), settled_upgrade);
     assert_eq!(remote_todo(), winning_todo);
     if let Some(private) = private {
+        assert_eq!(owner_status.phase, "checkout", "{owner_status:?}");
+        assert!(
+            owner_status
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("without disturbing local work")),
+            "{owner_status:?}",
+        );
         assert_eq!(g(owner, &["rev-parse", "HEAD"]), private);
         assert_eq!(g(owner, &["show", ":private.rs"]), "staged local WIP");
         assert_eq!(
@@ -2284,11 +2326,144 @@ fn check_parked_todo_transport(dirty_private: bool) {
             "unstaged local WIP\n",
         );
     } else {
+        check_compact_transport_adoption(&w, &before_upgrade);
         assert_eq!(
             g(owner, &["rev-parse", &format!("HEAD:{REL}")]),
             winning_todo[0],
         );
+        assert_eq!(remote_todo(), winning_todo);
     }
+}
+
+fn check_compact_transport_adoption(w: &World, before_upgrade: &str) {
+    use crate::git_sync::{commit_files_onto_rev, push_refs_checked, FileChange, FileContent, PushOutcome};
+    use crate::sync::edit_clocks::PROTOCOL_PATH;
+
+    let fx = &w.fx;
+    let owner = &fx.main_dir;
+    let git = gb();
+    let at = |rev: &str| g(owner, &["rev-parse", rev]);
+    let verify = || {
+        fixture_maintain_at_version(&fx.main_db, &git, fx.main_repo, "1.25.3");
+        let status = maintenance_status(&fx.main_db, fx.main_repo);
+        assert_eq!(status.state, "verified", "{status:?}");
+    };
+    let status = maintenance_status(&fx.main_db, fx.main_repo);
+    assert_eq!(status.state, "verified", "{status:?}");
+    let adopted = at("HEAD");
+    let published = fx.remote_rev("dev").unwrap();
+    assert_eq!(at("HEAD^1"), before_upgrade);
+    assert_eq!(at("HEAD^2"), published);
+    assert_eq!(at("HEAD^{tree}"), at("origin/dev^{tree}"));
+    assert_eq!(at(&format!("HEAD:{PROTOCOL_PATH}")), at(&format!("origin/dev:{PROTOCOL_PATH}")));
+
+    // Invalidate the cached proof at the same checkout binding.
+    rebind_local_path(&fx.main_db, fx.main_repo, owner.to_str()).unwrap();
+    verify();
+    assert_eq!(at("HEAD"), adopted, "no redundant join for the same tip");
+
+    // Model the next normal Git publication by the owner from a clean
+    // checkout. The parked ancestry must stay on this installation.
+    let next = commit_files_onto_rev(
+        &git,
+        owner,
+        &published,
+        &[FileChange {
+            rel_path: "README.md".into(),
+            content: Some(FileContent::Bytes(b"ordinary published change\n".to_vec())),
+        }],
+        "ordinary published change",
+        "Owner",
+        "owner@example.invalid",
+    )
+    .unwrap()
+    .unwrap();
+    let pushed = push_refs_checked(&git, owner, "origin", &[(&next, "dev", Some(&published))])
+        .unwrap();
+    assert_eq!(pushed, [("dev".into(), PushOutcome::Pushed)]);
+    verify();
+    assert_eq!(at("HEAD^1"), adopted);
+    assert_eq!(at("HEAD^2"), next);
+    assert_eq!(at("HEAD^{tree}"), at("origin/dev^{tree}"));
+    assert_eq!(fx.remote_rev("dev").as_deref(), Some(next.as_str()));
+    let updated = at("HEAD");
+    verify();
+    assert_eq!(at("HEAD"), updated);
+    assert_eq!(fx.remote_rev("dev").as_deref(), Some(next.as_str()));
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn compact_maintenance_keeps_a_clean_parked_checkout_current() {
+    use crate::git_sync::{commit_files_onto_rev, FileChange, FileContent};
+    use crate::sync::autocommit::{SDH_COMMIT_EMAIL, SDH_COMMIT_NAME};
+    use crate::sync::edit_clocks::{
+        parse_protocol, COMPACT_CHRONOLOGY_VERSION, PROTOCOL_PATH, RECOVERED_CHRONOLOGY_VERSION,
+    };
+
+    let w = World::new();
+    let fx = &w.fx;
+    let git = gb();
+    let owner = &fx.main_dir;
+    let rel = "docs/todo.md";
+    write(owner, rel, &task_line("T-000001", "Published baseline", "open"));
+    write(owner, ".gitignore", "");
+    g(owner, &["add", "-f", rel, ".gitignore"]);
+    g(owner, &["commit", "-qm", "write published baseline"]);
+    g(owner, &["push", "-q", "origin", "dev"]);
+    configure_shared_mode(&fx.main_db, &git, fx.main_repo, true, false).unwrap();
+    let maintain = |version| fixture_maintain_at_version(&fx.main_db, &git, fx.main_repo, version);
+    maintain("1.25.2");
+    maintain("1.25.2");
+    let protocol = fx.remote_file("dev", PROTOCOL_PATH).unwrap();
+    assert_eq!(
+        parse_protocol(protocol.as_bytes()).unwrap().chronology,
+        RECOVERED_CHRONOLOGY_VERSION,
+    );
+    let baseline = fx.remote_rev("dev").unwrap();
+    assert_eq!(g(owner, &["rev-parse", "HEAD"]), baseline);
+    let expected_todo = g(owner, &["rev-parse", &format!("HEAD:{rel}")]);
+    let parked = commit_files_onto_rev(
+        &git,
+        owner,
+        &baseline,
+        &[FileChange {
+            rel_path: rel.into(),
+            content: Some(FileContent::Bytes(b"Unpublished transport copy\n".to_vec())),
+        }],
+        "chore(sdh-sync): sync shared files\n\nSDH-Participant: owner",
+        SDH_COMMIT_NAME,
+        SDH_COMMIT_EMAIL,
+    )
+    .unwrap()
+    .unwrap();
+    let before_upgrade = crate::git_sync::transport::join_published_tree(
+        &git,
+        owner,
+        &parked,
+        &baseline,
+        "chore(sdh-sync): merge transport histories\n\nSDH-Participant: owner",
+        SDH_COMMIT_NAME,
+        SDH_COMMIT_EMAIL,
+    )
+    .unwrap();
+    g(owner, &["merge", "-q", "--ff-only", &before_upgrade]);
+    assert!(g(owner, &["status", "--porcelain"]).is_empty());
+    for _ in 0..4 {
+        maintain("1.25.3");
+        let marker = fx.remote_file("dev", PROTOCOL_PATH).unwrap();
+        if parse_protocol(marker.as_bytes()).unwrap().chronology == COMPACT_CHRONOLOGY_VERSION
+            && maintenance_status(&fx.main_db, fx.main_repo).state == "verified"
+        {
+            break;
+        }
+    }
+    check_compact_transport_adoption(&w, &before_upgrade);
+    assert!(!g_may_fail(&fx.origin, &["cat-file", "-e", &parked]).status.success());
+    assert_eq!(
+        g(owner, &["rev-parse", &format!("HEAD:{rel}")]),
+        expected_todo,
+    );
 }
 
 #[test]

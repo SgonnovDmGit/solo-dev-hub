@@ -1248,6 +1248,8 @@ fn rebind_parked_primaries(
     root: &Path,
     remote: &str,
     marker: &str,
+    recovered: bool,
+    login: &str,
     parked: &ParkedJoin,
     proof_heads: &[String],
     changes: &mut [FileChange],
@@ -1291,6 +1293,7 @@ fn rebind_parked_primaries(
     let mut verified_parents = HashMap::new();
     let read = |rev: &str, path: &str| git_sync::show_file(git, root, rev, path);
     let clock_prefix = format!("{CLOCKS_DIR}/");
+    let writer_prefix = if recovered { "w2:" } else { "w:" };
     for i in 0..changes.len() {
         let Some(clock) = changes[i].rel_path.to_str() else {
             continue;
@@ -1310,8 +1313,8 @@ fn rebind_parked_primaries(
         if let Some(existing) = &existing {
             for (key, entry) in &mut planned.entries {
                 if let Some(old) = existing.get(key).filter(|old| {
-                    old.src.starts_with("w2:")
-                        && entry.src.starts_with("w2:")
+                    old.src.starts_with(writer_prefix)
+                        && entry.src.starts_with(writer_prefix)
                         && (old.t, &old.h, old.del) == (entry.t, &entry.h, entry.del)
                 }) {
                     entry.clone_from(old);
@@ -1322,7 +1325,10 @@ fn rebind_parked_primaries(
             .iter()
             .find(|change| change.rel_path == Path::new(&path));
         if let Some(doc) = doc.filter(|_| {
-            planned.entries.values().any(|e| e.src.starts_with("w2:"))
+            planned
+                .entries
+                .values()
+                .any(|e| e.src.starts_with(writer_prefix))
                 && parked.primaries.iter().any(|p| p.paths.contains(&path))
         }) {
             let content = match &doc.content {
@@ -1342,7 +1348,9 @@ fn rebind_parked_primaries(
             let delivery = delta(read(remote, &path)?, content.as_deref())?;
             let binding = |rev: &str| {
                 let mut src = stamp_src_marker(rev, &path);
-                src.insert(1, '2');
+                if recovered {
+                    src.insert(1, '2');
+                }
                 src
             };
             let to_parent = binding(remote);
@@ -1354,7 +1362,8 @@ fn rebind_parked_primaries(
             // Both deltas must prove the exact same value. A transport
             // delta carrying a stamp from an ancestor cannot mint evidence.
             for candidate in parked.primaries.iter().rev().filter(|candidate| {
-                candidate.paths.contains(&path)
+                ss::logins_equal(&candidate.participant, login)
+                    && candidate.paths.contains(&path)
                     && pending
                         .as_ref()
                         .is_none_or(|ids| ids.contains(&candidate.tip))
@@ -1383,16 +1392,9 @@ fn rebind_parked_primaries(
                 if !verified {
                     continue;
                 }
-                let source = committed_ledger(git, root, &candidate.tip, &path, false)?;
-                let previous = committed_ledger(git, root, parent, &path, false)?;
-                let actual = read(&candidate.tip, &path)?;
-                let primary = delta(read(parent, &path)?, actual.as_deref())?;
+                let introduced = candidate.introductions(git, root, &path, &from_parent)?;
                 for (key, entry) in &mut planned.entries {
-                    if eligible(key, entry)
-                        && source.as_ref().and_then(|l| l.get(key)) == Some(entry)
-                        && previous.as_ref().and_then(|l| l.get(key)) != Some(entry)
-                        && binds(&primary, key, entry)
-                    {
+                    if eligible(key, entry) && introduced.get(key) == Some(entry) {
                         entry.src.clone_from(&to_parent);
                     }
                 }
@@ -5337,7 +5339,45 @@ struct ParkedJoin {
 struct PrimaryCandidate {
     tip: String,
     parent: String,
+    participant: String,
     paths: Vec<String>,
+}
+
+impl PrimaryCandidate {
+    fn introductions(
+        &self,
+        git: &GitBinary,
+        root: &Path,
+        path: &str,
+        binding: &str,
+    ) -> Result<edit_clocks::ClockLedger, String> {
+        let before = git_sync::show_file(git, root, &self.parent, path)?;
+        let after = git_sync::show_file(git, root, &self.tip, path)?;
+        let mut delta = crate::sync::clock_stamp::committed_edit_delta(
+            path,
+            before.as_deref(),
+            after.as_deref(),
+            (b"", b""),
+            0,
+        )?;
+        let source = committed_ledger(git, root, &self.tip, path, false)?;
+        let previous = committed_ledger(git, root, &self.parent, path, false)?;
+        delta.entries.retain(|field, value| {
+            let Some(entry) = source.as_ref().and_then(|ledger| ledger.get(field)) else {
+                return false;
+            };
+            if entry.src != binding
+                || value.h != entry.h
+                || value.del != entry.del
+                || previous.as_ref().and_then(|ledger| ledger.get(field)) == Some(entry)
+            {
+                return false;
+            }
+            value.clone_from(entry);
+            true
+        });
+        Ok(delta)
+    }
 }
 
 fn same_commit_tree(git: &GitBinary, root: &Path, a: &str, b: &str) -> Result<bool, String> {
@@ -5414,8 +5454,9 @@ fn classify_local_commits(
             lines.next().unwrap_or(""),
             lines.next().unwrap_or(""),
         );
-        let has_trailer = lines.any(|l| l.starts_with("SDH-Participant:"));
-        if name != SDH_COMMIT_NAME || email != SDH_COMMIT_EMAIL || !has_trailer {
+        let mut participants = lines.filter_map(|l| l.strip_prefix("SDH-Participant:"));
+        let participant = participants.next().map(str::trim);
+        if name != SDH_COMMIT_NAME || email != SDH_COMMIT_EMAIL || participant.is_none() {
             return Ok(LocalCommits::Foreign);
         }
         let parents = parents.split_whitespace().collect::<Vec<_>>();
@@ -5502,6 +5543,10 @@ fn classify_local_commits(
                 parked.primaries.push(PrimaryCandidate {
                     tip: commit.into(),
                     parent: baseline.into(),
+                    participant: participant
+                        .filter(|_| participants.next().is_none())
+                        .unwrap_or("")
+                        .into(),
                     paths,
                 });
             }
@@ -6990,6 +7035,7 @@ fn repair_published_history(
             now,
             Some(&origin),
             false,
+            None,
         )?;
         blockers.is_empty()
             && (compact_ready
@@ -7016,6 +7062,33 @@ fn repair_published_history(
     } else {
         None
     };
+    // A pre-fix detached v1 delivery can have matching bytes and clocks on
+    // every recipient but retain the unpublished owner's parent binding.
+    // Only the canonical owner's own checked-out branch may witness it.
+    let candidates = std::cell::LazyCell::new(|| -> Result<Option<ParkedJoin>, String> {
+        if !upgrade
+            || !ss::logins_equal(&pass.login, &trusted.main.login)
+            || !current_branch(git, root)?.is_some_and(|branch| same_branch(&branch, dev_branch))
+        {
+            return Ok(None);
+        }
+        let head = git_sync::rev_parse(git, root, &format!("refs/heads/{dev_branch}"))?
+            .ok_or("missing local owner branch")?;
+        if head == dev {
+            Ok(None)
+        } else {
+            match classify_local_commits(git, root, &head, Some(&dev), true, true, true)? {
+                LocalCommits::IncludesParkedJoin(mut parked) => {
+                    parked.primaries.retain(|candidate| {
+                        ss::logins_equal(&candidate.participant, &trusted.main.login)
+                    });
+                    Ok(Some(parked))
+                }
+                _ => Ok(None),
+            }
+        }
+    });
+    let local_writer = || candidates.as_ref().map(Option::as_ref).map_err(Clone::clone);
     let mut holds = BTreeSet::new();
     for (branch, tip) in &pinned {
         let branch_marker = protocol_blob(git, root, tip)?;
@@ -7038,6 +7111,7 @@ fn repair_published_history(
             now,
             Some(&origin),
             v2 || upgrade,
+            Some(&local_writer),
         )?;
         let blocked = !planned.holds.is_empty();
         holds.extend(planned.holds);
@@ -10471,7 +10545,9 @@ fn push_recipients(
                     migrate_clocks,
                     &mut clock_diags,
                     match &history {
-                        LocalCommits::IncludesParkedJoin(parked) => Some(parked),
+                        LocalCommits::IncludesParkedJoin(parked) => {
+                            pass.structure.as_ref().map(|structure| (parked, structure))
+                        }
                         _ => None,
                     },
                 ) {
@@ -10793,7 +10869,7 @@ fn shared_commit_on_tip_with_layout(
     held_skills: &Option<BTreeSet<String>>,
     migrate_clocks: bool,
     clock_diags: &mut Vec<String>,
-    parked: Option<&ParkedJoin>,
+    parked: Option<(&ParkedJoin, &ProjectStructure)>,
 ) -> Result<Option<String>, String> {
     let l = ls_tree_with_modes(git, root, local, pathspec)?;
     let r = ls_tree(git, root, remote, pathspec)?;
@@ -10834,10 +10910,30 @@ fn shared_commit_on_tip_with_layout(
     } else {
         None
     };
-    let proofs = if let (Some(parked), Some((marker, structure, _))) = (parked, &origin) {
-        let proofs = recovered_proof_heads(git, root, structure)?;
-        rebind_parked_primaries(git, root, remote, marker, parked, &proofs, &mut changes)?;
-        proofs
+    let proofs = if let Some((parked, enrolled)) = parked {
+        let epoch = match &origin {
+            Some((marker, structure, _)) => Some((marker.clone(), structure, true)),
+            None => protocol_at(git, root, remote)?
+                .filter(|(_, protocol)| protocol.chronology == edit_clocks::CHRONOLOGY_VERSION)
+                .map(|(marker, _)| (marker, enrolled, false)),
+        };
+        if let Some((marker, structure, recovered)) = epoch {
+            let proofs = recovered_proof_heads(git, root, structure)?;
+            rebind_parked_primaries(
+                git,
+                root,
+                remote,
+                &marker,
+                recovered,
+                login,
+                parked,
+                &proofs,
+                &mut changes,
+            )?;
+            proofs
+        } else {
+            Vec::new()
+        }
     } else {
         Vec::new()
     };
@@ -15899,7 +15995,7 @@ mod tests {
                 &None,
                 true,
                 &mut vec![],
-                Some(&parked),
+                Some((&parked, pass.structure.as_ref().unwrap())),
             )
             .unwrap_or_else(|error| panic!("{stage}: {error}"))
         };
