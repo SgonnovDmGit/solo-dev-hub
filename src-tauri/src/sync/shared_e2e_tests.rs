@@ -3043,11 +3043,14 @@ impl World {
                 + &task_line("T-000003", "third task", "open")),
         );
         if self.fx.remote_file("dev", ".sdh/protocol.json").is_some() {
-            assert!(
-                crate::sync::tasks::sync_tasks_for_repo(&self.fx.main_db, self.fx.main_repo)
-                    .unwrap_err()
-                    .contains("docs/todo.md")
-            );
+            // Opening the tab reads the committed, verified snapshot while
+            // the two new rows are still local edits awaiting publication.
+            let report = crate::sync::tasks::sync_tasks_for_repo(&self.fx.main_db, self.fx.main_repo)
+                .unwrap();
+            assert_eq!(report.imported, 0);
+            for id in ["T-000002", "T-000003"] {
+                assert!(task_db_description(&self.fx.main_db, self.fx.main_repo, id).is_none());
+            }
         } else {
             self.open_owner();
         }

@@ -238,6 +238,12 @@ pub(super) fn sync_tasks_from_verified_contents(
     if let (Some(todo), Some((ledger, _))) = (todo, clocks) {
         apply_committed_todo_deletions(db, repo_id, todo, ledger, None)?;
     }
+    // A verified full import establishes the baseline even though it preserves
+    // local rows without a proved deletion. Later imports can emit activity.
+    if clocks.is_some() {
+        db.mark_tasks_migrated(repo_id, &chrono::Utc::now().to_rfc3339())
+            .map_err(|e| e.to_string())?;
+    }
     Ok(report)
 }
 

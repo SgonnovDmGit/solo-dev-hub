@@ -13,6 +13,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 - Enrolled contributors can review and approve exact REQ drafts and replies for a verified public shared route in Requirements. Unapproved edits stay local rather than entering public source history or the exchange (F-000046).
 
 ### Fixed
+- After the first verified task import, newly received tasks appear in the timeline with their author's name.
 - After sending a join request, a participant sees that it is awaiting approval. Owners can see published requests while their local `dev` checkout catches up. The request disappears once the owner's branch records the approval.
 - Large shared documents can activate UTC chronology and sync with their original Git edit timestamps.
 - Whole-file edit clocks now hash the bytes Git stores, including when a working copy contains mixed line endings.
