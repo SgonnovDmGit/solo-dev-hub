@@ -34,7 +34,6 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 
 ### Known limitations
 - Conflicting initial copies and historical hashes that cannot be matched are reported with the affected path.
-- In the two-installation onboarding test, the helper's request reached the owner's remote branch but the owner's approval list was still empty after the next project sync. This was reproduced on Windows and Linux.
 
 ## [1.25.2] — 2026-12-02
 
