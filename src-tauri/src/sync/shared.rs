@@ -11967,26 +11967,27 @@ fn remove_sdh_from_branch(
     }
 }
 
-/// Join requests in the work tree plus, when the owner's current branch is not
-/// the dev branch, those published on `origin/<dev>`.
+/// Include requests published on the owner ref even while the checked-out
+/// dev branch is waiting for its chronology fast-forward.
 fn all_join_requests(
     db: &AppDb,
     git: Option<&GitBinary>,
     root: &Path,
-    gh: &str,
+    repo: &Repository,
     dev: Option<&str>,
 ) -> Vec<JoinRequest> {
+    let Some(gh) = repo.github_name.as_deref() else {
+        return Vec::new();
+    };
     let admins = ss::AdminVerified::load(db);
     let structure = ss::read_structure_file(root, gh, &admins).ok().flatten();
     let mut out = ss::list_requests(root, gh, &admins);
     let (Some(git), Some(dev)) = (git, dev) else {
         return out;
     };
-    let cur = current_branch(git, root).ok().flatten();
-    if cur.as_deref().is_some_and(|c| same_branch(c, dev)) {
+    let Ok(Some(remote)) = git_sync::rev_parse(git, root, &remote_ref(dev)) else {
         return out;
-    }
-    let remote = remote_ref(dev);
+    };
     let Ok(tree) = ls_tree(git, root, &remote, &[REQUESTS_REL_DIR.to_string()]) else {
         return out;
     };
@@ -12009,6 +12010,11 @@ fn all_join_requests(
         if !out.iter().any(|r| ss::logins_equal(&r.login, &req.login)) {
             out.push(req);
         }
+    }
+    // A checkout can also lag behind the owner's approval. Its stale
+    // request must disappear once the fetched structure enrolls the login.
+    if let Ok(published) = trusted_owner_structure(db, git, repo, root, &remote) {
+        out.retain(|r| ss::derive_role(Some(&published), Some(&r.login)) == Some(Role::Pending));
     }
     out.sort_by_key(|r| r.login.to_ascii_lowercase());
     out
@@ -12067,7 +12073,7 @@ pub fn approve_join_request(
     }
     let existing = ss::read_structure_file(&root, &gh, &ss::AdminVerified::load(db))?;
     let base = ss::build_structure(db, repo_id, &me, existing.as_ref())?;
-    let req = all_join_requests(db, git, &root, &gh, Some(&base.main.dev_branch))
+    let req = all_join_requests(db, git, &root, &repo, Some(&base.main.dev_branch))
         .into_iter()
         .find(|r| ss::logins_equal(&r.login, login))
         .ok_or_else(|| format!("no join request from {}", login))?;
@@ -12167,6 +12173,21 @@ fn publish_approval(
         }
     }
     if dev_checked_out {
+        // A fast-forward may have just installed a request that was only on
+        // the owner ref when approval removed the work-tree copy. Keep its
+        // deletion in this commit, while preserving any local edit.
+        for path in &request_paths {
+            let file = root.join(path);
+            if !file.exists() {
+                continue;
+            }
+            if let Err(e) = git_sync::run_ok(git, root, &["diff", "--quiet", "HEAD", "--", path]) {
+                return (false, Some(e));
+            }
+            if let Err(e) = std::fs::remove_file(file) {
+                return (false, Some(e.to_string()));
+            }
+        }
         let mut paths = vec![PathBuf::from(STRUCTURE_REL_PATH)];
         paths.extend(request_paths.iter().map(PathBuf::from));
         match commit_paths(
@@ -12993,7 +13014,7 @@ pub fn list_join_requests(
     repo_id: i64,
 ) -> Result<Vec<JoinRequest>, String> {
     let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
-    let (Some(lp), Some(gh)) = (repo.local_path.as_deref(), repo.github_name.as_deref()) else {
+    let Some(lp) = repo.local_path.as_deref() else {
         return Ok(Vec::new());
     };
     let dev = own_branch_of(db, repo_id);
@@ -13001,7 +13022,7 @@ pub fn list_join_requests(
         db,
         git,
         Path::new(lp),
-        gh,
+        &repo,
         dev.as_deref(),
     ))
 }
@@ -18156,6 +18177,36 @@ mod tests {
             .contains("\"helper\""));
         assert_eq!(fx.remote_file("dev", ".sdh/requests/helper.json"), None);
         assert_eq!(g(&fx.main_dir, &["branch", "--show-current"]), "feature");
+    }
+
+    #[test]
+    fn owner_on_clean_dev_behind_a_published_join_request_can_see_and_approve_it() {
+        let fx = two_installs();
+        fx.enable_main();
+        fx.sync_helper();
+        g(&fx.main_dir, &["fetch", "--quiet", "origin"]);
+        assert_eq!(g(&fx.main_dir, &["branch", "--show-current"]), "dev");
+        assert!(g(&fx.main_dir, &["status", "--porcelain", "--untracked-files=no"]).is_empty());
+        let requested_tip = g(&fx.main_dir, &["rev-parse", "origin/dev"]);
+        assert_ne!(g(&fx.main_dir, &["rev-parse", "HEAD"]), requested_tip);
+        let path = ".sdh/requests/helper.json";
+        assert!(!fx.main_dir.join(path).exists());
+        assert!(fx.remote_file("dev", path).is_some());
+        let requests = || list_join_requests(&fx.main_db, Some(&gb()), fx.main_repo).unwrap();
+        let pending = requests();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].login, "helper");
+        assert_eq!(pending[0].branch, "helper-dev");
+
+        let approval = approve_join_request(&fx.main_db, Some(&gb()), fx.main_repo, "helper")
+            .unwrap();
+        assert!(approval.published, "{:?}", approval.note);
+        assert!(fx.remote_file("dev", path).is_none());
+        assert!(requests().is_empty());
+
+        g(&fx.main_dir, &["checkout", "--detach", &requested_tip]);
+        assert!(fx.main_dir.join(path).exists());
+        assert!(requests().is_empty());
     }
 
     // ----- project scope and probes ---------------------------------------------------

@@ -13,6 +13,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 - Enrolled contributors can review and approve exact REQ drafts and replies for a verified public shared route in Requirements. Unapproved edits stay local rather than entering public source history or the exchange (F-000046).
 
 ### Fixed
+- Owners can see published join requests while their local `dev` checkout catches up. The request disappears once the owner's branch records the approval.
 - Large shared documents can activate UTC chronology and sync with their original Git edit timestamps.
 - Whole-file edit clocks now hash the bytes Git stores, including when a working copy contains mixed line endings.
 - Remote REQ routes can be revoked and reopened regardless of the size of their consent and revision history. Revocation clears the published Markdown. Manually closing a request on a reopened private shared route preserves implementation markers from the previous consent (F-000046).
