@@ -21,18 +21,18 @@ describe('rule proposal badge destinations', () => {
     expect(proposalEntries(neutral, 'auto')).toEqual({ pending: [], decisions: [auto] });
   });
 
-  it('routes open, held, blocked and failed scan/read without conflating the reasons', () => {
+  it('keeps routine holds and incomplete scans out of global attention', () => {
     const mixed = { pending: [pending, held], decisions: [auto, blocked, overlap], scan_errors: ['api: no dev catalog'] };
     expect(proposalEntries(mixed, 'pending')).toEqual({ pending: [pending, held], decisions: [] });
     expect(proposalEntries(mixed, 'auto')).toEqual({ pending: [], decisions: [auto, overlap] });
     expect(proposalEntries(mixed, 'attention')).toEqual({ pending: [held], decisions: [blocked, overlap] });
     expect(proposalAttentionReasons(mixed, null)).toEqual([
-      'rules.chip.held', 'rules.chip.blocked', 'rules.chip.decisionConflict', 'rules.chip.scanError',
+      'rules.chip.blocked', 'rules.chip.decisionConflict',
     ]);
-    expect(proposalAttentionReasons(empty, 'invoke failed')).toEqual(['rules.chip.readError']);
+    expect(proposalAttentionReasons(empty, 'invoke failed')).toEqual([]);
     const incomplete = { ...empty, scan_errors: ['api: no dev catalog'] };
     expect(proposalEntries(incomplete, 'attention')).toEqual({ pending: [], decisions: [] });
-    expect(proposalAttentionReasons(incomplete, null)).toEqual(['rules.chip.scanError']);
+    expect(proposalAttentionReasons(incomplete, null)).toEqual([]);
   });
 
   it('does not reveal a newer or already queued proposal as the indexed pending version', () => {

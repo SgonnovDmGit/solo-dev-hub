@@ -53,7 +53,6 @@
         {$tStore(`shared.chrono.${chronology.state}`)}
         {#if chronology.state !== 'verified'} — {$tStore(`shared.chrono.phase.${chronology.phase}`)}{/if}
       </div>
-      {#if chronology.detail}<div class="chrono-detail">{chronology.detail}</div>{/if}
     </div>
   {/if}
   {#if rows.length === 0 && loading}
@@ -250,13 +249,6 @@
 
   .chrono-line {
     font-weight: 600;
-  }
-
-  .chrono-detail {
-    margin-top: 8px;
-    color: var(--text-muted);
-    font-size: 12px;
-    line-height: 1.4;
   }
 
   .empty {

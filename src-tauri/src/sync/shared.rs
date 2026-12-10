@@ -2960,6 +2960,34 @@ impl MirrorSnapshot {
     }
 }
 
+const MIRROR_WAIT: &str = "chronology_wait:";
+const MIRROR_PROOF: &str = "chronology_unverified:";
+const MIRROR_BRANCH: &str = "chronology_branch:";
+
+fn chronology_wait(reason: impl std::fmt::Display) -> String {
+    format!("{MIRROR_WAIT}{reason}")
+}
+
+fn chronology_proof(reason: String) -> String {
+    if reason.starts_with(MIRROR_WAIT) {
+        reason
+    } else {
+        format!("{MIRROR_PROOF}{reason}")
+    }
+}
+
+pub(crate) fn mirror_issue(repo: &Repository, reason: &str) -> Option<SyncIssue> {
+    if let Some(branch) = reason.strip_prefix(MIRROR_BRANCH) {
+        Some(repo_issue(Code::SharedCheckoutBranch, repo).target(branch))
+    } else if reason.starts_with(MIRROR_WAIT) {
+        Some(repo_issue(Code::SharedChronologyDeferred, repo).detail(reason))
+    } else if reason.starts_with(MIRROR_PROOF) {
+        Some(repo_issue(Code::SharedClockDegraded, repo).detail(reason))
+    } else {
+        None
+    }
+}
+
 pub(crate) fn chronology_for_mirror(
     db: &AppDb,
     repo: &Repository,
@@ -2973,8 +3001,9 @@ pub(crate) fn chronology_for_mirror(
     {
         return Ok(None);
     }
-    let git = crate::git_ops::cached_git().ok_or("cannot check chronology: git unavailable")?;
-    let head = git_sync::rev_parse(&git, root, "HEAD")?;
+    let git = crate::git_ops::cached_git()
+        .ok_or_else(|| chronology_proof("cannot check chronology: git unavailable".into()))?;
+    let head = git_sync::rev_parse(&git, root, "HEAD").map_err(chronology_proof)?;
     // Older non-activation fixtures still exercise the ordinary legacy mirror.
     // The recovered-protocol fixtures take the production proof path.
     let legacy_fixture = cfg!(test)
@@ -2985,9 +3014,23 @@ pub(crate) fn chronology_for_mirror(
     let structure = if legacy_fixture {
         mirror_protocol(db, &git, root, repo.id, head.as_deref(), files)?
     } else {
-        let head = head.as_deref().ok_or("checkout has no committed history")?;
-        let published = maintenance::require_published_at(db, &git, repo, root, head)?;
-        require_enrolled_checkout(&git, root, &published.structure)?;
+        let head = head
+            .as_deref()
+            .ok_or_else(|| chronology_wait("checkout has no committed history"))?;
+        let published = maintenance::require_published_at(db, &git, repo, root, head)
+            .map_err(chronology_proof)?;
+        let checkout_branch = current_branch(&git, root).map_err(chronology_proof)?;
+        if !checkout_branch
+            .as_deref()
+            .is_some_and(|branch| is_enrolled_branch(&published.structure, branch))
+        {
+            let branch = own_branch_of(db, repo.id)
+                .filter(|branch| is_enrolled_branch(&published.structure, branch));
+            return Err(match branch {
+                Some(branch) => format!("{MIRROR_BRANCH}{branch}"),
+                None => chronology_wait("checkout is not on an enrolled branch"),
+            });
+        }
         verify_recovered_input_with_proofs(
             &git,
             root,
@@ -2997,7 +3040,8 @@ pub(crate) fn chronology_for_mirror(
             &published.structure,
             &published.origin,
             &published.heads,
-        )?;
+        )
+        .map_err(chronology_proof)?;
         Some(published.structure)
     };
     match structure {
@@ -3010,9 +3054,9 @@ pub(crate) fn chronology_for_mirror(
             files: files.iter().map(|s| (*s).to_owned()).collect(),
         })),
         None if cfg!(test) => Ok(None),
-        None => Err(format!(
+        None => Err(chronology_wait(format!(
             "{PROTOCOL_PATH}: awaiting verified chronology in this checkout"
-        )),
+        ))),
     }
 }
 
@@ -3023,18 +3067,21 @@ fn require_enrolled_checkout(
 ) -> Result<(), String> {
     let branch = current_branch(git, root)?
         .ok_or("detached checkout; run shared sync from an enrolled branch")?;
-    if same_branch(&branch, &structure.main.dev_branch)
-        || structure
-            .participants
-            .iter()
-            .any(|p| same_branch(&branch, &p.branch))
-    {
+    if is_enrolled_branch(structure, &branch) {
         Ok(())
     } else {
         Err(format!(
             "{branch}: checkout is not an enrolled shared branch"
         ))
     }
+}
+
+fn is_enrolled_branch(structure: &ProjectStructure, branch: &str) -> bool {
+    same_branch(branch, &structure.main.dev_branch)
+        || structure
+            .participants
+            .iter()
+            .any(|p| same_branch(branch, &p.branch))
 }
 
 type PinnedMirrorFile = (
@@ -3390,9 +3437,9 @@ pub(super) fn require_committed_worktree_marker(
 ) -> Result<(), String> {
     match std::fs::symlink_metadata(root.join(PROTOCOL_PATH)) {
         Ok(_) if git_sync::blob_sha_at(git, root, "HEAD", PROTOCOL_PATH)?.is_none() => {
-            Err(format!(
-                "{PROTOCOL_PATH}: activation is not committed in this checkout; run shared sync"
-            ))
+            Err(chronology_wait(format!(
+                "{PROTOCOL_PATH}: activation is not committed in this checkout"
+            )))
         }
         Ok(_) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -5245,6 +5292,10 @@ fn repo_issue(code: Code, repo: &Repository) -> SyncIssue {
 /// a string without the prefix still surfaces, with the file left unnamed.
 fn report_clock_diags(pass: &mut RepoPass, diags: Vec<String>) {
     for d in diags {
+        if let Some(issue) = mirror_issue(&pass.repo, &d) {
+            pass.issue(issue);
+            continue;
+        }
         let (file, text) = match d.split_once(": ") {
             Some((f, t)) if f.starts_with("docs/") || f.contains(".sdh/") => {
                 (Some(f.to_string()), t.to_string())
@@ -7239,7 +7290,7 @@ fn after_fetch(db: &AppDb, git: &GitBinary, pass: &mut RepoPass, gen0: u64) {
                 }
                 if let Err(reason) = maintenance::require_published(db, git, &pass.repo, &pass.root)
                 {
-                    report_clock_diags(pass, vec![reason]);
+                    report_clock_diags(pass, vec![chronology_proof(reason)]);
                     pass.halt = true;
                     return;
                 }
@@ -9610,6 +9661,17 @@ fn settle_status(db: &AppDb, pass: &RepoPass, out: &mut SharedOutcome) {
         if new.is_some() && old_detail != new_detail {
             let _ = db.set_shared_status_with_detail(pass.repo.id, new, new_detail.as_deref());
         }
+        // A new network failure still belongs to this run's result, even
+        // when the persisted status already shows the same failure.
+        if let Some(n) = best.filter(|n| {
+            matches!(
+                n.status,
+                SharedStatus::FetchFailed | SharedStatus::PushFailed
+            )
+        }) {
+            out.issues
+                .push(repo_issue(n.status.issue_code(), &pass.repo).detail(&n.detail));
+        }
         return;
     }
     let _ = db.set_shared_status_with_detail(pass.repo.id, new, new_detail.as_deref());
@@ -10004,7 +10066,7 @@ fn phase_b_repo(db: &AppDb, git: &GitBinary, pass: &mut RepoPass) {
             return;
         }
         if let Err(reason) = maintenance::require_published(db, git, &pass.repo, &pass.root) {
-            report_clock_diags(pass, vec![reason]);
+            report_clock_diags(pass, vec![chronology_proof(reason)]);
             return;
         }
     }

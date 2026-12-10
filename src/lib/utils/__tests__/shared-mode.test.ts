@@ -206,7 +206,7 @@ describe('describeSharedStatus', () => {
     expect(l.params).toEqual(['dev', 'docs/todo.md, docs/done.md']);
     // The Merge button is exactly the bypass this status exists to close.
     expect(l.action).toBeNull();
-    expect(l.severity).toBe('error');
+    expect(l.severity).toBe('info');
     // A missing/foreign detail shape falls back to the generic line — still
     // with no action.
     const u = describeSharedStatus(state({ shared_status: 'remote_file_stale' }))!;
@@ -215,8 +215,8 @@ describe('describeSharedStatus', () => {
   });
 
   it('maps network, branch, approval and login statuses', () => {
-    expect(describeSharedStatus(state({ shared_status: 'fetch_failed' }))!.textKey).toBe('shared.status.fetchFailed');
-    expect(describeSharedStatus(state({ shared_status: 'push_failed' }))!.textKey).toBe('shared.status.pushFailed');
+    expect(describeSharedStatus(state({ shared_status: 'fetch_failed' }))).toBeNull();
+    expect(describeSharedStatus(state({ shared_status: 'push_failed' }))).toBeNull();
     expect(describeSharedStatus(state({ shared_status: 'no_own_branch' }))!.textKey).toBe('shared.status.noOwnBranch');
     expect(describeSharedStatus(state({ shared_status: 'shared_no_login' }))!.textKey).toBe('shared.status.noLogin');
     const p = describeSharedStatus(state({ shared_status: 'pending_approval' }), 'Owner')!;
@@ -275,7 +275,10 @@ describe('sidebarBadge', () => {
   });
 
   it('shows ⚠ for a problem status', () => {
-    for (const status of ['needs_manual_merge', 'push_rejected', 'remote_file_stale', 'fetch_failed', 'push_failed', 'no_own_branch', 'shared_untrusted', 'shared_no_login']) {
+    expect(sidebarBadge(state({ shared_status: 'fetch_failed' }))).toEqual({ glyph: '⇄', problem: false });
+    expect(sidebarBadge(state({ shared_status: 'push_failed' }))).toEqual({ glyph: '⇄', problem: false });
+    expect(sidebarBadge(state({ shared_status: 'remote_file_stale' }))).toEqual({ glyph: '⇄', problem: false });
+    for (const status of ['needs_manual_merge', 'push_rejected', 'no_own_branch', 'shared_untrusted', 'shared_no_login']) {
       expect(sidebarBadge(state({ shared_mode: true, shared_status: status }))).toEqual({ glyph: '⚠', problem: true });
     }
   });

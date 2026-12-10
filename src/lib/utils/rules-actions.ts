@@ -19,7 +19,11 @@ export function reportRuleOutcome(
     if (fallbackKey) addToast(tf(fallbackKey), 'success');
     return;
   }
-  addToast(tf('toast.ruleApplied', outcome.skills, outcome.repos), 'success');
+  if (outcome.repo_delivery_pending) {
+    addToast(t('toast.ruleResetLocally'), 'success');
+  } else {
+    addToast(tf('toast.ruleApplied', outcome.skills, outcome.repos), 'success');
+  }
   toastRulesFindings(outcome);
   if (outcome.errors.length > 0) {
     toastSyncIssues(t('toast.ruleApplyErrors'), outcome.errors, 'error');

@@ -114,7 +114,11 @@ fn maintenance_candidates_at(db: &AppDb, now: i64) -> Vec<ChronologyAttempt> {
 /// This is also the attempt token: two attempts for a repo never overlap,
 /// including publication, adoption, import and settling the read-only status.
 /// A busy repo is skipped, not queued ahead of other repositories.
-pub(crate) fn run_chronology_attempt(db: &AppDb, git: &GitBinary, attempt: ChronologyAttempt) {
+pub(crate) fn run_chronology_attempt(
+    db: &AppDb,
+    git: &GitBinary,
+    attempt: ChronologyAttempt,
+) -> bool {
     attempt_with_fetch(
         db,
         git,
@@ -122,7 +126,7 @@ pub(crate) fn run_chronology_attempt(db: &AppDb, git: &GitBinary, attempt: Chron
         unix_now(),
         &git_sync::fetch_shared_heads,
         &|_| {},
-    );
+    )
 }
 
 #[cfg(test)]
@@ -131,9 +135,9 @@ pub(in crate::sync) fn fixture_maintain_at_version(
     git: &GitBinary,
     id: i64,
     version: &str,
-) {
+) -> bool {
     let _guard = fixture_writer_version_guard(version);
-    maintain_chronology(db, git, id);
+    maintain_chronology(db, git, id)
 }
 
 #[cfg(test)]
@@ -156,15 +160,12 @@ pub(in crate::sync) fn fixture_writer_version_guard(version: &str) -> impl Drop 
 }
 
 #[cfg(test)]
-pub(crate) fn maintain_chronology(db: &AppDb, git: &GitBinary, id: i64) {
-    if let Some(attempt) = db
-        .get_repository(id)
+pub(crate) fn maintain_chronology(db: &AppDb, git: &GitBinary, id: i64) -> bool {
+    db.get_repository(id)
         .ok()
         .as_ref()
         .and_then(|r| ChronologyAttempt::for_repo(r, is_shared_repo(db, id)))
-    {
-        run_chronology_attempt(db, git, attempt);
-    }
+        .is_some_and(|attempt| run_chronology_attempt(db, git, attempt))
 }
 
 #[cfg(test)]
@@ -217,41 +218,44 @@ fn attempt_with_fetch(
     now: i64,
     fetch_heads: &impl Fn(&GitBinary, &Path) -> Result<(), git_sync::NetError>,
     observe_phase: &impl Fn(&ChronologyStatus),
-) {
+) -> bool {
     let id = attempt.id;
     let guard = specs_policy_guard(id);
-    let Ok(_hold) = guard.try_lock() else { return };
+    let Ok(_hold) = guard.try_lock() else {
+        return false;
+    };
     let Ok(repo) = db.get_repository(id) else {
-        return;
+        return false;
     };
     let root = &attempt.root;
     if repo.local_path.as_deref().map(Path::new) != Some(root)
         || !lifecycle_is_current(id, root, attempt.generation)
         || !is_git_repo(root)
     {
-        return;
+        return false;
     }
     let Ok(state) = db.get_shared_state(id) else {
-        return;
+        return false;
     };
     let Some(login) = db.github_login() else {
-        return;
+        return false;
     };
     let Some(github) = repo.github_name.as_deref() else {
-        return;
+        return false;
     };
     if !state.shared_mode && ss::repo_owner_is(github, &login) {
-        return;
+        return false;
     }
     let known = is_shared_state(&state);
     if !known && !probe_interval_elapsed(&ss::read_shared_import(db, id), now) {
-        return;
+        return false;
     }
     if !net_slot(NetKind::Fetch, id, root, min_net_interval())
         || !known && !take_probe_slot(db, id, now)
     {
-        return;
+        return false;
     }
+    let before = ss::read_shared_import(db, id).blobs;
     let previous = STATUS
         .lock()
         .unwrap()
@@ -308,6 +312,7 @@ fn attempt_with_fetch(
         ),
         Err(status) => put(generation, status, None),
     }
+    lifecycle_is_current(id, root, generation) && ss::read_shared_import(db, id).blobs != before
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1210,8 +1215,11 @@ pub(super) fn committed_origin(
     tip: &str,
     structure: &ProjectStructure,
 ) -> Result<(String, edit_history::ActivationOrigin), String> {
-    let marker = protocol_blob(git, root, tip)?
-        .ok_or_else(|| format!("{PROTOCOL_PATH}: awaiting committed owner chronology"))?;
+    let marker = protocol_blob(git, root, tip)?.ok_or_else(|| {
+        chronology_wait(format!(
+            "{PROTOCOL_PATH}: awaiting committed owner chronology"
+        ))
+    })?;
     let origin =
         edit_history::ActivationOrigin::find(git, root, tip, &marker, &structure.main.login)?;
     Ok((marker, origin))
@@ -1253,9 +1261,11 @@ pub(super) fn require_published_at(
                 .then(|| own_branch_of(db, repo.id))
                 .flatten()
         })
-        .ok_or_else(|| format!("{STRUCTURE_REL_PATH}: awaiting trusted enrollment"))?;
+        .ok_or_else(|| {
+            chronology_wait(format!("{STRUCTURE_REL_PATH}: awaiting trusted enrollment"))
+        })?;
     let tip = git_sync::rev_parse(git, root, &remote_ref(&dev))?
-        .ok_or_else(|| format!("origin/{dev}: awaiting fetched chronology"))?;
+        .ok_or_else(|| chronology_wait(format!("origin/{dev}: awaiting fetched chronology")))?;
     let s = trusted_owner_structure(db, git, repo, root, &tip)?;
     if !same_branch(&s.main.dev_branch, &dev) {
         return Err(format!("origin/{dev}: canonical branch has changed"));
@@ -1263,7 +1273,9 @@ pub(super) fn require_published_at(
     let (marker, origin) = committed_origin(git, root, &tip, &s)?;
     let pinned = pin_enrolled(git, root, &s)?;
     if pinned.get(&dev) != Some(&tip) {
-        return Err(format!("origin/{dev}: canonical tip moved during proof"));
+        return Err(chronology_wait(format!(
+            "origin/{dev}: canonical tip moved during proof"
+        )));
     }
     check_writers(
         git,
@@ -1271,22 +1283,23 @@ pub(super) fn require_published_at(
         &s,
         &pinned,
         minimum_for_marker(git, root, &marker)?,
-    )?;
+    )
+    .map_err(chronology_wait)?;
     require_committed_worktree_marker(git, root)?;
     for (branch, oid) in &pinned {
         if protocol_blob(git, root, oid)?.as_deref() != Some(&marker) {
-            return Err(format!(
+            return Err(chronology_wait(format!(
                 "origin/{branch}: awaiting verified chronology delivery"
-            ));
+            )));
         }
         if origin.compact() {
             require_compact_addresses(git, root, oid)?;
         }
     }
     if protocol_blob(git, root, head)?.as_deref() != Some(&marker) {
-        return Err(format!(
+        return Err(chronology_wait(format!(
             "{PROTOCOL_PATH}: checkout awaits the canonical marker"
-        ));
+        )));
     }
     if origin.compact() && !pinned.values().any(|oid| oid == head) {
         require_compact_addresses(git, root, head)?;

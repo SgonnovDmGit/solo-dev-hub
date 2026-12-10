@@ -122,7 +122,7 @@ fn reconcile_before_bug_action(db: &AppDb, repo_id: i64) -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .is_none()
     {
-        return Ok(());
+        return sync::migrate_bugs_for_repo(db, repo_id).map(|_| ());
     }
     let result = sync::reconcile_bugs_for_snapshot(db, &repo, snapshot.as_ref());
     if snapshot.is_some() {
@@ -142,8 +142,8 @@ pub struct ReconcileAllReport {
 /// Walks every repo and runs MD→DB reconcile for bugs + tasks. No cross-repo
 /// file copies (those live in `sync_project` per-project). "Not migrated yet"
 /// errors are suppressed — that's normal for newly added repos before their
-/// first ensure_*_migrated call. All other errors are collected so the UI can
-/// surface them via toast without aborting the rest of the walk.
+/// first ensure_*_migrated call. Report chronology outcomes separately; a
+/// document reconciliation failure without a concrete action is diagnostic.
 #[tauri::command]
 pub async fn reconcile_all_projects(
     app: AppHandle,
@@ -186,11 +186,11 @@ fn reconcile_portfolio(
         ) {
             Ok(snapshot) => snapshot,
             Err(e) => {
-                errors.push(
+                errors.push(sync::shared::mirror_issue(&r, &e).unwrap_or_else(|| {
                     SyncIssue::new(SyncIssueCode::SharedClockDegraded, r.display_name())
                         .target(sync::edit_clocks::PROTOCOL_PATH)
-                        .detail(e),
-                );
+                        .detail(e)
+                }));
                 let _ = progress.send((i + 1, repos_scanned));
                 continue;
             }
@@ -198,24 +198,12 @@ fn reconcile_portfolio(
         // Bugs reconcile — silent-skip pre-migration state.
         if let Err(e) = sync::reconcile_bugs_for_snapshot(db, &r, snapshot.as_ref()) {
             if !e.contains("not migrated") {
-                errors.push(
-                    SyncIssue::new(SyncIssueCode::ManagedFileFailed, r.display_name())
-                        .target("docs/bug-reports.md")
-                        .detail(e),
-                );
+                eprintln!("[portfolio repo={}] bug reconciliation: {e}", r.id);
             }
         }
-        // Tasks reconcile — same silent-skip rule. SyncTasksReport.events_emitted
-        // is informational; we don't surface it (the user sees the effect in the
-        // refreshed Dashboard numbers).
+        // The updated dashboard snapshot reports the effect of the task pass.
         if let Err(e) = sync::sync_tasks_for_snapshot(db, &r, snapshot.as_ref()) {
-            if !e.contains("not migrated") {
-                errors.push(
-                    SyncIssue::new(SyncIssueCode::ManagedFileFailed, r.display_name())
-                        .target("docs/todo.md")
-                        .detail(e),
-                );
-            }
+            eprintln!("[portfolio repo={}] task reconciliation: {e}", r.id);
         }
         let _ = progress.send((i + 1, repos_scanned));
     }

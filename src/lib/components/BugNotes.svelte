@@ -18,7 +18,7 @@
   // Safe when currentRepoId is already set by initial loadBugsForRepo; no-op
   // when user hasn't selected a repo yet.
   onMount(() => {
-    refreshBugs();
+    void refreshBugs(false);
   });
 
   async function handleAddBug() {

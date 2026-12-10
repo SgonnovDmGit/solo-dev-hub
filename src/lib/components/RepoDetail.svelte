@@ -35,7 +35,7 @@
   import ParticipantsTab from './ParticipantsTab.svelte';
   import {
     canToggleSharedMode, isContributorRole, isSharedRepo, buildParticipantRows, pendingRequestCount,
-    myBandLabel, describeSharedStatus, requestsWaitingKey, autoSyncOffHint, activityByLogin,
+    myBandLabel, requestsWaitingKey, autoSyncOffHint, activityByLogin,
   } from '$lib/utils/shared-mode';
 
   const roleKeys: Role[] = ['server', 'admin_client', 'client', 'test_client', 'landing', 'tool', 'other'];
@@ -63,8 +63,10 @@
   );
   // The paused-line template split around its {0} / {1} placeholders, so the
   // branch names can be rendered as code.
-  const autocommitPausedParts = $derived(
-    $tStore('repoDetail.autocommitPaused' as any).split(/(\{[01]\})/),
+  const autocommitTitle = $derived(
+    autocommitPaused
+      ? $tStore('repoDetail.autocommitPaused').replace('{0}', currentBranch ?? '').replace('{1}', autocommitBranch)
+      : $tStore('repoDetail.autocommitHint'),
   );
 
   // ── F-000044 / T-000223: contributor mode (shared repos) ───────────────────
@@ -97,7 +99,6 @@
   const myBand = $derived(
     sharedState?.shared_role === 'contributor' ? myBandLabel(structure, $githubLogin) : null,
   );
-  const sharedStatusLine = $derived(describeSharedStatus(sharedState, structure?.main.login ?? null));
 
   // T-000237: the owner's view of when each participant last pushed.
   let participantActivity = $state<ParticipantActivity[]>([]);
@@ -792,7 +793,7 @@
             value={autocommitBranch}
             onchange={handleAutocommitBranchChange}
             placeholder={$tStore('repoDetail.autocommitPlaceholder' as any)}
-            title={isContributor ? $tStore('shared.myBranchHint' as any) : $tStore('repoDetail.autocommitHint' as any)}
+            title={isContributor && !autocommitPaused ? $tStore('shared.myBranchHint') : autocommitTitle}
           />
           {#if branches.length > 0}
             <datalist id="autocommit-branch-list">
@@ -832,15 +833,6 @@
         </button>
       </div>
 
-      {#if autocommitPaused}
-        <div class="autocommit-status" title={$tStore('repoDetail.autocommitHint' as any)}>
-          ⏸
-          {#each autocommitPausedParts as part, i (i)}
-            {#if part === '{0}'}<code>{currentBranch}</code>{:else if part === '{1}'}<code>{autocommitBranch}</code>{:else}{part}{/if}
-          {/each}
-        </div>
-      {/if}
-
       {#each preflightErrors as msg (msg)}
         <div class="shared-note error">
           <span aria-hidden="true">✕</span>
@@ -855,14 +847,6 @@
           ownerLogin={structure?.main.login ?? null}
           onRefresh={handleSharedChanged}
         />
-        {#if isContributor && !sharedStatusLine && structure && autocommitBranch}
-          <div class="shared-note muted">
-            {$tStore('shared.contributorInfo' as any)
-              .replace('{0}', structure.main.login)
-              .replace('{1}', autocommitBranch)
-              .replace('{2}', structure.main.dev_branch)}
-          </div>
-        {/if}
         {#if autoSyncHint}
           <div class="shared-note muted">
             <span>{$tStore('shared.autoSyncOff' as any)}</span>
@@ -1348,17 +1332,6 @@
 
   .local-path.warn {
     color: #f59e0b;
-  }
-
-  /* T-000198: auto-commit paused because the checkout is on another branch. */
-  .autocommit-status {
-    font-size: 12px;
-    color: var(--toast-warning, #d97706);
-    padding-top: 4px;
-  }
-
-  .autocommit-status code {
-    font-family: monospace;
   }
 
   /* F-000044: extra header lines of a shared repo (same rhythm as the status line). */

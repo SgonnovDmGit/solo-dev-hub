@@ -1,9 +1,11 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { listen } from '@tauri-apps/api/event';
   import {
     currentPeriod,
     dashboardData,
     dashboardLoading,
+    loadDashboard,
     reconcileProgress,
     refreshDashboard,
   } from '$lib/stores/dashboard';
@@ -16,7 +18,14 @@
   import DashboardActivityFeed from './DashboardActivityFeed.svelte';
 
   onMount(() => {
-    void refreshDashboard();
+    void loadDashboard();
+    const stop = listen('shared-data-imported', () => { void loadDashboard(); })
+      .catch(() => undefined);
+    void stop.then(() => {
+      void loadDashboard();
+      void refreshDashboard(false);
+    });
+    return () => { void stop.then(fn => fn?.()); };
   });
 
   function rateFmt(v: number): string {
@@ -49,7 +58,7 @@
       <DashboardFilters />
       <button
         class="ghost mini refresh-btn"
-        onclick={refreshDashboard}
+        onclick={() => refreshDashboard()}
         disabled={!!$reconcileProgress || $dashboardLoading}
         title={$tStore('dashboard.refresh' as any)}
         type="button">{$reconcileProgress || $dashboardLoading ? '⟳' : '↻'}</button>

@@ -1,7 +1,7 @@
 <script lang="ts">
   import {
     listSharedTopology, listTopologyEvidenceRequests, topologyPublicationStatus,
-    type SharedTopologyView, type TopologyEvidenceRequest, type TopologyPublicationStatus,
+    type SharedTopologyView, type TopologyEvidenceRequest,
   } from '$lib/api/tauri-commands';
   import { tStore, type TranslationKey } from '$lib/i18n';
   import { sharedStates } from '$lib/stores/shared';
@@ -10,7 +10,6 @@
 
   let { projectId = null, repoId = null }: { projectId?: number | null; repoId?: number | null } = $props();
   let rows = $state<SharedTopologyView[]>([]);
-  let publication = $state<TopologyPublicationStatus | null>(null);
   let review = $state<TopologyEvidenceRequest | null>(null);
   let confirm = $state<TopologyEvidenceRequest | null>(null);
   let approving = $state(false);
@@ -41,7 +40,6 @@
     let live = true;
     let busy = false;
     rows = [];
-    publication = null;
     review = null;
     confirm = null;
     approving = false;
@@ -59,7 +57,6 @@
           : [];
         if (live) {
           rows = next;
-          publication = status;
           review = requests.find(request => request.project_id === scope.projectId && request.private_anchor_review) ?? null;
           if (confirm && review?.request_id !== confirm.request_id) confirm = null;
         }
@@ -81,12 +78,9 @@
   });
 </script>
 
-{#if rows.length || publication}
+{#if rows.length || review || approvalError}
   <section aria-label={$tStore('project.sharedTopology')}>
     <h3>{$tStore('project.sharedTopology')}</h3>
-    {#if publication}
-      <p class="state" role="status">{$tStore(`project.topologyPublication.${publication}` as TranslationKey)}</p>
-    {/if}
     {#if review}
       <button class="review" disabled={approving} onclick={() => { confirm = review; }}>
         {$tStore('project.topologyReview')}

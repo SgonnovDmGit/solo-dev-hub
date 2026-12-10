@@ -40,11 +40,12 @@ async function tick(): Promise<void> {
     for (const p of enabled) {
       try {
         const result = await syncProjectCore(p.id);
+        if (result.errors.length) console.debug('Automatic sync diagnostics:', result.errors);
         // T-000207: a rule uptake or a lost hand-back marker is rare and must
         // never pass unnoticed — unlike ordinary errors, report it every time.
         toastRulesFindings({ taken: result.rules_taken, lost: result.rules_lost, superseded: [] });
-      } catch {
-        // swallow — don't spam toasts every tick on a persistently failing repo
+      } catch (err) {
+        console.warn('Automatic sync:', err);
       }
     }
     lastRunMs = now;

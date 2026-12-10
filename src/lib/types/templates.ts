@@ -12,6 +12,7 @@ export interface TemplateFile {
  *  agent reads it from, so the save reports what actually reached the portfolio. */
 export interface TemplateSaveOutcome {
   rendered: boolean;
+  repo_delivery_pending: boolean;
   skills: number;
   repos: number;
   errors: SyncIssue[];

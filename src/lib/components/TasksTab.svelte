@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
+  import { listen } from '@tauri-apps/api/event';
   import { tStore } from '$lib/i18n';
   import { syncTasksForRepo, readTasksFromDb } from '$lib/api/tauri-commands';
   import type { Task } from '$lib/types';
@@ -108,14 +110,28 @@
     },
   ]);
 
-  async function load() {
-    loading = true;
+  let request = 0;
+  async function load(id = repoId, initial = true) {
+    const ticket = ++request;
+    if (initial) loading = true;
     try {
-      tasks = await readTasksFromDb(repoId);
+      const list = await readTasksFromDb(id);
+      if (ticket === request && id === repoId) tasks = list;
+    } catch (err) {
+      console.warn('Read tasks:', err);
     } finally {
-      loading = false;
+      if (ticket === request) loading = false;
     }
   }
+  onMount(() => {
+    const stop = listen<number>('shared-data-imported', ({ payload }) => {
+      if (payload === repoId) void load(payload, false);
+    }).then(unlisten => {
+      void load(repoId, false);
+      return unlisten;
+    }).catch(() => undefined);
+    return () => { void stop.then(fn => fn?.()); };
+  });
 
   // B-000011: reload on repoId change. RepoDetail keeps the same TasksTab
   // instance when switching repos (only prop changes), so onMount fires only
@@ -126,8 +142,9 @@
   });
 
   async function refresh() {
-    await syncTasksForRepo(repoId);
-    await load();
+    const id = repoId;
+    try { await syncTasksForRepo(id); } catch (err) { console.warn('Refresh tasks:', err); }
+    if (id === repoId) await load();
   }
 </script>
 

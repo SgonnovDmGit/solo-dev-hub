@@ -22,6 +22,8 @@
   let showConfirmDelete = $state(false);
   let showRejectPrompt = $state(false);
   let rejectComment = $state('');
+  let savingDesc = false;
+  let savingComment = false;
 
   const severityColors: Record<string, string> = {
     critical: '#ef4444',
@@ -81,10 +83,11 @@
   }
 
   async function saveDesc() {
-    editingDesc = false;
-    if (descDraft !== bug.description) {
-      await editBug(bug.id, descDraft || undefined);
-    }
+    if (!editingDesc || savingDesc) return;
+    savingDesc = true;
+    try {
+      if (descDraft === bug.description || await editBug(bug.id, descDraft)) editingDesc = false;
+    } finally { savingDesc = false; }
   }
 
   function handleDescKeydown(e: KeyboardEvent) {
@@ -100,13 +103,13 @@
   }
 
   async function saveComment() {
-    editingComment = false;
+    if (!editingComment || savingComment) return;
     const newComment = commentDraft.trim();
     const oldComment = (bug.comment ?? '').trim();
-    if (newComment !== oldComment) {
-      // Empty string = clear (backend maps to NULL).
-      await editBug(bug.id, undefined, undefined, undefined, newComment);
-    }
+    savingComment = true;
+    try {
+      if (newComment === oldComment || await editBug(bug.id, undefined, undefined, undefined, newComment)) editingComment = false;
+    } finally { savingComment = false; }
   }
 
   function handleCommentKeydown(e: KeyboardEvent) {
@@ -116,11 +119,13 @@
 
   // --- Field changes ---
   async function handleSeverityChange(e: Event) {
-    await editBug(bug.id, undefined, (e.target as HTMLSelectElement).value);
+    const select = e.target as HTMLSelectElement;
+    if (!await editBug(bug.id, undefined, select.value)) select.value = bug.severity;
   }
 
   async function handleCategoryChange(e: Event) {
-    await editBug(bug.id, undefined, undefined, (e.target as HTMLSelectElement).value);
+    const select = e.target as HTMLSelectElement;
+    if (!await editBug(bug.id, undefined, undefined, select.value)) select.value = bug.category;
   }
 
   // --- Status transitions ---
@@ -134,8 +139,9 @@
   }
 
   async function handleRejectConfirm() {
-    showRejectPrompt = false;
-    await rejectBugWithComment(bug.id, rejectComment.trim() || undefined);
+    if (await rejectBugWithComment(bug.id, rejectComment.trim() || undefined)) {
+      showRejectPrompt = false;
+    }
   }
 
   // --- Delete ---

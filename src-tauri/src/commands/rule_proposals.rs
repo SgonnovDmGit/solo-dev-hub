@@ -83,23 +83,37 @@ pub struct RuleProposalSweep {
 /// The local-work sweep's contributor half — DB only: a `pending_apply`
 /// row's text becomes the local canon, then the row flips `applied`.
 pub(crate) fn sweep_pending_apply(db: &AppDb, repo_id: i64) -> usize {
+    let _guard = crate::sync::rules_guard();
+    sweep_pending_apply_locked(db, |p| p.repo_id == repo_id).unwrap_or_default()
+}
+
+pub(crate) fn complete_pending_proposals_before_reset(
+    db: &AppDb,
+    rule: &str,
+) -> Result<(), String> {
+    sweep_pending_apply_locked(db, |p| p.rule == rule).map(|_| ())
+}
+
+fn sweep_pending_apply_locked(
+    db: &AppDb,
+    matches: impl Fn(&crate::models::RuleProposal) -> bool,
+) -> Result<usize, String> {
     let mut n = 0;
-    for p in db.list_pending_apply_proposals().unwrap_or_default() {
-        if p.repo_id != repo_id {
+    for p in db
+        .list_pending_apply_proposals()
+        .map_err(|e| e.to_string())?
+    {
+        if !matches(&p) {
             continue;
         }
         let file = format!("skill.{}.md.tmpl", p.rule);
-        if db
-            .upsert_template_file("_global", &file, &p.text, true)
-            .is_err()
-        {
-            continue;
-        }
-        if db.mark_rule_proposal_applied(repo_id, &p.file_name).is_ok() {
-            n += 1;
-        }
+        db.upsert_template_file("_global", &file, &p.text, true)
+            .map_err(|e| e.to_string())?;
+        db.mark_rule_proposal_applied(p.repo_id, &p.file_name)
+            .map_err(|e| e.to_string())?;
+        n += 1;
     }
-    n
+    Ok(n)
 }
 
 /// The local-work sweep's owner half: every unfinished acceptance resumes
@@ -834,67 +848,76 @@ pub(crate) fn apply_decision(
         // applied → delivery below.
     }
     if a.status == acceptance_status::DECIDED {
-        // Step 3: canon, atomically with the status + history event.
-        let file_name = format!("skill.{}.md.tmpl", a.rule);
-        let current = db
-            .get_template_file("_global", &file_name)
-            .ok()
-            .flatten()
-            .map(|t| t.content)
-            .unwrap_or_default();
-        let cur_hash = rp::sha256_hex(current.as_bytes());
-        let prop_hash = rp::sha256_hex(a.proposal_text.as_bytes());
-        let new_status = if a.auto_decided {
-            if db.apply_auto_acceptance(&a).map_err(|e| e.to_string())? {
-                acceptance_status::APPLIED
-            } else {
-                acceptance_status::CONFLICTED
-            }
-        } else {
-            let status = if cur_hash == a.base_canon_hash || cur_hash == prop_hash {
-                acceptance_status::APPLIED
-            } else {
-                acceptance_status::CONFLICTED
-            };
-            if status == acceptance_status::APPLIED && cur_hash != prop_hash {
-                db.upsert_template_file("_global", &file_name, &a.proposal_text, true)
-                    .map_err(|e| e.to_string())?;
-            }
-            db.set_rule_acceptance_status(
-                a.repo_id,
-                &a.rule,
-                &a.proposer_login,
-                &a.decided_rev,
-                status,
-                Some(&prop_hash),
-            )
-            .map_err(|e| e.to_string())?;
-            status
-        };
-        a.status = new_status.to_string();
-        a.canon_hash = Some(prop_hash);
-        let note = format!("receipt {}", a.decided_rev);
-        let _ = db.insert_rule_event(
-            &a.rule,
-            crate::db::rule_event::PROPOSAL_ACCEPTED,
-            None,
-            Some(&note),
-        );
-        if a.status == acceptance_status::CONFLICTED {
-            return Ok(a); // Stable: explicit UI actions only from here.
+        let _guard = crate::sync::rules_guard();
+        // Startup may have read this row before a more recent decision or
+        // reset. Read the decision again under the same lock as the canon.
+        if let Some(current) = db
+            .get_rule_acceptance(a.repo_id, &a.rule, &a.proposer_login, &a.decided_rev)
+            .map_err(|e| e.to_string())?
+        {
+            a = current;
+        }
+        if a.status == acceptance_status::DECIDED {
+            apply_decided_canon(db, &mut a)?;
         }
     }
     if a.status == acceptance_status::APPLIED {
         // Step 4: delivery — render-only, no collect.
         let report = crate::sync::skills::deliver_rules_only(db, claude_dir);
         if report.errors.is_empty() {
-            let mut a = a.clone();
             set_status(db, &mut a, acceptance_status::RENDERED)?;
-            return Ok(a);
         }
         // Real I/O failure — retried by the sweep; the status stays applied.
     }
     Ok(a)
+}
+
+fn apply_decided_canon(db: &AppDb, a: &mut RuleAcceptance) -> Result<(), String> {
+    let file_name = format!("skill.{}.md.tmpl", a.rule);
+    let current = db
+        .get_template_file("_global", &file_name)
+        .map_err(|e| e.to_string())?
+        .map(|t| t.content)
+        .unwrap_or_default();
+    let cur_hash = rp::sha256_hex(current.as_bytes());
+    let prop_hash = rp::sha256_hex(a.proposal_text.as_bytes());
+    let new_status = if a.auto_decided {
+        if db.apply_auto_acceptance(a).map_err(|e| e.to_string())? {
+            acceptance_status::APPLIED
+        } else {
+            acceptance_status::CONFLICTED
+        }
+    } else {
+        let status = if cur_hash == a.base_canon_hash || cur_hash == prop_hash {
+            acceptance_status::APPLIED
+        } else {
+            acceptance_status::CONFLICTED
+        };
+        if status == acceptance_status::APPLIED && cur_hash != prop_hash {
+            db.upsert_template_file("_global", &file_name, &a.proposal_text, true)
+                .map_err(|e| e.to_string())?;
+        }
+        db.set_rule_acceptance_status(
+            a.repo_id,
+            &a.rule,
+            &a.proposer_login,
+            &a.decided_rev,
+            status,
+            Some(&prop_hash),
+        )
+        .map_err(|e| e.to_string())?;
+        status
+    };
+    a.status = new_status.to_string();
+    a.canon_hash = Some(prop_hash);
+    let note = format!("receipt {}", a.decided_rev);
+    let _ = db.insert_rule_event(
+        &a.rule,
+        crate::db::rule_event::PROPOSAL_ACCEPTED,
+        None,
+        Some(&note),
+    );
+    Ok(())
 }
 
 /// The decision machine's body, shared by the command and the tests:
@@ -1792,6 +1815,7 @@ mod tests {
             .unwrap();
         let a = apply_decision(&db, &a, None).unwrap();
         assert_eq!(a.status, acceptance_status::CONFLICTED);
+        assert_eq!(a.pub_state, acceptance_pub_state::PENDING);
         // The diverged canon is left alone until the owner chooses.
         assert_eq!(
             db.get_template_file("_global", "skill.sdh-alpha.md.tmpl")
@@ -1799,6 +1823,41 @@ mod tests {
                 .unwrap()
                 .content,
             "DIVERGED"
+        );
+    }
+
+    #[test]
+    fn resuming_manual_acceptance_checks_canon_after_the_reset_lock_is_released() {
+        let db = db();
+        let rev = "c".repeat(40);
+        let choice = acceptance(
+            acceptance_status::DECIDED,
+            acceptance_pub_state::PENDING,
+            decision_action::ACCEPT,
+            &rev,
+        );
+        db.insert_rule_acceptance(&choice).unwrap();
+        let (entered, waiting) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let reset = crate::sync::rules_guard();
+            let task = scope.spawn(|| {
+                entered.send(()).unwrap();
+                apply_decision(&db, &choice, None).unwrap()
+            });
+            waiting.recv().unwrap();
+            db.upsert_template_file("_global", "skill.sdh-alpha.md.tmpl", "BUNDLED", false)
+                .unwrap();
+            drop(reset);
+            let result = task.join().unwrap();
+            assert_eq!(result.status, acceptance_status::CONFLICTED);
+            assert_eq!(result.pub_state, acceptance_pub_state::PENDING);
+        });
+        assert_eq!(
+            db.get_template_file("_global", "skill.sdh-alpha.md.tmpl")
+                .unwrap()
+                .unwrap()
+                .content,
+            "BUNDLED"
         );
     }
 
