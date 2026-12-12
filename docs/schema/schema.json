@@ -2152,6 +2152,11 @@
           "type": "INTEGER",
           "nullable": false,
           "default": "0"
+        },
+        {
+          "name": "decision_binding",
+          "type": "TEXT",
+          "nullable": true
         }
       ],
       "indexes": [
@@ -2266,7 +2271,7 @@
           ]
         }
       ],
-      "def": "CREATE TABLE rule_acceptances (\n             repo_id INTEGER NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,\n             rule TEXT NOT NULL,\n             proposer_login TEXT NOT NULL,\n             decided_rev TEXT NOT NULL,\n             action TEXT NOT NULL CHECK (action IN ('accept','reject')),\n             receipt_json TEXT NOT NULL,\n             proposal_text TEXT NOT NULL,\n             status TEXT NOT NULL CHECK (status IN ('prepared','decided','applied','rendered','conflicted','expired','superseded')),\n             pub_state TEXT NOT NULL CHECK (pub_state IN ('pending','blocked','published','overtaken')),\n             base_canon_hash TEXT NOT NULL,\n             canon_hash TEXT,\n             created_at TEXT NOT NULL,\n             updated_at TEXT NOT NULL, auto_decided\n             INTEGER NOT NULL DEFAULT 0,\n             PRIMARY KEY (repo_id, rule, proposer_login, decided_rev)\n         )"
+      "def": "CREATE TABLE rule_acceptances (\n             repo_id INTEGER NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,\n             rule TEXT NOT NULL,\n             proposer_login TEXT NOT NULL,\n             decided_rev TEXT NOT NULL,\n             action TEXT NOT NULL CHECK (action IN ('accept','reject')),\n             receipt_json TEXT NOT NULL,\n             proposal_text TEXT NOT NULL,\n             status TEXT NOT NULL CHECK (status IN ('prepared','decided','applied','rendered','conflicted','expired','superseded')),\n             pub_state TEXT NOT NULL CHECK (pub_state IN ('pending','blocked','published','overtaken')),\n             base_canon_hash TEXT NOT NULL,\n             canon_hash TEXT,\n             created_at TEXT NOT NULL,\n             updated_at TEXT NOT NULL, auto_decided\n             INTEGER NOT NULL DEFAULT 0, decision_binding TEXT,\n             PRIMARY KEY (repo_id, rule, proposer_login, decided_rev)\n         )"
     },
     {
       "name": "rule_events",

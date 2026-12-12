@@ -174,6 +174,7 @@ pub fn get_repository_by_name(db: State<AppDb>, github_name: String) -> Result<R
 // across git/network work.
 #[tauri::command(async)]
 pub fn set_repo_local_path(
+    app: tauri::AppHandle,
     db: State<AppDb>,
     id: i64,
     local_path: Option<String>,
@@ -182,7 +183,9 @@ pub fn set_repo_local_path(
     // are ONE guarded operation — a pass initializing concurrently sees either
     // the old binding with its pre-bump generation (then goes stale) or the
     // new binding with the post-bump one.
-    crate::sync::shared::rebind_local_path(&db, id, local_path.as_deref())
+    let repo = crate::sync::shared::rebind_local_path(&db, id, local_path.as_deref())?;
+    crate::commands::rule_proposals::schedule_index_refresh(&app);
+    Ok(repo)
 }
 
 #[tauri::command]

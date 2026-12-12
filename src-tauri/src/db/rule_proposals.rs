@@ -448,6 +448,104 @@ impl AppDb {
         Self::insert_acceptance_on(&conn, a)
     }
 
+    pub(crate) fn insert_scoped_rule_acceptance(
+        &self,
+        a: &RuleAcceptance,
+        account: &(String, String),
+        path: &str,
+        repository: &str,
+        branch: &str,
+    ) -> Result<(), String> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let bound: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM repositories WHERE id=?1 AND local_path=?2
+                AND github_name=?3 AND shared_mode=1 AND shared_role='main')",
+                rusqlite::params![a.repo_id, path, repository],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !bound
+            || crate::sync::topology::remote_req::rule_proposal_account_on(&tx).as_ref()
+                != Some(account)
+        {
+            return Err("proposal_changed".into());
+        }
+        // Dismissed accepts are not decisions on the wire. The command has
+        // checked that the same revision has no immutable receipt.
+        let rejected_after_dismissal = a.action == "reject" && a.status == "prepared" && tx.execute(
+            "UPDATE rule_acceptances SET action='reject', receipt_json=?5, status='prepared',
+                pub_state='pending', canon_hash=NULL, auto_decided=0, updated_at=?6
+             WHERE repo_id=?1 AND rule=?2 AND proposer_login=?3 AND decided_rev=?4 AND status='superseded'",
+            rusqlite::params![a.repo_id, a.rule, a.proposer_login, a.decided_rev, a.receipt_json, utc_now_rfc3339()],
+        ).map_err(|e| e.to_string())? == 1;
+        if !rejected_after_dismissal {
+            Self::insert_acceptance_on(&tx, a).map_err(|e| e.to_string())?;
+        }
+        Self::bind_acceptance_on(&tx, a, path, repository, branch).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn retry_rule_acceptance_with_base(
+        &self,
+        a: &RuleAcceptance,
+        hash: &str,
+        account: &(String, String),
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        if crate::sync::topology::remote_req::rule_proposal_account_on(&conn).as_ref()
+            != Some(account)
+        {
+            return Err("proposal_changed".into());
+        }
+        let changed = conn.execute(
+            "UPDATE rule_acceptances SET base_canon_hash=?5, status='prepared', pub_state='pending',
+             auto_decided=0, updated_at=?6
+             WHERE repo_id=?1 AND rule=?2 AND proposer_login=?3 AND decided_rev=?4 AND status='conflicted'",
+            rusqlite::params![a.repo_id, a.rule, a.proposer_login, a.decided_rev, hash, utc_now_rfc3339()],
+        ).map_err(|e| e.to_string())?;
+        if changed == 1 {
+            Ok(())
+        } else {
+            Err("proposal_changed".into())
+        }
+    }
+
+    fn bind_acceptance_on(
+        conn: &rusqlite::Connection,
+        a: &RuleAcceptance,
+        path: &str,
+        repo: &str,
+        branch: &str,
+    ) -> SqlResult<()> {
+        let binding = serde_json::json!([path, repo, branch]).to_string();
+        conn.execute(
+            "UPDATE rule_acceptances SET decision_binding=?5
+             WHERE repo_id=?1 AND rule=?2 AND proposer_login=?3 AND decided_rev=?4",
+            rusqlite::params![a.repo_id, a.rule, a.proposer_login, a.decided_rev, binding],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn rule_acceptance_matches_binding(
+        &self,
+        a: &RuleAcceptance,
+        path: &str,
+        repo: &str,
+        branch: &str,
+    ) -> SqlResult<bool> {
+        let conn = self.conn.lock().unwrap();
+        let binding: Option<String> = conn.query_row(
+            "SELECT decision_binding FROM rule_acceptances
+             WHERE repo_id=?1 AND rule=?2 AND proposer_login=?3 AND decided_rev=?4",
+            rusqlite::params![a.repo_id, a.rule, a.proposer_login, a.decided_rev],
+            |r| r.get(0),
+        )?;
+        Ok(binding
+            .is_none_or(|binding| binding == serde_json::json!([path, repo, branch]).to_string()))
+    }
+
     fn insert_acceptance_on(conn: &rusqlite::Connection, a: &RuleAcceptance) -> SqlResult<()> {
         let now = utc_now_rfc3339();
         let timestamps = if a.auto_decided {
@@ -488,6 +586,8 @@ impl AppDb {
         &self,
         intents: &[RuleAcceptance],
         owners: Option<&[(i64, String, String)]>,
+        policy: Option<(bool, &(String, String))>,
+        bindings: &[(i64, String, String, String)],
         revisions_current: impl FnOnce() -> Result<bool, String>,
     ) -> Result<bool, String> {
         let Some(first) = intents.first() else {
@@ -498,6 +598,22 @@ impl AppDb {
         }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction().map_err(|e| e.to_string())?;
+        if let Some((global, account)) = policy {
+            let setting = |key: &str| -> Result<Option<String>, String> {
+                tx.query_row("SELECT value FROM settings WHERE key=?1", [key], |row| {
+                    row.get(0)
+                })
+                .optional()
+                .map_err(|e| e.to_string())
+            };
+            if (setting(crate::commands::rule_proposals::AUTO_ACCEPT_ALL)?.as_deref() == Some("1"))
+                != global
+                || crate::sync::topology::remote_req::rule_proposal_account_on(&tx).as_ref()
+                    != Some(account)
+            {
+                return Ok(false);
+            }
+        }
         if let Some(owners) = owners {
             let mut stmt = tx
                 .prepare(
@@ -522,7 +638,7 @@ impl AppDb {
                     |((id, path, mode), (expected_id, expected_path, expected_mode))| {
                         id != expected_id
                             || path.as_ref() != Some(expected_path)
-                            || mode != expected_mode
+                            || (!policy.is_some_and(|(global, _)| global) && mode != expected_mode)
                     },
                 )
             {
@@ -545,6 +661,9 @@ impl AppDb {
         }
         for a in intents {
             Self::insert_acceptance_on(&tx, a).map_err(|e| e.to_string())?;
+            if let Some((_, path, repo, branch)) = bindings.iter().find(|b| b.0 == a.repo_id) {
+                Self::bind_acceptance_on(&tx, a, path, repo, branch).map_err(|e| e.to_string())?;
+            }
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(true)
@@ -566,7 +685,8 @@ impl AppDb {
         let unchanged = current.as_ref().is_some_and(|text| {
             crate::sync::rule_proposals::sha256_hex(text.as_bytes()) == a.base_canon_hash
         });
-        let cohort_installed = if current.as_deref() == Some(a.proposal_text.as_str()) {
+        let already_installed = current.as_deref() == Some(a.proposal_text.as_str());
+        let cohort_installed = if a.auto_decided && already_installed {
             tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM rule_acceptances
                   WHERE auto_decided=1 AND rule=?1 AND created_at=?2 AND base_canon_hash=?3
@@ -577,7 +697,7 @@ impl AppDb {
         } else {
             false
         };
-        let applied = unchanged || cohort_installed;
+        let applied = unchanged || cohort_installed || (!a.auto_decided && already_installed);
         let hash = crate::sync::rule_proposals::sha256_hex(a.proposal_text.as_bytes());
         let n = tx.execute(
             "UPDATE rule_acceptances SET status=?5, canon_hash=?6, updated_at=?7
@@ -633,6 +753,7 @@ impl AppDb {
         rows.collect()
     }
 
+    #[cfg(test)]
     pub fn block_prepared_rule_receipt(&self, a: &RuleAcceptance) -> SqlResult<()> {
         self.conn.lock().unwrap().execute(
             "UPDATE rule_acceptances SET pub_state='blocked', updated_at=?5
@@ -773,16 +894,14 @@ impl AppDb {
         rows.collect()
     }
 
-    /// Publication sweep queue: receipts that still owe the remote. Any
-    /// pipeline state counts EXCEPT `prepared` (its receipt is not validated
-    /// yet — Step 2 must run first) and `expired` (cancelled); `conflicted`
-    /// and `superseded` included — their receipt still must reach dev.
+    /// Only decisions with finished local work can enter the publish queue.
+    /// A conflicting or dismissed acceptance must not send a positive receipt.
     pub fn list_publishable_rule_acceptances(&self) -> SqlResult<Vec<RuleAcceptance>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(&format!(
             "SELECT {} FROM rule_acceptances
              WHERE pub_state IN ('pending','blocked')
-               AND status IN ('decided','applied','rendered','conflicted','superseded')
+               AND status IN ('applied','rendered')
              ORDER BY repo_id, rowid",
             ACCEPTANCE_COLS
         ))?;
@@ -898,6 +1017,36 @@ mod tests {
     }
 
     #[test]
+    fn auto_intent_never_commits_under_a_stale_policy_or_account() {
+        let db = db();
+        seed_canon(&db, "sdh-a", "BASE");
+        db.set_setting("github_login", "owner").unwrap();
+        let account = crate::sync::topology::remote_req::rule_proposal_account(&db).unwrap();
+        let mut a = acceptance(1, "sdh-a", "helper", "abc", "accept", "prepared", "pending");
+        a.auto_decided = true;
+        a.base_canon_hash = crate::sync::rule_proposals::sha256_hex(b"BASE");
+        let save = || {
+            db.prepare_auto_acceptances(
+                std::slice::from_ref(&a),
+                None,
+                Some((true, &account)),
+                &[],
+                || Ok(true),
+            )
+            .unwrap()
+        };
+        assert!(!save(), "global policy was disabled after the scan");
+        db.set_setting(crate::commands::rule_proposals::AUTO_ACCEPT_ALL, "1")
+            .unwrap();
+        db.set_setting("github_login", "different-owner").unwrap();
+        assert!(!save(), "account changed after the scan");
+        assert!(db.list_rule_acceptances(1).unwrap().is_empty());
+        db.set_setting("github_login", "owner").unwrap();
+        assert!(save());
+        assert_eq!(db.list_rule_acceptances(1).unwrap().len(), 1);
+    }
+
+    #[test]
     fn auto_cohort_checks_revision_and_canon_and_reuses_its_own_write() {
         let db = db();
         seed_canon(&db, "sdh-a", "BASE");
@@ -911,16 +1060,16 @@ mod tests {
         };
         let batch = [make("alice", "abc"), make("bob", "def")];
         assert!(!db
-            .prepare_auto_acceptances(&batch, None, || Ok(false))
+            .prepare_auto_acceptances(&batch, None, None, &[], || Ok(false))
             .unwrap());
         seed_canon(&db, "sdh-a", "EXTERNAL");
         assert!(!db
-            .prepare_auto_acceptances(&batch, None, || Ok(true))
+            .prepare_auto_acceptances(&batch, None, None, &[], || Ok(true))
             .unwrap());
         assert!(db.list_rule_acceptances(1).unwrap().is_empty());
         seed_canon(&db, "sdh-a", "BASE");
         assert!(db
-            .prepare_auto_acceptances(&batch, None, || Ok(true))
+            .prepare_auto_acceptances(&batch, None, None, &[], || Ok(true))
             .unwrap());
         for a in &batch {
             db.set_rule_acceptance_status(
@@ -982,7 +1131,7 @@ mod tests {
     }
 
     #[test]
-    fn the_publishable_queue_retries_every_decided_state_but_never_prepared_or_expired() {
+    fn the_publishable_queue_requires_completed_local_work() {
         let db = db();
         let rev = |n: usize| n.to_string().repeat(40);
         // Publishable: pub pending/blocked x decided..superseded.
@@ -1007,12 +1156,11 @@ mod tests {
             "p",
             &rev(9),
             decision_action::ACCEPT,
-            "decided",
+            "applied",
             "blocked",
         ))
         .unwrap();
-        // Excluded: prepared (Step 2 must run first), expired (cancelled),
-        // and any settled pub state.
+        // Unvalidated/cancelled decisions and settled publication are excluded.
         for (i, status) in ["prepared", "expired"].iter().enumerate() {
             db.insert_rule_acceptance(&acceptance(
                 1,
@@ -1032,7 +1180,7 @@ mod tests {
                 "p",
                 &rev(30 + i),
                 decision_action::ACCEPT,
-                "decided",
+                "applied",
                 ps,
             ))
             .unwrap();
@@ -1040,17 +1188,16 @@ mod tests {
         let queue = db.list_publishable_rule_acceptances().unwrap();
         assert_eq!(
             queue.len(),
-            6,
+            3,
             "{:?}",
             queue
                 .iter()
                 .map(|a| (a.status.clone(), a.pub_state.clone()))
                 .collect::<Vec<_>>()
         );
-        assert!(queue.iter().all(|a| matches!(
-            a.status.as_str(),
-            "decided" | "applied" | "rendered" | "conflicted" | "superseded"
-        )));
+        assert!(queue
+            .iter()
+            .all(|a| matches!(a.status.as_str(), "applied" | "rendered")));
     }
 
     #[test]

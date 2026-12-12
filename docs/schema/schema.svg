@@ -907,70 +907,73 @@
 <!-- rule_acceptances -->
 <g id="node22" class="node">
 <title>rule_acceptances</title>
-<polygon fill="#efefef" stroke="none" points="13608.53,-1827.6 13608.53,-1873.6 17046.07,-1873.6 17046.07,-1827.6 13608.53,-1827.6"/>
-<polygon fill="none" stroke="black" points="13608.53,-1827.6 13608.53,-1873.6 17046.07,-1873.6 17046.07,-1827.6 13608.53,-1827.6"/>
-<text text-anchor="start" x="15231.22" y="-1851.4" font-family="Arial Bold" font-size="18.00">rule_acceptances</text>
-<text text-anchor="start" x="15354.13" y="-1851.4" font-family="Arial" font-size="14.00">    </text>
-<text text-anchor="start" x="15385.25" y="-1851.4" font-family="Arial" font-size="14.00" fill="#666666">[table]</text>
-<text text-anchor="start" x="13615.53" y="-1837" font-family="Arial" font-size="14.00" fill="#333333">v36 (T&#45;000241) — the owner&#39;s decisions on contributor proposals: one immutable row per receipt `.sdh/rule&#45;decisions/&lt;rule&gt;.&lt;login&gt;.&lt;rev&gt;.json`. Two independent tracks: `status` is the local work pipeline (prepared &#45;&gt; decided &#45;&gt; applied &#45;&gt; rendered, plus stable side states conflicted / expired / superseded) and `pub_state` is the receipt&#39;s own journey to origin (pending / blocked / published / overtaken), which never rolls `status` back. `proposal_text` is the validated snapshot the canon is applied FROM — the mutable proposal file is never re&#45;read for it.</text>
-<polygon fill="none" stroke="black" points="13608.53,-1796.8 13608.53,-1827.6 17046.07,-1827.6 17046.07,-1796.8 13608.53,-1796.8"/>
-<text text-anchor="start" x="13615.53" y="-1809" font-family="Arial" font-size="14.00">repo_id </text>
-<text text-anchor="start" x="13666.12" y="-1809" font-family="Arial" font-size="14.00" fill="#666666">[INTEGER]</text>
-<polygon fill="none" stroke="black" points="13608.53,-1766 13608.53,-1796.8 17046.07,-1796.8 17046.07,-1766 13608.53,-1766"/>
-<text text-anchor="start" x="13615.53" y="-1778.2" font-family="Arial" font-size="14.00">rule </text>
-<text text-anchor="start" x="13642.76" y="-1778.2" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
-<polygon fill="none" stroke="black" points="13608.53,-1735.2 13608.53,-1766 17046.07,-1766 17046.07,-1735.2 13608.53,-1735.2"/>
-<text text-anchor="start" x="13615.53" y="-1747.4" font-family="Arial" font-size="14.00">proposer_login </text>
-<text text-anchor="start" x="13712.04" y="-1747.4" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
-<text text-anchor="start" x="13755.6" y="-1747.4" font-family="Arial" font-size="14.00"> GitHub login on the proposal file name.</text>
-<polygon fill="none" stroke="black" points="13608.53,-1704.4 13608.53,-1735.2 17046.07,-1735.2 17046.07,-1704.4 13608.53,-1704.4"/>
-<text text-anchor="start" x="13615.53" y="-1716.6" font-family="Arial" font-size="14.00">decided_rev </text>
-<text text-anchor="start" x="13695.69" y="-1716.6" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
-<text text-anchor="start" x="13739.25" y="-1716.6" font-family="Arial" font-size="14.00"> Full blob sha of the open proposal version decided on — the CAS token of the decision; part of the PK and of the receipt file name.</text>
-<polygon fill="none" stroke="black" points="13608.53,-1673.6 13608.53,-1704.4 17046.07,-1704.4 17046.07,-1673.6 13608.53,-1673.6"/>
-<text text-anchor="start" x="13615.53" y="-1685.8" font-family="Arial" font-size="14.00">action </text>
-<text text-anchor="start" x="13656.78" y="-1685.8" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
-<text text-anchor="start" x="13700.33" y="-1685.8" font-family="Arial" font-size="14.00"> accept | reject.</text>
-<polygon fill="none" stroke="black" points="13608.53,-1642.8 13608.53,-1673.6 17046.07,-1673.6 17046.07,-1642.8 13608.53,-1642.8"/>
-<text text-anchor="start" x="13615.53" y="-1655" font-family="Arial" font-size="14.00">receipt_json </text>
-<text text-anchor="start" x="13694.91" y="-1655" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
-<text text-anchor="start" x="13738.47" y="-1655" font-family="Arial" font-size="14.00"> The exact canonical JSON published to `.sdh/rule&#45;decisions/`; written once at `prepared` and never regenerated, so a receipt is immutable.</text>
-<polygon fill="none" stroke="black" points="13608.53,-1612 13608.53,-1642.8 17046.07,-1642.8 17046.07,-1612 13608.53,-1612"/>
-<text text-anchor="start" x="13615.53" y="-1624.2" font-family="Arial" font-size="14.00">proposal_text </text>
-<text text-anchor="start" x="13703.47" y="-1624.2" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
-<text text-anchor="start" x="13747.03" y="-1624.2" font-family="Arial" font-size="14.00"> Validated snapshot of the decided proposal version&#39;s text.</text>
-<polygon fill="none" stroke="black" points="13608.53,-1581.2 13608.53,-1612 17046.07,-1612 17046.07,-1581.2 13608.53,-1581.2"/>
-<text text-anchor="start" x="13615.53" y="-1593.4" font-family="Arial" font-size="14.00">status </text>
-<text text-anchor="start" x="13656.77" y="-1593.4" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
-<text text-anchor="start" x="13700.33" y="-1593.4" font-family="Arial" font-size="14.00"> prepared | decided | applied | rendered | conflicted | expired | superseded — the local pipeline; `conflicted` waits for the explicit UI resolution (apply / dismiss).</text>
-<polygon fill="none" stroke="black" points="13608.53,-1550.4 13608.53,-1581.2 17046.07,-1581.2 17046.07,-1550.4 13608.53,-1550.4"/>
-<text text-anchor="start" x="13615.53" y="-1562.6" font-family="Arial" font-size="14.00">pub_state </text>
-<text text-anchor="start" x="13680.91" y="-1562.6" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
-<text text-anchor="start" x="13724.47" y="-1562.6" font-family="Arial" font-size="14.00"> pending | blocked | published | overtaken — the receipt&#39;s publication life; `published` is set only from the origin&#45;tracking ref, never from the local push.</text>
-<polygon fill="none" stroke="black" points="13608.53,-1519.6 13608.53,-1550.4 17046.07,-1550.4 17046.07,-1519.6 13608.53,-1519.6"/>
-<text text-anchor="start" x="13615.53" y="-1531.8" font-family="Arial" font-size="14.00">base_canon_hash </text>
-<text text-anchor="start" x="13733.85" y="-1531.8" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
-<text text-anchor="start" x="13777.41" y="-1531.8" font-family="Arial" font-size="14.00"> sha256 of the rule&#39;s canon text at `prepared` — the divergence check an apply runs against (`conflicted` when the canon moved meanwhile).</text>
-<polygon fill="none" stroke="black" points="13608.53,-1488.8 13608.53,-1519.6 17046.07,-1519.6 17046.07,-1488.8 13608.53,-1488.8"/>
-<text text-anchor="start" x="13615.53" y="-1501" font-family="Arial" font-size="14.00">canon_hash </text>
-<text text-anchor="start" x="13695.71" y="-1501" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
-<text text-anchor="start" x="13739.26" y="-1501" font-family="Arial" font-size="14.00"> sha256 of the canon text actually applied; NULL until applied.</text>
-<polygon fill="none" stroke="black" points="13608.53,-1458 13608.53,-1488.8 17046.07,-1488.8 17046.07,-1458 13608.53,-1458"/>
-<text text-anchor="start" x="13615.53" y="-1470.2" font-family="Arial" font-size="14.00">created_at </text>
-<text text-anchor="start" x="13685.58" y="-1470.2" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
-<polygon fill="none" stroke="black" points="13608.53,-1427.2 13608.53,-1458 17046.07,-1458 17046.07,-1427.2 13608.53,-1427.2"/>
-<text text-anchor="start" x="13615.53" y="-1439.4" font-family="Arial" font-size="14.00">updated_at </text>
-<text text-anchor="start" x="13689.49" y="-1439.4" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
-<polygon fill="none" stroke="black" points="13608.53,-1396.4 13608.53,-1427.2 17046.07,-1427.2 17046.07,-1396.4 13608.53,-1396.4"/>
-<text text-anchor="start" x="13615.53" y="-1408.6" font-family="Arial" font-size="14.00">auto_decided </text>
-<text text-anchor="start" x="13703.49" y="-1408.6" font-family="Arial" font-size="14.00" fill="#666666">[INTEGER]</text>
+<polygon fill="#efefef" stroke="none" points="13608.53,-1843 13608.53,-1889 17046.07,-1889 17046.07,-1843 13608.53,-1843"/>
+<polygon fill="none" stroke="black" points="13608.53,-1843 13608.53,-1889 17046.07,-1889 17046.07,-1843 13608.53,-1843"/>
+<text text-anchor="start" x="15231.22" y="-1866.8" font-family="Arial Bold" font-size="18.00">rule_acceptances</text>
+<text text-anchor="start" x="15354.13" y="-1866.8" font-family="Arial" font-size="14.00">    </text>
+<text text-anchor="start" x="15385.25" y="-1866.8" font-family="Arial" font-size="14.00" fill="#666666">[table]</text>
+<text text-anchor="start" x="13615.53" y="-1852.4" font-family="Arial" font-size="14.00" fill="#333333">v36 (T&#45;000241) — the owner&#39;s decisions on contributor proposals: one immutable row per receipt `.sdh/rule&#45;decisions/&lt;rule&gt;.&lt;login&gt;.&lt;rev&gt;.json`. Two independent tracks: `status` is the local work pipeline (prepared &#45;&gt; decided &#45;&gt; applied &#45;&gt; rendered, plus stable side states conflicted / expired / superseded) and `pub_state` is the receipt&#39;s own journey to origin (pending / blocked / published / overtaken), which never rolls `status` back. `proposal_text` is the validated snapshot the canon is applied FROM — the mutable proposal file is never re&#45;read for it.</text>
+<polygon fill="none" stroke="black" points="13608.53,-1812.2 13608.53,-1843 17046.07,-1843 17046.07,-1812.2 13608.53,-1812.2"/>
+<text text-anchor="start" x="13615.53" y="-1824.4" font-family="Arial" font-size="14.00">repo_id </text>
+<text text-anchor="start" x="13666.12" y="-1824.4" font-family="Arial" font-size="14.00" fill="#666666">[INTEGER]</text>
+<polygon fill="none" stroke="black" points="13608.53,-1781.4 13608.53,-1812.2 17046.07,-1812.2 17046.07,-1781.4 13608.53,-1781.4"/>
+<text text-anchor="start" x="13615.53" y="-1793.6" font-family="Arial" font-size="14.00">rule </text>
+<text text-anchor="start" x="13642.76" y="-1793.6" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
+<polygon fill="none" stroke="black" points="13608.53,-1750.6 13608.53,-1781.4 17046.07,-1781.4 17046.07,-1750.6 13608.53,-1750.6"/>
+<text text-anchor="start" x="13615.53" y="-1762.8" font-family="Arial" font-size="14.00">proposer_login </text>
+<text text-anchor="start" x="13712.04" y="-1762.8" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
+<text text-anchor="start" x="13755.6" y="-1762.8" font-family="Arial" font-size="14.00"> GitHub login on the proposal file name.</text>
+<polygon fill="none" stroke="black" points="13608.53,-1719.8 13608.53,-1750.6 17046.07,-1750.6 17046.07,-1719.8 13608.53,-1719.8"/>
+<text text-anchor="start" x="13615.53" y="-1732" font-family="Arial" font-size="14.00">decided_rev </text>
+<text text-anchor="start" x="13695.69" y="-1732" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
+<text text-anchor="start" x="13739.25" y="-1732" font-family="Arial" font-size="14.00"> Full blob sha of the open proposal version decided on — the CAS token of the decision; part of the PK and of the receipt file name.</text>
+<polygon fill="none" stroke="black" points="13608.53,-1689 13608.53,-1719.8 17046.07,-1719.8 17046.07,-1689 13608.53,-1689"/>
+<text text-anchor="start" x="13615.53" y="-1701.2" font-family="Arial" font-size="14.00">action </text>
+<text text-anchor="start" x="13656.78" y="-1701.2" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
+<text text-anchor="start" x="13700.33" y="-1701.2" font-family="Arial" font-size="14.00"> accept | reject.</text>
+<polygon fill="none" stroke="black" points="13608.53,-1658.2 13608.53,-1689 17046.07,-1689 17046.07,-1658.2 13608.53,-1658.2"/>
+<text text-anchor="start" x="13615.53" y="-1670.4" font-family="Arial" font-size="14.00">receipt_json </text>
+<text text-anchor="start" x="13694.91" y="-1670.4" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
+<text text-anchor="start" x="13738.47" y="-1670.4" font-family="Arial" font-size="14.00"> The exact canonical JSON published to `.sdh/rule&#45;decisions/`; written once at `prepared` and never regenerated, so a receipt is immutable.</text>
+<polygon fill="none" stroke="black" points="13608.53,-1627.4 13608.53,-1658.2 17046.07,-1658.2 17046.07,-1627.4 13608.53,-1627.4"/>
+<text text-anchor="start" x="13615.53" y="-1639.6" font-family="Arial" font-size="14.00">proposal_text </text>
+<text text-anchor="start" x="13703.47" y="-1639.6" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
+<text text-anchor="start" x="13747.03" y="-1639.6" font-family="Arial" font-size="14.00"> Validated snapshot of the decided proposal version&#39;s text.</text>
+<polygon fill="none" stroke="black" points="13608.53,-1596.6 13608.53,-1627.4 17046.07,-1627.4 17046.07,-1596.6 13608.53,-1596.6"/>
+<text text-anchor="start" x="13615.53" y="-1608.8" font-family="Arial" font-size="14.00">status </text>
+<text text-anchor="start" x="13656.77" y="-1608.8" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
+<text text-anchor="start" x="13700.33" y="-1608.8" font-family="Arial" font-size="14.00"> prepared | decided | applied | rendered | conflicted | expired | superseded — the local pipeline; `conflicted` waits for the explicit UI resolution (apply / dismiss).</text>
+<polygon fill="none" stroke="black" points="13608.53,-1565.8 13608.53,-1596.6 17046.07,-1596.6 17046.07,-1565.8 13608.53,-1565.8"/>
+<text text-anchor="start" x="13615.53" y="-1578" font-family="Arial" font-size="14.00">pub_state </text>
+<text text-anchor="start" x="13680.91" y="-1578" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
+<text text-anchor="start" x="13724.47" y="-1578" font-family="Arial" font-size="14.00"> pending | blocked | published | overtaken — the receipt&#39;s publication life; `published` is set only from the origin&#45;tracking ref, never from the local push.</text>
+<polygon fill="none" stroke="black" points="13608.53,-1535 13608.53,-1565.8 17046.07,-1565.8 17046.07,-1535 13608.53,-1535"/>
+<text text-anchor="start" x="13615.53" y="-1547.2" font-family="Arial" font-size="14.00">base_canon_hash </text>
+<text text-anchor="start" x="13733.85" y="-1547.2" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
+<text text-anchor="start" x="13777.41" y="-1547.2" font-family="Arial" font-size="14.00"> sha256 of the rule&#39;s canon text at `prepared` — the divergence check an apply runs against (`conflicted` when the canon moved meanwhile).</text>
+<polygon fill="none" stroke="black" points="13608.53,-1504.2 13608.53,-1535 17046.07,-1535 17046.07,-1504.2 13608.53,-1504.2"/>
+<text text-anchor="start" x="13615.53" y="-1516.4" font-family="Arial" font-size="14.00">canon_hash </text>
+<text text-anchor="start" x="13695.71" y="-1516.4" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
+<text text-anchor="start" x="13739.26" y="-1516.4" font-family="Arial" font-size="14.00"> sha256 of the canon text actually applied; NULL until applied.</text>
+<polygon fill="none" stroke="black" points="13608.53,-1473.4 13608.53,-1504.2 17046.07,-1504.2 17046.07,-1473.4 13608.53,-1473.4"/>
+<text text-anchor="start" x="13615.53" y="-1485.6" font-family="Arial" font-size="14.00">created_at </text>
+<text text-anchor="start" x="13685.58" y="-1485.6" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
+<polygon fill="none" stroke="black" points="13608.53,-1442.6 13608.53,-1473.4 17046.07,-1473.4 17046.07,-1442.6 13608.53,-1442.6"/>
+<text text-anchor="start" x="13615.53" y="-1454.8" font-family="Arial" font-size="14.00">updated_at </text>
+<text text-anchor="start" x="13689.49" y="-1454.8" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
+<polygon fill="none" stroke="black" points="13608.53,-1411.8 13608.53,-1442.6 17046.07,-1442.6 17046.07,-1411.8 13608.53,-1411.8"/>
+<text text-anchor="start" x="13615.53" y="-1424" font-family="Arial" font-size="14.00">auto_decided </text>
+<text text-anchor="start" x="13703.49" y="-1424" font-family="Arial" font-size="14.00" fill="#666666">[INTEGER]</text>
+<polygon fill="none" stroke="black" points="13608.53,-1381 13608.53,-1411.8 17046.07,-1411.8 17046.07,-1381 13608.53,-1381"/>
+<text text-anchor="start" x="13615.53" y="-1393.2" font-family="Arial" font-size="14.00">decision_binding </text>
+<text text-anchor="start" x="13723.72" y="-1393.2" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
 </g>
 <!-- rule_acceptances&#45;&gt;repositories -->
 <g id="edge20" class="edge">
 <title>rule_acceptances:repo_id&#45;&gt;repositories:id</title>
-<path fill="none" stroke="black" d="M13597.43,-1810.85C13507.04,-1785 13633.78,-1394.45 13556.3,-1322.4 13465.9,-1238.33 9237.75,-1181.8 9114.3,-1181.8"/>
-<polygon fill="black" stroke="black" points="13597.28,-1810.83 13606.6,-1816.62 13602.57,-1811.54 13606.86,-1812.11 13606.86,-1812.11 13606.86,-1812.11 13602.57,-1811.54 13607.79,-1807.7 13597.28,-1810.83"/>
-<text text-anchor="start" x="13046.54" y="-1822.2" font-family="Arial" font-size="10.00">FOREIGN KEY (repo_id) REFERENCES repositories (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
+<path fill="none" stroke="black" d="M13597.4,-1826.29C13503.74,-1800.36 13636.15,-1396.89 13556.3,-1322.4 13466.03,-1238.19 9237.75,-1181.8 9114.3,-1181.8"/>
+<polygon fill="black" stroke="black" points="13597.28,-1826.28 13606.62,-1832.02 13602.57,-1826.96 13606.86,-1827.51 13606.86,-1827.51 13606.86,-1827.51 13602.57,-1826.96 13607.77,-1823.09 13597.28,-1826.28"/>
+<text text-anchor="start" x="13046.54" y="-1837.6" font-family="Arial" font-size="10.00">FOREIGN KEY (repo_id) REFERENCES repositories (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
 </g>
 <!-- rule_events -->
 <g id="node23" class="node">

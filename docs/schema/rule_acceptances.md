@@ -22,7 +22,7 @@ CREATE TABLE rule_acceptances (
              canon_hash TEXT,
              created_at TEXT NOT NULL,
              updated_at TEXT NOT NULL, auto_decided
-             INTEGER NOT NULL DEFAULT 0,
+             INTEGER NOT NULL DEFAULT 0, decision_binding TEXT,
              PRIMARY KEY (repo_id, rule, proposer_login, decided_rev)
          )
 ```
@@ -31,22 +31,23 @@ CREATE TABLE rule_acceptances (
 
 ## Columns
 
-| Name            | Type    | Default | Nullable | Children | Parents                         | Comment                                                                                                                                                                      |
-| --------------- | ------- | ------- | -------- | -------- | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| repo_id         | INTEGER |         | false    |          | [repositories](repositories.md) |                                                                                                                                                                              |
-| rule            | TEXT    |         | false    |          |                                 |                                                                                                                                                                              |
-| proposer_login  | TEXT    |         | false    |          |                                 | GitHub login on the proposal file name.                                                                                                                                      |
-| decided_rev     | TEXT    |         | false    |          |                                 | Full blob sha of the open proposal version decided on — the CAS token of the decision; part of the PK and of the receipt file name.                                          |
-| action          | TEXT    |         | false    |          |                                 | accept \| reject.                                                                                                                                                            |
-| receipt_json    | TEXT    |         | false    |          |                                 | The exact canonical JSON published to `.sdh/rule-decisions/`; written once at `prepared` and never regenerated, so a receipt is immutable.                                   |
-| proposal_text   | TEXT    |         | false    |          |                                 | Validated snapshot of the decided proposal version's text.                                                                                                                   |
-| status          | TEXT    |         | false    |          |                                 | prepared \| decided \| applied \| rendered \| conflicted \| expired \| superseded — the local pipeline; `conflicted` waits for the explicit UI resolution (apply / dismiss). |
-| pub_state       | TEXT    |         | false    |          |                                 | pending \| blocked \| published \| overtaken — the receipt's publication life; `published` is set only from the origin-tracking ref, never from the local push.              |
-| base_canon_hash | TEXT    |         | false    |          |                                 | sha256 of the rule's canon text at `prepared` — the divergence check an apply runs against (`conflicted` when the canon moved meanwhile).                                    |
-| canon_hash      | TEXT    |         | true     |          |                                 | sha256 of the canon text actually applied; NULL until applied.                                                                                                               |
-| created_at      | TEXT    |         | false    |          |                                 |                                                                                                                                                                              |
-| updated_at      | TEXT    |         | false    |          |                                 |                                                                                                                                                                              |
-| auto_decided    | INTEGER | 0       | false    |          |                                 |                                                                                                                                                                              |
+| Name             | Type    | Default | Nullable | Children | Parents                         | Comment                                                                                                                                                                      |
+| ---------------- | ------- | ------- | -------- | -------- | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| repo_id          | INTEGER |         | false    |          | [repositories](repositories.md) |                                                                                                                                                                              |
+| rule             | TEXT    |         | false    |          |                                 |                                                                                                                                                                              |
+| proposer_login   | TEXT    |         | false    |          |                                 | GitHub login on the proposal file name.                                                                                                                                      |
+| decided_rev      | TEXT    |         | false    |          |                                 | Full blob sha of the open proposal version decided on — the CAS token of the decision; part of the PK and of the receipt file name.                                          |
+| action           | TEXT    |         | false    |          |                                 | accept \| reject.                                                                                                                                                            |
+| receipt_json     | TEXT    |         | false    |          |                                 | The exact canonical JSON published to `.sdh/rule-decisions/`; written once at `prepared` and never regenerated, so a receipt is immutable.                                   |
+| proposal_text    | TEXT    |         | false    |          |                                 | Validated snapshot of the decided proposal version's text.                                                                                                                   |
+| status           | TEXT    |         | false    |          |                                 | prepared \| decided \| applied \| rendered \| conflicted \| expired \| superseded — the local pipeline; `conflicted` waits for the explicit UI resolution (apply / dismiss). |
+| pub_state        | TEXT    |         | false    |          |                                 | pending \| blocked \| published \| overtaken — the receipt's publication life; `published` is set only from the origin-tracking ref, never from the local push.              |
+| base_canon_hash  | TEXT    |         | false    |          |                                 | sha256 of the rule's canon text at `prepared` — the divergence check an apply runs against (`conflicted` when the canon moved meanwhile).                                    |
+| canon_hash       | TEXT    |         | true     |          |                                 | sha256 of the canon text actually applied; NULL until applied.                                                                                                               |
+| created_at       | TEXT    |         | false    |          |                                 |                                                                                                                                                                              |
+| updated_at       | TEXT    |         | false    |          |                                 |                                                                                                                                                                              |
+| auto_decided     | INTEGER | 0       | false    |          |                                 |                                                                                                                                                                              |
+| decision_binding | TEXT    |         | true     |          |                                 |                                                                                                                                                                              |
 
 ## Constraints
 

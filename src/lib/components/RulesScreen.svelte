@@ -2,6 +2,7 @@
   import { onMount, untrack } from 'svelte';
   import { get } from 'svelte/store';
   import { getVersion } from '@tauri-apps/api/app';
+  import { listen } from '@tauri-apps/api/event';
   import { currentScreen, addToast, type ScreenState } from '$lib/stores/ui';
   import { proposalsSummary, proposalsSummaryError, refreshProposalsSummary } from '$lib/stores/proposals';
   import { aiRulesLastSyncAt } from '$lib/stores/settings';
@@ -73,10 +74,10 @@
   }
 
   /** Re-read the overview. An unsaved edit survives unless `resetEdit` is set. */
-  async function reload(resetEdit = false) {
+  async function reload(resetEdit = false, quiet = false) {
     try {
-      const wasDirty = dirty;
       const ov = await listRules();
+      const wasDirty = dirty;
       overview = ov;
       const next = ov.rules.find((r) => r.rule === selectedRule);
       if (!next) {
@@ -87,9 +88,9 @@
       } else if (resetEdit || !wasDirty) {
         edited = next.content;
       }
-      if (selectedRule) await loadEvents(selectedRule);
+      if (selectedRule && !quiet) await loadEvents(selectedRule);
     } catch (err) {
-      addToast(String(err), 'error');
+      if (!quiet) addToast(String(err), 'error');
     }
   }
 
@@ -219,6 +220,13 @@
       console.warn('getVersion failed', err);
     }
     await loadInitial();
+  });
+
+  onMount(() => {
+    const unlisten = listen('proposal-canon-applied', () => {
+      if (overview) void reload(false, true);
+    }).catch(() => undefined);
+    return () => { void unlisten.then((stop) => stop?.()); };
   });
 
   // One-shot snapshot of the requested rule — not reactive state.

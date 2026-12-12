@@ -4,11 +4,12 @@
   import { untrack } from 'svelte';
   import { tStore, tf } from '$lib/i18n';
   import type { RuleProposalView, RuleAcceptance, RuleProposalHold } from '$lib/types';
-  import { proposalsSummary, refreshProposalsSummary } from '$lib/stores/proposals';
+  import { proposalRevision, proposalScopeRevision, proposalsSummary, refreshProposalsSummary } from '$lib/stores/proposals';
   import {
     listRuleProposals,
     listRuleAcceptances,
     decideRuleProposal,
+    refreshRuleProposalIndex,
     withdrawRuleProposal,
     resolveRuleAcceptanceConflict,
   } from '$lib/api/tauri-commands';
@@ -76,9 +77,13 @@
   });
   // Polls with the same indexed versions/flags should not reload or flicker.
   const loadKey = $derived(JSON.stringify([
-    focus, rule.rule, generation,
+    focus, rule.rule, generation, $proposalRevision,
     selection ?? sharedRepos.map(({ repo_id, shared_role }) => [repo_id, shared_role]),
   ]));
+  const viewKey = $derived(JSON.stringify([focus, rule.rule, login, $proposalScopeRevision,
+    sharedRepos.map(({ repo_id, shared_role }) => [repo_id, shared_role]),
+  ]));
+  let lastView = '';
 
   async function load() {
     const current = ++request;
@@ -92,16 +97,19 @@
         .map((repoId) => ({ repoId, owner: true }))
       : sharedRepos.map((repo) => ({ repoId: repo.repo_id, owner: repo.shared_role === 'main' }));
     const errors: string[] = [];
+    const pending = new Set<number>();
     const out = await Promise.all(repos.map(async ({ repoId, owner }) => {
       const readError = (error: unknown) => {
-        errors.push(String(error));
+        if (String(error) === 'proposal_index_pending') pending.add(repoId);
+        else errors.push(String(error) === 'proposal_role_unverified'
+          ? $tStore('rules.proposals.roleUnverified') : String(error));
         return [];
       };
       const [proposals, acceptances] = await Promise.all([
         !scoped || scoped.pending.some((p) => p.repo_id === repoId)
-          ? listRuleProposals(repoId, scoped !== null).catch(readError) : [],
+          ? listRuleProposals(repoId).catch(readError) : [],
         owner && (!scoped || scoped.decisions.some((d) => d.repo_id === repoId))
-          ? listRuleAcceptances(repoId, scoped !== null).catch(readError) : [],
+          ? listRuleAcceptances(repoId).catch(readError) : [],
       ]);
       return {
         repoId, owner,
@@ -117,16 +125,23 @@
       };
     }));
     if (request !== current) return;
-    blocks = out.filter((b) => b.proposals.length > 0 || b.acceptances.length > 0);
+    const previous = new Map(blocks.map((b) => [b.repoId, b]));
+    blocks = out.map((b) => pending.has(b.repoId) ? previous.get(b.repoId) ?? b : b)
+      .filter((b) => b.proposals.length > 0 || b.acceptances.length > 0);
     loadErrors = errors;
-    loading = false;
+    loading = pending.size > 0 && blocks.length === 0;
   }
 
   $effect(() => {
     void loadKey;
+    const key = viewKey;
     untrack(() => {
-      blocks = [];
-      openDiff = null;
+      if (key !== lastView) {
+        lastView = key;
+        blocks = [];
+        openDiff = null;
+        confirmDecision = null;
+      }
       void load();
     });
   });
@@ -139,17 +154,26 @@
   async function runDecision() {
     const d = confirmDecision;
     if (!d || busy) return;
+    const scope = viewKey;
     busy = true;
     confirmDecision = null;
     try {
-      await decideRuleProposal(d.repoId, d.rule, d.login, d.rev, d.action);
-      onChanged();
+      const decision = await decideRuleProposal(d.repoId, d.rule, d.login, d.rev, d.action);
+      if (viewKey !== scope) return;
+      const item = blocks.find((b) => b.repoId === d.repoId)?.proposals
+        .find(({ item }) => item.rev === d.rev && item.login === d.login)?.item;
+      if (item) {
+        item.acceptance_status = decision.status;
+        item.acceptance_action = decision.action;
+      }
     } catch (err) {
-      addToast(String(err), 'error');
+      if (viewKey === scope) {
+        addToast($tStore(String(err) === 'proposal_changed' ? 'rules.proposals.changed' : 'rules.proposals.saveFailed'), 'error');
+      }
     } finally {
-      await refreshProposalsSummary();
-      await load();
       busy = false;
+      void refreshProposalsSummary();
+      void load();
     }
   }
 
@@ -188,7 +212,7 @@
     <div class="load-error" role="status">
       <div>{$tStore('rules.proposals.loadError')}</div>
       {#each loadErrors as error}<div>{error}</div>{/each}
-      <button type="button" class="ghost" onclick={load}>{$tStore('rules.retry')}</button>
+      <button type="button" class="ghost" onclick={() => refreshRuleProposalIndex()}>{$tStore('rules.retry')}</button>
     </div>
   {/if}
   {#if loading && blocks.length === 0}
@@ -208,7 +232,11 @@
               <span class="chip accepted">{tf('rules.proposals.acceptedBy', p.resolved_by ?? '')}</span>
             {:else if p.resolved_action === 'reject'}
               <span class="chip rejected">{tf('rules.proposals.rejectedBy', p.resolved_by ?? '')}</span>
-            {:else if p.acceptance_status}
+            {:else if p.acceptance_status === 'superseded'}
+              <span class="chip muted">{$tStore('rules.proposals.dismissed')}</span>
+            {:else if p.acceptance_action === 'accept' && (p.acceptance_status === 'applied' || p.acceptance_status === 'rendered')}
+              <span class="chip queued">{$tStore('rules.proposals.appliedLocally')}</span>
+            {:else if p.acceptance_status && p.acceptance_status !== 'expired'}
               <span class="chip queued">{$tStore('rules.proposals.queued')}</span>
             {:else}
               <span class="chip open">{$tStore('rules.proposals.open')}</span>
@@ -216,15 +244,17 @@
             {#if hold}
               <span class="chip conflict">{$tStore(holdLabels[hold])}</span>
             {/if}
-            <span class="flags">
-              {#if p.on_origin}
-                <span class="flag on">{$tStore('rules.proposals.onOrigin')}</span>
-              {:else if p.on_dev}
-                <span class="flag on">{$tStore('rules.proposals.sent')}</span>
-              {:else}
-                <span class="flag">{$tStore('rules.proposals.notSent')}</span>
-              {/if}
-            </span>
+            {#if !block.owner}
+              <span class="flags">
+                {#if p.on_origin}
+                  <span class="flag on">{$tStore('rules.proposals.onOrigin')}</span>
+                {:else if p.on_dev}
+                  <span class="flag">{$tStore('rules.proposals.queued')}</span>
+                {:else}
+                  <span class="flag">{$tStore('rules.proposals.notSent')}</span>
+                {/if}
+              </span>
+            {/if}
             <span class="grow"></span>
             {#if rule.content !== null}
               <button type="button" class="ghost diff-btn" onclick={() => (openDiff = openDiff === `${block.repoId}:${p.file_name}` ? null : `${block.repoId}:${p.file_name}`)}>
@@ -235,9 +265,9 @@
               <button type="button" class="primary act" disabled={busy} onclick={() => askDecision(block.repoId, p, 'accept')}>
                 {$tStore('rules.proposals.accept')}
               </button>
-              <button type="button" class="ghost act" disabled={busy} onclick={() => askDecision(block.repoId, p, 'reject')}>
-                {$tStore('rules.proposals.reject')}
-              </button>
+            {/if}
+            {#if block.owner && p.status === 'open' && p.resolved_action === null && (p.acceptance_status === null || p.acceptance_status === 'superseded') && p.rev && (p.on_dev || p.on_origin)}
+              <button type="button" class="ghost act" disabled={busy} onclick={() => askDecision(block.repoId, p, 'reject')}>{$tStore('rules.proposals.reject')}</button>
             {/if}
             {#if !block.owner && p.status === 'open' && p.resolved_action === null && p.login === login}
               <button type="button" class="ghost act" disabled={busy} onclick={() => withdraw(block.repoId, p)}>
@@ -260,7 +290,7 @@
             {/if}
             {#if isBlockedReceipt(a)}
               <span class="chip conflict">{$tStore('rules.proposals.blocked')}</span>
-            {:else if a.pub_state === 'pending' && a.status !== 'prepared'}
+            {:else if a.pub_state === 'pending' && (a.status === 'applied' || a.status === 'rendered')}
               <span class="chip queued">{$tStore('rules.proposals.queued')}</span>
             {:else if a.pub_state === 'overtaken'}
               <span class="chip muted">{$tStore('rules.proposals.overtaken')}</span>

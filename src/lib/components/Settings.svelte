@@ -20,6 +20,8 @@
     autoSyncLastAt,
     saveAutoSyncEnabled,
     saveAutoSyncInterval,
+    rulesAutoAcceptAll,
+    saveRulesAutoAcceptAll,
   } from "$lib/stores/settings";
   import { uiScaleMode, uiScaleManual, uiScaleAutoComputed, SCALE_PRESETS } from "$lib/ui-scale";
   import { allRepos, loadAllRepos } from "$lib/stores/repos";
@@ -123,6 +125,18 @@
   onMount(() => { void loadRulesOverview(); });
 
   let syncing = $state(false);
+  let savingRulesPolicy = $state(false);
+
+  async function changeRulesPolicy(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    savingRulesPolicy = true;
+    try {
+      await saveRulesAutoAcceptAll(input.checked);
+      input.checked = $rulesAutoAcceptAll === true;
+    } finally {
+      savingRulesPolicy = false;
+    }
+  }
 
   async function handleSyncFromCard() {
     if (syncing) return;
@@ -271,6 +285,14 @@
       </div>
     {/if}
     <div class="ai-rules-hint">{$tStore("settings.aiRulesSkillsHint" as any)}</div>
+    <div class="row">
+      <div class="row-label" id="rules-auto-accept-label">{$tStore("settings.rulesAutoAccept")}</div>
+      <div class="row-control" style="grid-column: 2 / -1; justify-content:flex-start;">
+        <input aria-labelledby="rules-auto-accept-label" title={$tStore("settings.rulesAutoAcceptHint")}
+          type="checkbox" class="setting-check" checked={$rulesAutoAcceptAll === true}
+          disabled={$rulesAutoAcceptAll === null || savingRulesPolicy} onchange={changeRulesPolicy} />
+      </div>
+    </div>
   </section>
 
   <!-- 6. Авто-синхронизация -->
@@ -281,7 +303,7 @@
       <div class="row-control" style="grid-column: 2 / -1; justify-content:flex-start;">
         <input
           type="checkbox"
-          class="autosync-check"
+          class="setting-check"
           checked={$autoSyncEnabled}
           onchange={(e) => saveAutoSyncEnabled(e.currentTarget.checked)}
         />
@@ -394,7 +416,7 @@
 
   .sync-status { font-size: 11px; color: var(--text-muted); font-style: italic; }
 
-  .autosync-check { width: 16px; height: 16px; cursor: pointer; flex: none; }
+  .setting-check { width: 16px; height: 16px; cursor: pointer; flex: none; }
   .autosync-interval { flex: none !important; width: 80px; }
   .autosync-hint { font-size: 11px; color: var(--text-muted); }
   .ai-rules-summary { font-size: 12px; margin-top: 4px; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }

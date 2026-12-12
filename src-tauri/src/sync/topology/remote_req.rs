@@ -546,6 +546,16 @@ fn credentials(conn: &Connection) -> Result<Credentials, String> {
     })
 }
 
+pub(crate) fn rule_proposal_account(db: &AppDb) -> Option<(String, String)> {
+    let conn = db.conn.lock().ok()?;
+    rule_proposal_account_on(&conn)
+}
+
+pub(crate) fn rule_proposal_account_on(conn: &Connection) -> Option<(String, String)> {
+    let current = credentials(conn).ok()?;
+    current.ready().then_some((current.login, current.epoch))
+}
+
 #[derive(Clone)]
 struct Ticket {
     credentials: Credentials,

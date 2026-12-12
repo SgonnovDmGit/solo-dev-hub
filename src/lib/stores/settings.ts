@@ -9,6 +9,7 @@ import {
 import { fetchAuthenticatedLogin } from '$lib/api/github';
 import { addToast } from './ui';
 import { githubLogin, refreshShared } from './shared';
+import { invalidateProposalScope } from './proposals';
 import { t, tf, initLocale } from '$lib/i18n';
 import {
   uiScaleMode,
@@ -25,6 +26,7 @@ export const aiRulesLastSyncAt = writable<string | null>(null);
 export const autoSyncEnabled = writable<boolean>(false);
 export const autoSyncIntervalMin = writable<number>(15);
 export const autoSyncLastAt = writable<string | null>(null);
+export const rulesAutoAcceptAll = writable<boolean | null>(null);
 export const hasPat = derived(pat, ($pat) => $pat !== null && $pat.length > 0);
 
 export async function loadSettings(): Promise<void> {
@@ -55,6 +57,7 @@ export async function loadSettings(): Promise<void> {
     }
     const storedAiRulesLastSyncAt = await getSetting('ai_rules_last_sync_at');
     aiRulesLastSyncAt.set(storedAiRulesLastSyncAt || null);
+    rulesAutoAcceptAll.set((await getSetting('rules_auto_accept_all')) === '1');
     const storedAutoSyncEnabled = await getSetting('auto_sync_enabled');
     autoSyncEnabled.set(storedAutoSyncEnabled === 'true');
     const storedAutoSyncInterval = await getSetting('auto_sync_interval_min');
@@ -116,9 +119,11 @@ export async function savePat(token: string): Promise<boolean> {
       addToast(t('toast.invalidToken'), 'error');
       return false;
     }
+    invalidateProposalScope();
     await tauriStorePat(token);
     await setSetting('github_login', login);
     pat.set(token);
+    githubLogin.set(login);
     addToast(t('toast.tokenSaved'), 'success');
     return true;
   } catch (err) {
@@ -129,8 +134,10 @@ export async function savePat(token: string): Promise<boolean> {
 
 export async function removePat(): Promise<void> {
   try {
+    invalidateProposalScope();
     await tauriDeletePat();
     pat.set(null);
+    githubLogin.set(null);
     addToast(t('toast.tokenRemoved'), 'info');
     // The token is already gone; a failed login reset must not report it as kept.
     await setSetting('github_login', '').catch(() => {});
@@ -166,6 +173,15 @@ export async function saveAutoSyncEnabled(enabled: boolean): Promise<void> {
     autoSyncEnabled.set(enabled);
   } catch (err) {
     addToast(tf('toast.failedToSaveSetting', String(err)), 'error');
+  }
+}
+
+export async function saveRulesAutoAcceptAll(enabled: boolean): Promise<void> {
+  try {
+    await setSetting('rules_auto_accept_all', enabled ? '1' : '0');
+    rulesAutoAcceptAll.set(enabled);
+  } catch {
+    addToast(t('settings.rulesAutoAcceptSaveFailed'), 'error');
   }
 }
 

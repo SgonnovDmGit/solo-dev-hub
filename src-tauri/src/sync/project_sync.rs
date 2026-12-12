@@ -2024,10 +2024,6 @@ pub(super) fn run_project_sync_with_activation(
         }
         autocommit_portfolio_repos(db, &git, &handled, &mut c);
     }
-    for error in finish_rule_proposals(db, claude_dir.as_deref()).errors {
-        c.push(SyncIssue::new(Code::RuleFailed, "Rule proposals").detail(error));
-    }
-
     // v0.20.0: record sync event. SyncResult fields per models.rs — copied + responses + migrated
     let total_changes = (c.copied + c.responses + c.migrated) as i64;
     let _ = db.insert_sync_event(
@@ -2041,11 +2037,12 @@ pub(super) fn run_project_sync_with_activation(
     Ok(c.into_result())
 }
 
+#[cfg(test)]
 pub(super) fn finish_rule_proposals(
     db: &AppDb,
     claude_dir: Option<&Path>,
 ) -> crate::commands::rule_proposals::AutoDecideOutcome {
-    // Receipt resumption and new decisions run without a repo policy guard.
+    // Headless fixtures drive the work that the app dispatches after a sync.
     crate::commands::rule_proposals::auto_decide_rule_proposals(db, claude_dir)
 }
 

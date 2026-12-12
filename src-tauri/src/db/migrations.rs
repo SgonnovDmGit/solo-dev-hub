@@ -105,7 +105,19 @@ const MIGRATIONS: &[(i32, &str, MigrationFn)] = &[
     ),
     (41, "shared_topology", mig_v41_shared_topology),
     (42, "center_projects", mig_v42_center_projects),
+    (
+        43,
+        "rule_acceptance_binding",
+        mig_v43_rule_acceptance_binding,
+    ),
 ];
+
+fn mig_v43_rule_acceptance_binding(conn: &Connection) -> SqlResult<()> {
+    conn.execute_batch(
+        "ALTER TABLE rule_acceptances ADD COLUMN decision_binding TEXT;
+         PRAGMA user_version = 43;",
+    )
+}
 
 impl AppDb {
     pub(super) fn run_migrations(&self) -> SqlResult<()> {
@@ -1822,7 +1834,7 @@ mod tests {
             let version: i32 = conn
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .unwrap();
-            assert_eq!(version, 42);
+            assert_eq!(version, 43);
         }
 
         // Upgrade path: a v34-shaped DB keeps its rows and they default to 1.
@@ -2241,7 +2253,7 @@ mod tests {
         let version: i32 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 42);
+        assert_eq!(version, 43);
 
         drop(conn);
         let _ = repo;
@@ -2308,7 +2320,7 @@ mod tests {
         let version: i32 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 42);
+        assert_eq!(version, 43);
     }
 
     #[test]

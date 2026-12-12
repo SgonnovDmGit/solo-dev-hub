@@ -222,15 +222,27 @@ fn init_docs_for_repo_in(
 // worker thread (AppDb is Send+Sync, its lock is taken per-method, not held
 // across the run), keeping the UI responsive during sync.
 #[tauri::command(async)]
-pub fn sync_project(db: State<AppDb>, project_id: i64) -> Result<SyncResult, String> {
-    sync::run_project_sync(&db, project_id)
+pub fn sync_project(
+    app: tauri::AppHandle,
+    db: State<AppDb>,
+    project_id: i64,
+) -> Result<SyncResult, String> {
+    let result = sync::run_project_sync(&db, project_id);
+    crate::commands::rule_proposals::schedule_index_refresh(&app);
+    crate::commands::rule_proposals::schedule_pending_rule_deliveries(&app);
+    crate::commands::rule_proposals::schedule_auto_decisions(&app);
+    result
 }
 
 /// Contributor mode: probe the role-less repos for a shared structure and run
 /// the sync of every project they land in. Git + network, so off the UI thread.
 #[tauri::command(async)]
-pub fn probe_shared_repos(db: State<AppDb>) -> Result<SyncResult, String> {
-    sync::probe_shared_repos(&db)
+pub fn probe_shared_repos(app: tauri::AppHandle, db: State<AppDb>) -> Result<SyncResult, String> {
+    let result = sync::probe_shared_repos(&db);
+    crate::commands::rule_proposals::schedule_index_refresh(&app);
+    crate::commands::rule_proposals::schedule_pending_rule_deliveries(&app);
+    crate::commands::rule_proposals::schedule_auto_decisions(&app);
+    result
 }
 
 #[tauri::command]
