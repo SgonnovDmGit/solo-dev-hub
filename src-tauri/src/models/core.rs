@@ -1,12 +1,15 @@
 use serde::{Deserialize, Serialize};
 
+pub const CENTER: &str = "center";
+pub const PROJECT_TYPES: &[&str] = &["standard", "microservice", "codex", CENTER];
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Project {
     pub id: i64,
     pub name: String,
     pub description: Option<String>,
     pub created_at: String,
-    pub project_type: String, // "standard" | "microservice"
+    pub project_type: String,
     pub auto_sync_enabled: bool,
 }
 

@@ -12,6 +12,7 @@ import {
 } from '$lib/api/tauri-commands';
 import { fetchAllRepos, listBranches, splitRepoFullName, type GitHubRepo } from '$lib/api/github';
 import { shouldBackfillAutocommit } from '$lib/utils/autocommit-backfill';
+import { centerErrorMessage } from '$lib/utils/center-errors';
 import { addToast } from './ui';
 import { t, tf } from '$lib/i18n';
 
@@ -190,7 +191,7 @@ export async function assignRepo(
     allRepos.update((list) => list.map((r) => (r.id === id ? updated : r)));
     return updated;
   } catch (err) {
-    addToast(tf('toast.failedToAssignRepo', String(err)), 'error');
+    addToast(centerErrorMessage(err) ?? tf('toast.failedToAssignRepo', String(err)), 'error');
     return null;
   }
 }

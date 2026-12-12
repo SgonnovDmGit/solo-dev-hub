@@ -224,6 +224,7 @@ fn render_claude_section(
 
         let td = match project.project_type.as_str() {
             "microservice" => "⚙ Microservice",
+            crate::models::CENTER => "\u{25ce} Center",
             _ => "📁 Standard",
         };
 

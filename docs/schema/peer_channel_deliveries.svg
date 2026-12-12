@@ -66,7 +66,7 @@
 <polygon fill="none" stroke="black" points="420.33,-659.2 420.33,-690 2318.32,-690 2318.32,-659.2 420.33,-659.2"/>
 <text text-anchor="start" x="427.33" y="-671.4" font-family="Arial" font-size="14.00">role </text>
 <text text-anchor="start" x="454.57" y="-671.4" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
-<text text-anchor="start" x="498.12" y="-671.4" font-family="Arial" font-size="14.00"> &#39;microservice&#39; is still legal here but is legacy: v12 NULLed every such row when microservice became a project type rather than a repo role.</text>
+<text text-anchor="start" x="498.12" y="-671.4" font-family="Arial" font-size="14.00"> &#39;microservice&#39; is still legal here but is legacy: v12 NULLed every such row when microservice became a project type rather than a repo role. &#39;center&#39; is assigned on entry to a Center project; v42 enforces one such repository per project and rejects the role outside a Center.</text>
 <polygon fill="none" stroke="black" points="420.33,-628.4 420.33,-659.2 2318.32,-659.2 2318.32,-628.4 420.33,-628.4"/>
 <text text-anchor="start" x="427.33" y="-640.6" font-family="Arial" font-size="14.00">description </text>
 <text text-anchor="start" x="498.92" y="-640.6" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>

@@ -1,9 +1,9 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { Project, Repository } from '$lib/types';
+import type { Project, ProjectType, Repository } from '$lib/types';
 
 // ── Project commands ──────────────────────────────────────────────────────────
 
-export async function createProject(name: string, description?: string, projectType: 'standard' | 'microservice' | 'codex' = 'standard'): Promise<Project> {
+export async function createProject(name: string, description?: string, projectType: ProjectType = 'standard'): Promise<Project> {
   return invoke<Project>('create_project', { name, description: description ?? null, projectType });
 }
 
@@ -103,7 +103,7 @@ export async function listParentsOfMicroservice(msProjectId: number): Promise<Pr
   return invoke<Project[]>('list_parents_of_microservice', { msProjectId });
 }
 
-export async function updateProjectType(id: number, newType: 'standard' | 'microservice' | 'codex'): Promise<Project> {
+export async function updateProjectType(id: number, newType: ProjectType): Promise<Project> {
   return invoke<Project>('update_project_type', { id, newType });
 }
 

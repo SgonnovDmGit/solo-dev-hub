@@ -5,13 +5,13 @@ export interface Project {
   name: string;
   description: string | null;
   created_at: string;
-  project_type: string; // "standard" | "microservice" | "codex"
+  project_type: string;
   auto_sync_enabled: boolean; // T-000136: per-project background auto-sync opt-in
 }
 
 // T-000168: 'codex' — a publishing project type whose product is a practices
 // svod broadcast read-only to connected consumers (see docs/flows/codex-broadcast.md).
-export type ProjectType = 'standard' | 'microservice' | 'codex';
+export type ProjectType = 'standard' | 'microservice' | 'codex' | 'center';
 
 export interface Repository {
   id: number;
@@ -113,7 +113,7 @@ export function getDisplayName(repo: { github_name: string | null; description?:
   return repo.description ?? '—';
 }
 
-export type Role = 'server' | 'client' | 'test_client' | 'admin_client' | 'landing' | 'tool' | 'other';
+export type Role = 'server' | 'client' | 'test_client' | 'admin_client' | 'landing' | 'tool' | 'other' | 'center';
 
 export function getRoleLabel(role: Role | string): string {
   return t(`role.${role}` as any);
@@ -134,6 +134,7 @@ export const ROLE_ICONS: Record<string, string> = {
   codex: '\u{1F4DA}', // 📚 — codex project node in the graph
   landing: '\u{1F310}',
   tool: '\u{1F527}',
+  center: '\u25CE',
   other: '\u{1F4E6}',
 };
 

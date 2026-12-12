@@ -10500,7 +10500,7 @@ fn phase_b_repo(db: &AppDb, git: &GitBinary, pass: &mut RepoPass) {
 
 fn write_main_structure(db: &AppDb, git: &GitBinary, pass: &mut RepoPass) -> Result<(), String> {
     let mut built = ss::build_structure(db, pass.repo.id, &pass.login, pass.structure.as_ref())?;
-    if pass.require_chronology {
+    if pass.require_chronology || built.project.project_type == crate::models::CENTER {
         let tip = git_sync::rev_parse(git, &pass.root, &remote_ref(&built.main.dev_branch))?;
         let published = tip
             .map(|tip| trusted_owner_structure(db, git, &pass.repo, &pass.root, &tip))
@@ -13000,6 +13000,25 @@ fn version_gte(v: &str, min: &str) -> bool {
         (Some(x), Some(m)) => x >= m,
         _ => false,
     }
+}
+
+pub(super) fn center_writers_ready(
+    git: &GitBinary,
+    root: &Path,
+    committed: &ProjectStructure,
+) -> bool {
+    const MINIMUM: &str = "1.26.0";
+    version_gte(env!("CARGO_PKG_VERSION"), MINIMUM)
+        && committed.participants.iter().all(|p| {
+            let Ok(Some(writer_tip)) = git_sync::rev_parse(git, root, &remote_ref(&p.branch))
+            else {
+                return false;
+            };
+            history_version(git, root, &writer_tip, &p.login)
+                .ok()
+                .flatten()
+                .is_some_and(|v| version_gte(&v, MINIMUM))
+        })
 }
 
 fn version_blockers(

@@ -23,6 +23,7 @@ pub fn generate_project_md(db: &AppDb, project_id: i64, repo_root: &Path) -> Res
     let type_display = match project.project_type.as_str() {
         "microservice" => "⚙ Microservice",
         "codex" => "📚 Codex",
+        crate::models::CENTER => "\u{25ce} Center",
         _ => "📁 Standard",
     };
 

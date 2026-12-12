@@ -56,6 +56,18 @@ export const helpNav: HelpNavGroup[] = [
         ],
       },
       {
+        anchor: 'pr-centers',
+        labelKey: 'help.nav.pr.centers',
+        searchKeys: [
+          'help.pr.centers.h',
+          'help.pr.centers.p',
+          'help.pr.centers.create',
+          'help.pr.centers.link',
+          'help.pr.centers.release',
+          'help.pr.centers.shared',
+        ],
+      },
+      {
         anchor: 'pr-workspace',
         labelKey: 'help.nav.pr.workspace',
         searchKeys: ['help.pr.workspace.h', 'help.pr.workspace.p', 'help.pr.workspace.callout'],
@@ -110,6 +122,7 @@ export const helpNav: HelpNavGroup[] = [
           'help.cr.peers.p',
           'help.cr.peers.kinds',
           'help.cr.peers.explicit',
+          'help.cr.peers.eligibility',
         ],
       },
       {

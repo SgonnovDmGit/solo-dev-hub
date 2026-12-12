@@ -48,6 +48,8 @@ pub enum SyncIssueCode {
     ManagedFileFailed,
     /// A peer-channel (InOutBox) step failed. subject = repo / file.
     PeerChannelFailed,
+    /// Two routes claim the same InOutBox lane. subject = checkout, target/detail = peers.
+    CenterLaneConflict,
     /// Two writers left different versions of one item. subject = item, target = the sides.
     VersionConflict,
     /// Two repos handed back different texts of one rule (skill). subject = skill,
@@ -532,6 +534,7 @@ mod tests {
             (SyncIssueCode::MissingCounterpart, "missing_counterpart"),
             (SyncIssueCode::ManagedFileFailed, "managed_file_failed"),
             (SyncIssueCode::PeerChannelFailed, "peer_channel_failed"),
+            (SyncIssueCode::CenterLaneConflict, "center_lane_conflict"),
             (SyncIssueCode::VersionConflict, "version_conflict"),
             (SyncIssueCode::RuleConflict, "rule_conflict"),
             (SyncIssueCode::ReqAutoCloseFailed, "req_auto_close_failed"),
@@ -568,6 +571,7 @@ mod tests {
             MissingCounterpart,
             ManagedFileFailed,
             PeerChannelFailed,
+            CenterLaneConflict,
             VersionConflict,
             RuleConflict,
             ReqAutoCloseFailed,
@@ -606,6 +610,7 @@ mod tests {
                 | MissingCounterpart
                 | ManagedFileFailed
                 | PeerChannelFailed
+                | CenterLaneConflict
                 | VersionConflict
                 | RuleConflict
                 | ReqAutoCloseFailed

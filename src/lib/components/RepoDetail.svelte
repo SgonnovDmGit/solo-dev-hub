@@ -9,6 +9,7 @@
   import { setRepoLocalPath, cloneRepoTo, getRepoStatsSummary, deleteRepository, setDeployTarget, listTemplateLanguages, initDocsForRepo, updateRepoDescription, listRenamesForRepo, checkGitAvailableForRepo, getAutocommitBranch, setAutocommitBranch, getRepoCurrentBranch, getRepoStructure, listJoinRequests, approveJoinRequest, sharedParticipantsActivity, setProjectAutoSync, sharedChronologyStatus } from '$lib/api/tauri-commands';
   import type { RepoRename, ProjectStructure, JoinRequest, ParticipantActivity, SyncIssue, ChronologyStatus } from '$lib/types';
   import { deleteRepoOnGitHub, splitRepoFullName, listBranches, type BranchInfo } from '$lib/api/github';
+  import { centerErrorMessage } from '$lib/utils/center-errors';
   import { addToast } from '$lib/stores/ui';
   import { getRoleLabel, getDisplayName, type Role } from '$lib/types';
   import type { StatsSummary as StatsSummaryData } from '$lib/types';
@@ -342,8 +343,11 @@
 
   async function handleProjectChange(e: Event) {
     if (!repo) return;
-    const val = (e.target as HTMLSelectElement).value;
-    await assignRepo(repo.id, val === '' ? null : Number(val), repo.role);
+    const select = e.target as HTMLSelectElement;
+    const projectId = select.value === '' ? null : Number(select.value);
+    const targetType = $projects.find((p) => p.id === projectId)?.project_type;
+    const updated = await assignRepo(repo.id, projectId, targetType === 'center' ? 'center' : repo.role);
+    if (!updated) select.value = repo.project_id?.toString() ?? '';
     await loadAllRepos();
   }
 
@@ -632,7 +636,13 @@
 
     deleting = true;
     try {
-      // 1) Delete on GitHub (if requested & PAT available)
+      // The DB must accept the deletion before the optional remote deletion.
+      try {
+        await deleteRepository(repo.id, deleteOptClearGit, repo.local_path);
+      } catch (err) {
+        addToast(centerErrorMessage(err) ?? $tStore('toast.repoDeleteFailed' as any).replace('{0}', name).replace('{1}', String(err)), 'error');
+        return;
+      }
       if (deleteOptGitHub && $pat && repo.github_name && repo.github_name.includes('/')) {
         try {
           const { owner, repo: repoName } = splitRepoFullName(repo.github_name);
@@ -640,13 +650,6 @@
         } catch (err: any) {
           addToast($tStore('toast.githubDeleteFailed' as any).replace('{0}', String(err?.message ?? err)), 'error');
         }
-      }
-      // 2) DB + optional local .git cleanup
-      try {
-        await deleteRepository(repo.id, deleteOptClearGit, repo.local_path);
-      } catch (err: any) {
-        addToast($tStore('toast.repoDeleteFailed' as any).replace('{0}', name).replace('{1}', String(err)), 'error');
-        return;
       }
       addToast($tStore('toast.repoDeleted' as any).replace('{0}', name), 'success');
       // 3) Refresh + navigate back
@@ -740,14 +743,14 @@
 
       <!-- Row 2: editable chips (Project / Role / Шаблон), Delete прижат вправо -->
       <div class="chips-row">
-        {#if isContributor}
+        {#if isContributor || repo.role === 'center'}
           <!-- Frame 5: the owner sets project and role; read-only here. -->
-          <div class="chip ro" title={$tStore('shared.readOnlyHint' as any)}>
+          <div class="chip ro" title={repo.role === 'center' ? undefined : $tStore('shared.readOnlyHint' as any)}>
             <span class="chip-label">{$tStore('repoDetail.labelProject' as any)}:</span>
             <span class="chip-value">{$projects.find((p) => p.id === repo.project_id)?.name ?? $tStore('repoDetail.unassigned')}</span>
           </div>
 
-          <div class="chip ro" title={$tStore('shared.readOnlyHint' as any)}>
+          <div class="chip ro" title={repo.role === 'center' ? undefined : $tStore('shared.readOnlyHint' as any)}>
             <span class="chip-label">{$tStore('repoDetail.labelRole' as any)}:</span>
             <span class="chip-value">{getRoleLabel((repo.role ?? 'other') as Role)}</span>
           </div>
@@ -827,10 +830,12 @@
           </div>
         {/if}
 
+        {#if repo.role !== 'center'}
         <button class="delete-repo-btn row-action" onclick={openDeleteDialog} type="button" disabled={deleting} title={$tStore('repo.deleteButton' as any)}>
           <span class="btn-icon">🗑</span>
           <span class="btn-label">{$tStore('repo.deleteButton' as any)}</span>
         </button>
+        {/if}
       </div>
 
       {#each preflightErrors as msg (msg)}

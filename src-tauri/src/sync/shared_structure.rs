@@ -15,6 +15,7 @@
 use crate::db::AppDb;
 use crate::git_ops::{spawn_cmd, GitBinary};
 use crate::git_sync;
+use crate::models::CENTER;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -364,9 +365,26 @@ pub(super) const REPO_ROLES: &[&str] = &[
     "landing",
     "tool",
     "other",
+    CENTER,
 ];
-/// The project types `update_project_type` accepts.
-pub(super) const PROJECT_TYPES: &[&str] = &["standard", "microservice", "codex"];
+pub(super) use crate::models::PROJECT_TYPES;
+
+pub(super) fn validate_center_parts<'a>(
+    project_type: &str,
+    anchor: &str,
+    mut parts: impl Iterator<Item = (&'a str, &'a str)>,
+    has_connections: bool,
+) -> Result<(), String> {
+    if project_type == CENTER {
+        match (parts.next(), parts.next()) {
+            (Some((repo, CENTER)), None) if !has_connections && repo.eq_ignore_ascii_case(anchor) => {}
+            _ => return Err("a shared Center needs exactly its own Center repository and no vertical connections".into()),
+        }
+    } else if parts.any(|(_, role)| role == CENTER) {
+        return Err("a Center repository must belong to a Center project".into());
+    }
+    Ok(())
+}
 
 /// A branch name safe to hand to git and to use as a ref: non-empty, trimmed,
 /// no leading `-` / `/` / `.` per component, no whitespace, control or
@@ -466,6 +484,15 @@ pub fn validate_structure(
             return Err(format!("unknown repo role '{}'", r.role));
         }
     }
+    validate_center_parts(
+        &s.project.project_type,
+        github_name,
+        s.repos.iter().map(|r| (r.github.as_str(), r.role.as_str())),
+        !s.microservices.is_empty()
+            || s.topology
+                .as_ref()
+                .is_some_and(|p| !p.anchor.eq_ignore_ascii_case(github_name)),
+    )?;
     if s.microservices.iter().any(|m| !is_valid_free_text(m)) {
         return Err("a microservice name is empty or malformed".to_string());
     }
@@ -1601,6 +1628,11 @@ pub fn apply_structure_locally(
     if s.topology.is_some() || super::topology::has_source(db, repo_id)? {
         return Ok(());
     }
+    if s.project.project_type == CENTER {
+        return db
+            .apply_imported_center(repo_id, &called_name, &s.project.name)
+            .map_err(|e| e.to_string());
+    }
 
     let projects = db.list_projects().map_err(|e| e.to_string())?;
     let project = match projects
@@ -1744,6 +1776,26 @@ mod tests {
             topology: None,
             participants: vec![],
         }
+    }
+
+    #[test]
+    fn shared_center_must_be_the_only_repository_on_its_own_ref() {
+        let mut structure = sample();
+        structure.project.project_type = CENTER.into();
+        structure.microservices.clear();
+        structure.repos.truncate(1);
+        structure.repos[0].role = CENTER.into();
+        let admins = AdminVerified::default();
+        let written = serialize_structure(&structure);
+        let parsed = parse_structure(written.as_bytes()).unwrap();
+        assert_eq!(parsed, structure);
+        assert!(validate_structure(&parsed, "Owner/web", &admins).is_ok());
+        assert!(validate_structure(&parsed, "Owner/other", &admins).is_err());
+        structure.project.project_type = "standard".into();
+        assert!(validate_structure(&structure, "Owner/web", &admins).is_err());
+        structure.project.project_type = CENTER.into();
+        structure.repos.push(sample().repos.pop().unwrap());
+        assert!(validate_structure(&structure, "Owner/web", &admins).is_err());
     }
 
     fn req(login: &str) -> JoinRequest {

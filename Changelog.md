@@ -4,6 +4,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 
 ## [Unreleased]
 
+## [1.26.0] — 2026-12-12
+
+### Added
+- Create a Center with one repository and link it to any other repository through the existing peer channels. The in-app Help covers setup and exchange (F-000047).
+
+### Notes
+- A move into a Center cannot split an already published shared project. Leave the repository in its current project and link it to the Center instead. Shared Centers require Solo Dev Hub 1.26.0 or newer.
+
 ## [1.25.4] — 2026-12-11
 
 ### Fixed

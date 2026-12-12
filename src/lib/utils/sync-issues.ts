@@ -137,6 +137,7 @@ export function visibleSyncIssues(issues: SyncIssue[], background = false): Sync
         console.warn('Sync diagnostic:', issue);
         return false;
       case 'no_local_path':
+      case 'center_lane_conflict':
       case 'missing_counterpart':
         return !background;
       default:

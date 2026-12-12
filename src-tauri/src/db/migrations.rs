@@ -104,6 +104,7 @@ const MIGRATIONS: &[(i32, &str, MigrationFn)] = &[
         mig_v40_acceptance_auto_decided,
     ),
     (41, "shared_topology", mig_v41_shared_topology),
+    (42, "center_projects", mig_v42_center_projects),
 ];
 
 impl AppDb {
@@ -1254,6 +1255,109 @@ fn mig_v41_shared_topology(conn: &Connection) -> SqlResult<()> {
     )
 }
 
+fn mig_v42_center_projects(conn: &Connection) -> SqlResult<()> {
+    let foreign_keys: i64 = conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
+    conn.pragma_update(None, "foreign_keys", 0)?;
+    let result = (|| {
+        let tx = conn.unchecked_transaction()?;
+        let seq: i64 = tx.query_row(
+            "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'repositories'), 0)",
+            [],
+            |r| r.get(0),
+        )?;
+        tx.execute_batch(
+            "CREATE TABLE repositories_new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,
+                github_name TEXT UNIQUE,
+                github_url TEXT,
+                role TEXT CHECK(role IN ('server','client','test_client','admin_client','microservice','landing','tool','other','center')),
+                description TEXT,
+                language TEXT,
+                last_pushed_at DATETIME,
+                added_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                local_path TEXT,
+                github_id INTEGER,
+                deploy_target TEXT,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                bugs_migrated_at TEXT,
+                tasks_migrated_at TEXT,
+                deploy_repo_config TEXT NOT NULL DEFAULT '{}',
+                autocommit_branch TEXT,
+                codex_source_path TEXT,
+                shared_mode INTEGER NOT NULL DEFAULT 0,
+                shared_role TEXT CHECK (shared_role IN ('main','contributor','pending')),
+                shared_status TEXT,
+                shared_import TEXT,
+                share_specs INTEGER NOT NULL DEFAULT 1,
+                rule_proposals_mode TEXT NOT NULL DEFAULT 'auto'
+                    CHECK (rule_proposals_mode IN ('auto','manual'))
+             );
+             INSERT INTO repositories_new (
+                id, project_id, github_name, github_url, role, description, language,
+                last_pushed_at, added_at, updated_at, local_path, github_id, deploy_target,
+                sort_order, bugs_migrated_at, tasks_migrated_at, deploy_repo_config,
+                autocommit_branch, codex_source_path, shared_mode, shared_role,
+                shared_status, shared_import, share_specs, rule_proposals_mode
+             ) SELECT
+                id, project_id, github_name, github_url, role, description, language,
+                last_pushed_at, added_at, updated_at, local_path, github_id, deploy_target,
+                sort_order, bugs_migrated_at, tasks_migrated_at, deploy_repo_config,
+                autocommit_branch, codex_source_path, shared_mode, shared_role,
+                shared_status, shared_import, share_specs, rule_proposals_mode
+             FROM repositories;
+             DROP TABLE repositories;
+             ALTER TABLE repositories_new RENAME TO repositories;
+             CREATE UNIQUE INDEX idx_repositories_center_slot ON repositories(project_id)
+                WHERE role = 'center';
+             CREATE TRIGGER repositories_center_insert
+             BEFORE INSERT ON repositories
+             WHEN (NEW.role IS 'center') != EXISTS (
+                SELECT 1 FROM projects WHERE id = NEW.project_id AND project_type = 'center'
+             )
+             BEGIN SELECT RAISE(ABORT, 'center.invalid_role'); END;
+             CREATE TRIGGER repositories_center_update
+             BEFORE UPDATE OF role, project_id ON repositories
+             WHEN (NEW.role IS 'center') != EXISTS (
+                SELECT 1 FROM projects WHERE id = NEW.project_id AND project_type = 'center'
+             )
+             BEGIN SELECT RAISE(ABORT, 'center.invalid_role'); END;
+             CREATE TRIGGER project_microservices_center_insert
+             BEFORE INSERT ON project_microservices
+             WHEN EXISTS (
+                SELECT 1 FROM projects WHERE project_type = 'center'
+                  AND id IN (NEW.project_id, NEW.microservice_project_id)
+             )
+             BEGIN SELECT RAISE(ABORT, 'center.vertical_link'); END;",
+        )?;
+        tx.execute(
+            "INSERT INTO sqlite_sequence(name, seq)
+             SELECT 'repositories', ?1 WHERE NOT EXISTS
+                 (SELECT 1 FROM sqlite_sequence WHERE name = 'repositories')",
+            [seq],
+        )?;
+        tx.execute(
+            "UPDATE sqlite_sequence SET seq = MAX(seq, ?1) WHERE name = 'repositories'",
+            [seq],
+        )?;
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY),
+                Some("Repository rebuild left an invalid foreign key".into()),
+            ));
+        }
+        tx.pragma_update(None, "user_version", 42)?;
+        tx.commit()
+    })();
+    let restore = conn.pragma_update(None, "foreign_keys", foreign_keys);
+    result.and(restore)
+}
+
 fn mig_v40_acceptance_auto_decided(conn: &Connection) -> SqlResult<()> {
     // T-000264 S5 (v1.25.0): WHO decided — the owner by click or the
     // post-pass machine. The distinction must live on the row itself,
@@ -1329,6 +1433,53 @@ mod tests {
 
     fn make_db() -> AppDb {
         AppDb::new(PathBuf::from(":memory:")).unwrap()
+    }
+
+    #[test]
+    fn v42_preserves_dependents_and_repository_sequence() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", 1).unwrap();
+        for &(_, _, migrate) in MIGRATIONS.iter().take_while(|(v, _, _)| *v < 42) {
+            migrate(&conn).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO repositories (id, github_name, role, share_specs, shared_mode, rule_proposals_mode)
+               VALUES (1, 'octo/a', 'tool', 0, 1, 'manual'), (2, 'octo/b', 'tool', 1, 0, 'auto'),
+                      (100, 'octo/deleted', NULL, 1, 0, 'auto');
+             DELETE FROM repositories WHERE id = 100;
+             INSERT INTO peer_links (repo_a_id, repo_b_id, created_at) VALUES (1, 2, CURRENT_TIMESTAMP);",
+        ).unwrap();
+        mig_v42_center_projects(&conn).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM peer_links", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM repositories WHERE id = 1 AND role = 'tool'
+            AND share_specs = 0 AND shared_mode = 1 AND rule_proposals_mode = 'manual'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.pragma_query_value(None, "foreign_keys", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        conn.execute(
+            "INSERT INTO repositories (github_name) VALUES ('octo/new')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(conn.last_insert_rowid(), 101);
+        assert!(conn
+            .execute("UPDATE repositories SET role = 'center' WHERE id = 1", [])
+            .is_err());
     }
 
     /// T-000083: materialize a fresh, fully-migrated (and empty) database so
@@ -1671,7 +1822,7 @@ mod tests {
             let version: i32 = conn
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .unwrap();
-            assert_eq!(version, 41);
+            assert_eq!(version, 42);
         }
 
         // Upgrade path: a v34-shaped DB keeps its rows and they default to 1.
@@ -2090,7 +2241,7 @@ mod tests {
         let version: i32 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 41);
+        assert_eq!(version, 42);
 
         drop(conn);
         let _ = repo;
@@ -2157,7 +2308,7 @@ mod tests {
         let version: i32 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 41);
+        assert_eq!(version, 42);
     }
 
     #[test]

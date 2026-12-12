@@ -30,8 +30,8 @@ comments:
       microservice projects.
     columnComments:
       project_type: >-
-        Added v12, default 'standard'. No SQL CHECK — the legal vocabulary is
-        enforced in Rust only.
+        Added v12, default 'standard'. The Rust commands define the project
+        type vocabulary. A 'center' project holds at most one repository.
       sort_order: Manual ordering (v14); back-filled as id * 10 to leave gaps for inserts.
       auto_sync_enabled: v28 — 0/1 opt-in for the background auto-sync timer.
 
@@ -51,6 +51,8 @@ comments:
       role: >-
         'microservice' is still legal here but is legacy: v12 NULLed every such
         row when microservice became a project type rather than a repo role.
+        'center' is assigned on entry to a Center project; v42 enforces one
+        such repository per project and rejects the role outside a Center.
       deploy_target: Matches templates.language_key.
       deploy_repo_config: v25 — JSON map of repo-wide (not per-environment) deploy placeholder values.
       autocommit_branch: v28 — NULL means auto-commit is off for this repo.

@@ -42,6 +42,12 @@ CREATE TABLE "project_microservices" (
 | ---------------------------------------- | ------------------------------------------------- |
 | sqlite_autoindex_project_microservices_1 | PRIMARY KEY (project_id, microservice_project_id) |
 
+## Triggers
+
+| Name                                | Definition                                                                                                                                                                                                                                                                                                                                                                                        |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| project_microservices_center_insert | CREATE TRIGGER project_microservices_center_insert<br />             BEFORE INSERT ON project_microservices<br />             WHEN EXISTS (<br />                SELECT 1 FROM projects WHERE project_type = 'center'<br />                  AND id IN (NEW.project_id, NEW.microservice_project_id)<br />             )<br />             BEGIN SELECT RAISE(ABORT, 'center.vertical_link'); END |
+
 ## Relations
 
 ![er](project_microservices.svg)

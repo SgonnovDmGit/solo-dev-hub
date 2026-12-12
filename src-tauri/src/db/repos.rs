@@ -1,6 +1,7 @@
 // T-000094: repository CRUD + upsert with rename detection + repo_renames.
 // Moved from db.rs.
 
+use super::projects::{center_error, project_type, require_center_owner};
 use super::*;
 use std::collections::HashMap;
 use std::path::Path;
@@ -313,6 +314,7 @@ impl AppDb {
         role: Option<&str>,
     ) -> SqlResult<Repository> {
         let conn = self.conn.lock().unwrap();
+        let role = Self::center_destination_role(&conn, project_id, role, None)?;
         // F-025: new repo goes to the end of its project group — sort_order = MAX + 10.
         let max_order: i64 = if let Some(pid) = project_id {
             conn.query_row(
@@ -441,15 +443,32 @@ impl AppDb {
         role: Option<&str>,
     ) -> SqlResult<Repository> {
         let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
         // F-025: cross-project move places repo at the end of the new group (MAX + 10).
         // Preserves intra-group order for stayers; moved repo lands at bottom of target.
-        let current_pid: Option<i64> = conn
-            .query_row(
-                "SELECT project_id FROM repositories WHERE id = ?1",
-                rusqlite::params![id],
-                |row| row.get(0),
-            )
-            .unwrap_or(None);
+        let (current_pid, current_role): (Option<i64>, Option<String>) = tx.query_row(
+            "SELECT project_id, role FROM repositories WHERE id = ?1",
+            rusqlite::params![id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if current_role.as_deref() == Some(CENTER)
+            && (current_pid != project_id || role != Some(CENTER))
+        {
+            return Err(center_error("center.member_locked"));
+        }
+        let role = Self::center_destination_role(&tx, project_id, role, Some(id))?;
+        if role == Some(CENTER) && current_pid != project_id {
+            require_center_owner(&tx, id)?;
+            if let (Some(source_id), Some(target_id)) = (current_pid, project_id) {
+                Self::require_center_move_without_vertical_links(
+                    &tx,
+                    source_id,
+                    id,
+                    current_role.as_deref(),
+                )?;
+                Self::move_center_anchor(&tx, source_id, target_id, id)?;
+            }
+        }
         let group_changed = current_pid != project_id;
         if group_changed {
             let max_order: i64 = if let Some(pid) = project_id {
@@ -468,22 +487,86 @@ impl AppDb {
                 .unwrap_or(0)
             };
             let new_order = max_order + 10;
-            conn.execute(
+            tx.execute(
                 "UPDATE repositories SET project_id = ?1, role = ?2, sort_order = ?3, updated_at = CURRENT_TIMESTAMP WHERE id = ?4",
                 rusqlite::params![project_id, role, new_order, id],
             )?;
         } else {
-            conn.execute(
+            tx.execute(
                 "UPDATE repositories SET project_id = ?1, role = ?2, updated_at = CURRENT_TIMESTAMP WHERE id = ?3",
                 rusqlite::params![project_id, role, id],
             )?;
         }
-        conn.query_row(
+        let updated = tx.query_row(
             "SELECT id, project_id, github_name, github_url, role, description, language, last_pushed_at, added_at, updated_at, local_path, github_id, deploy_target
              FROM repositories WHERE id = ?1",
             rusqlite::params![id],
             row_to_repo,
-        )
+        )?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    fn center_destination_role<'a>(
+        conn: &Connection,
+        project_id: Option<i64>,
+        role: Option<&'a str>,
+        repo_id: Option<i64>,
+    ) -> SqlResult<Option<&'a str>> {
+        if let Some(project_id) = project_id {
+            if project_type(conn, project_id)? == CENTER {
+                let occupied = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM repositories WHERE project_id = ?1 AND id IS NOT ?2)",
+                    rusqlite::params![project_id, repo_id],
+                    |r| r.get::<_, bool>(0),
+                )?;
+                if occupied {
+                    return Err(center_error("center.slot_occupied"));
+                }
+                return Ok(Some(CENTER));
+            }
+        }
+        if role == Some(CENTER) {
+            return Err(center_error("center.invalid_role"));
+        }
+        Ok(role)
+    }
+
+    fn require_center_move_without_vertical_links(
+        conn: &Connection,
+        project_id: i64,
+        repo_id: i64,
+        role: Option<&str>,
+    ) -> SqlResult<()> {
+        let linked: bool = match role {
+            Some("server" | "admin_client") => {
+                let is_server = role == Some("server");
+                conn.query_row(
+                    "SELECT (?2 AND EXISTS (
+                        SELECT 1 FROM repositories WHERE project_id = ?1 AND id != ?3
+                          AND role IN ('client','test_client','admin_client')
+                     )) OR EXISTS (
+                        SELECT 1 FROM project_microservices pm JOIN projects target
+                          ON target.id = pm.microservice_project_id
+                        WHERE (pm.project_id = ?1 OR pm.microservice_project_id = ?1)
+                          AND (?2 OR target.project_type = 'codex')
+                     )",
+                    rusqlite::params![project_id, is_server, repo_id],
+                    |r| r.get(0),
+                )?
+            }
+            Some("client" | "test_client") => conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM repositories
+                                WHERE project_id = ?1 AND role = 'server')",
+                [project_id],
+                |r| r.get(0),
+            )?,
+            _ => false,
+        };
+        if linked {
+            return Err(center_error("center.vertical_link"));
+        }
+        Ok(())
     }
 
     pub fn list_repos_by_project(&self, project_id: Option<i64>) -> SqlResult<Vec<Repository>> {
@@ -540,6 +623,13 @@ impl AppDb {
 
     pub fn delete_repository(&self, id: i64) -> SqlResult<()> {
         let conn = self.conn.lock().unwrap();
+        if conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM repositories WHERE id = ?1 AND role = 'center')",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(center_error("center.member_locked"));
+        }
         conn.execute(
             "DELETE FROM repositories WHERE id = ?1",
             rusqlite::params![id],

@@ -15,6 +15,7 @@ export const SYNC_ISSUE_CODES = [
   'missing_counterpart',
   'managed_file_failed',
   'peer_channel_failed',
+  'center_lane_conflict',
   'version_conflict',
   'rule_conflict',
   'req_auto_close_failed',

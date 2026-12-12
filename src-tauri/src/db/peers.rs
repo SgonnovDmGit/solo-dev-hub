@@ -51,6 +51,30 @@ fn equality_level(role: &str) -> &str {
 }
 
 impl AppDb {
+    pub(crate) fn vertical_inoutbox_neighbors(&self, id: i64) -> SqlResult<Vec<Repository>> {
+        let ids = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT other.id FROM repositories local JOIN repositories other
+                   ON other.id != local.id
+                 WHERE local.id = ?1 AND (
+                   (local.project_id = other.project_id AND (
+                     (local.role = 'server' AND other.role IN ('client','admin_client','test_client'))
+                     OR (other.role = 'server' AND local.role IN ('client','admin_client','test_client'))
+                   )) OR EXISTS (
+                     SELECT 1 FROM project_microservices m JOIN projects p ON p.id = m.microservice_project_id
+                     WHERE ((m.project_id = local.project_id AND m.microservice_project_id = other.project_id)
+                        OR (m.project_id = other.project_id AND m.microservice_project_id = local.project_id))
+                     AND local.role = other.role AND (local.role = 'server' OR (local.role = 'admin_client' AND p.project_type = 'codex'))
+                   )
+                 )",
+            )?;
+            let rows = stmt.query_map([id], |r| r.get::<_, i64>(0))?;
+            rows.collect::<SqlResult<Vec<_>>>()?
+        };
+        ids.into_iter().map(|id| self.get_repository(id)).collect()
+    }
+
     /// T-000201: are these two repositories actually equals?
     ///
     /// Equality is an exact role match plus a matching project type. Role alone
@@ -66,11 +90,28 @@ impl AppDb {
     ///
     /// Returns the reason as an `Err` so both the guard and the dialog can show
     /// the same explanation instead of silently hiding a choice.
-    pub fn check_peers_are_equal(&self, a_id: i64, b_id: i64) -> Result<(), String> {
-        let a = self.get_repository(a_id).map_err(|e| e.to_string())?;
-        let b = self.get_repository(b_id).map_err(|e| e.to_string())?;
-        let ra = a.role.as_deref().unwrap_or("");
-        let rb = b.role.as_deref().unwrap_or("");
+    fn check_peers_are_equal(conn: &Connection, a_id: i64, b_id: i64) -> Result<(), String> {
+        if a_id == b_id {
+            return Err("A repository cannot be its own peer".to_string());
+        }
+        let facts = |id| -> Result<(Option<String>, Option<String>), String> {
+            conn.query_row(
+                "SELECT r.role, p.project_type FROM repositories r LEFT JOIN projects p
+                    ON p.id = r.project_id WHERE r.id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| e.to_string())
+        };
+        let (ra, ta) = facts(a_id)?;
+        let (rb, tb) = facts(b_id)?;
+        let ra = ra.as_deref().unwrap_or("");
+        let rb = rb.as_deref().unwrap_or("");
+        if (ra == CENTER && ta.as_deref() == Some(CENTER))
+            || (rb == CENTER && tb.as_deref() == Some(CENTER))
+        {
+            return Ok(());
+        }
         if ra.is_empty() || rb.is_empty() {
             return Err("Both peers need a role before they can be linked".to_string());
         }
@@ -91,8 +132,12 @@ impl AppDb {
                 ra, rb
             ));
         }
-        let ta = self.project_type_of_repo(a_id)?;
-        let tb = self.project_type_of_repo(b_id)?;
+        let (Some(ta), Some(tb)) = (ta, tb) else {
+            return Err(
+                "Both peers must belong to a project — an unassigned repository has no level"
+                    .into(),
+            );
+        };
         if ta != tb {
             return Err(format!(
                 "Peers must sit in the same kind of project, and these do not: `{}` and `{}`",
@@ -102,36 +147,15 @@ impl AppDb {
         Ok(())
     }
 
-    /// The `project_type` of the project this repository belongs to. An
-    /// unassigned repository has no level to compare, which is itself the
-    /// reason it cannot be paired.
-    fn project_type_of_repo(&self, repo_id: i64) -> Result<String, String> {
-        let conn = self.conn.lock().unwrap();
-        conn.query_row(
-            "SELECT p.project_type FROM repositories r
-               JOIN projects p ON p.id = r.project_id
-              WHERE r.id = ?1",
-            rusqlite::params![repo_id],
-            |row| row.get::<_, String>(0),
-        )
-        .map_err(|_| {
-            "Both peers must belong to a project — an unassigned repository has no level"
-                .to_string()
-        })
-    }
-
     /// Declare two repositories to be peers. Symmetric — argument order is
     /// irrelevant, the pair is normalised before insert. Idempotent: linking an
     /// already-linked pair is a no-op, not an error.
     pub fn add_peer_link(&self, repo_a_id: i64, repo_b_id: i64) -> Result<(), String> {
-        if repo_a_id == repo_b_id {
-            return Err("A repository cannot be its own peer".to_string());
-        }
         // T-000201: enforced in the store, not only in the dialog. A UI filter
         // is a convenience that can be bypassed; the contract has to hold here.
-        self.check_peers_are_equal(repo_a_id, repo_b_id)?;
         let (a, b) = normalize_pair(repo_a_id, repo_b_id);
         let conn = self.conn.lock().unwrap();
+        Self::check_peers_are_equal(&conn, repo_a_id, repo_b_id)?;
         conn.execute(
             "INSERT OR IGNORE INTO peer_links (repo_a_id, repo_b_id, created_at)
              VALUES (?1, ?2, ?3)",

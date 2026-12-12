@@ -224,6 +224,14 @@ fn validate_payload(
     identity: &Identity,
     s: &ss::ProjectStructure,
 ) -> Result<(), String> {
+    ss::validate_center_parts(
+        &p.project_type,
+        &identity.pointer.anchor,
+        p.parts
+            .iter()
+            .map(|part| (part.github.as_str(), part.role.as_str())),
+        !p.connections.is_empty() || !p.routes.is_empty(),
+    )?;
     if p.format != FORMAT
         || p.project_uuid != identity.pointer.project_uuid
         || !ss::is_valid_free_text(&p.name)
@@ -803,6 +811,12 @@ pub(crate) fn maintain_owner(
         return Err("the pinned anchor's shared owner binding is unavailable".into());
     }
     let desired = ss::build_structure(db, repo.id, login, Some(&committed))?;
+    if desired.project.project_type == crate::models::CENTER
+        && committed.project.project_type != crate::models::CENTER
+        && !super::shared::center_writers_ready(git, root, &committed)
+    {
+        return Ok(false);
+    }
     let before = if is_anchor && git_sync::blob_sha_at(git, root, tip, PATH)?.is_some() {
         let payload = read_payload(git, root, tip)?;
         validate_payload(&payload, &identity, &committed)?;
@@ -820,7 +834,9 @@ pub(crate) fn maintain_owner(
         // Legacy links can be name-only, including projects the canonical
         // graph cannot identify by a checked repo. Do not introduce them
         // via the paired project.json write; topology.json owns new links.
-        built.microservices = committed.microservices.clone();
+        if built.project.project_type != crate::models::CENTER {
+            built.microservices = committed.microservices.clone();
+        }
         built
     } else {
         // A sibling carries a pointer, not a second graph. In particular

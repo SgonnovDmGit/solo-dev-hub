@@ -11,7 +11,7 @@ pub fn create_project(
     description: Option<String>,
     project_type: String,
 ) -> Result<Project, String> {
-    if project_type != "standard" && project_type != "microservice" && project_type != "codex" {
+    if !PROJECT_TYPES.contains(&project_type.as_str()) {
         return Err(format!("Invalid project_type: {}", project_type));
     }
     db.create_project(&name, description.as_deref(), &project_type)
