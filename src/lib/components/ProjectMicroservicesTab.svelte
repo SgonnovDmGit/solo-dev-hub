@@ -129,7 +129,11 @@
   }
 
   $effect(() => {
-    if (project) { loadMicroservices(); loadCodices(); loadPeers(); }
+    if (project.project_type !== 'center') {
+      loadMicroservices();
+      loadCodices();
+    }
+    loadPeers();
   });
 
   $effect(() => {
@@ -166,6 +170,7 @@
   }
 </script>
 
+{#if project.project_type !== 'center'}
 <RemoteReqConnections projectId={project.id} projectType={project.project_type}
   microservices={allMicroserviceProjects.filter(ms => connectedMicroserviceIds.includes(ms.id))} />
 
@@ -246,6 +251,8 @@
   {/if}
 </div>
 
+{/if}
+
 <!-- T-000193: peer channels (InOutBox) — pairs of equals, derived or explicit -->
 <div class="microservices-section">
   <div class="section-label">🤝 {$tStore('project.peerChannels' as any)} <span class="tab-count">{peerChannels.length}</span></div>
@@ -253,7 +260,6 @@
   {#if peerChannels.length === 0}
     <div class="empty-repos">
       <div class="empty-title">{$tStore('project.noPeerChannels' as any)}</div>
-      <div class="empty-hint">{$tStore('project.noPeerChannelsHint' as any)}</div>
     </div>
   {:else}
     <div class="microservice-list">

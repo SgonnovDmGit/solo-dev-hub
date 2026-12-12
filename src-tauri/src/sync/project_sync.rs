@@ -641,6 +641,10 @@ fn sync_client_to_server(
 ) {
     let srv_name = srv.display_name();
     for client in clients {
+        if let Some(issue) = sync::peer_channels::center_lane_conflict(db, client, srv) {
+            c.push(issue);
+            continue;
+        }
         if let Some(ref client_path) = client.local_path {
             let client_base = Path::new(client_path);
             // B-001: skip clients whose folder was moved/deleted.
@@ -854,6 +858,10 @@ fn sync_server_to_microservice(
                 continue;
             }
         };
+        if let Some(issue) = sync::peer_channels::center_lane_conflict(db, srv, &ms_server_repo) {
+            c.push(issue);
+            continue;
+        }
         let ms_path = match ms_server_repo.local_path.as_deref() {
             Some(p) => p,
             None => {
@@ -1242,6 +1250,12 @@ fn sync_microservice_to_parents(
                     report_no_local_path(db, c, parent_server);
                     continue;
                 };
+                if let Some(issue) =
+                    sync::peer_channels::center_lane_conflict(db, parent_server, ms_server)
+                {
+                    c.push(issue);
+                    continue;
+                }
                 let parent_base = Path::new(parent_local);
                 if sync::ensure_root_exists(parent_base).is_err() {
                     c.push(root_missing(parent_server));
@@ -1508,6 +1522,10 @@ fn sweep_codex_roots(
 /// layout to migrate), and a svod carries no api contract (its practices ship
 /// via the separate broadcast pass).
 fn sync_req_pair(db: &AppDb, sender: &Repository, recipient: &Repository, c: &mut SyncCounters) {
+    if let Some(issue) = sync::peer_channels::center_lane_conflict(db, sender, recipient) {
+        c.push(issue);
+        return;
+    }
     let sender_base = Path::new(sender.local_path.as_deref().unwrap());
     let recipient_base = Path::new(recipient.local_path.as_deref().unwrap());
 
@@ -1881,7 +1899,9 @@ pub(super) fn run_project_sync_with_activation(
         let Some(path) = repo.local_path.as_deref() else {
             // B-000002: surface silently-skipped repos so user sees why project.md /
             // CLAUDE.md / .gitignore weren't written for this repo.
-            report_no_local_path(db, &mut c, repo);
+            if repo.role.as_deref() != Some(crate::models::CENTER) {
+                report_no_local_path(db, &mut c, repo);
+            }
             continue;
         };
         let base = Path::new(path);
@@ -2150,6 +2170,83 @@ mod tests {
     // the folder name used in the REQ paths.
     fn make_db() -> AppDb {
         AppDb::new(PathBuf::from(":memory:")).unwrap()
+    }
+
+    #[test]
+    fn center_project_sync_delivers_and_distinguishes_unset_and_missing_checkouts() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("portfolio.db");
+        let db = AppDb::new(db_path.clone()).unwrap();
+        let ordinary = db.create_project("Product", None, "standard").unwrap();
+        let project = db
+            .create_project("Support", None, crate::models::CENTER)
+            .unwrap();
+        assert!(db
+            .list_repos_by_project(Some(project.id))
+            .unwrap()
+            .is_empty());
+        let repo = db
+            .upsert_repository("owner/support", None, None, None, None, None)
+            .unwrap();
+        let center = db.bump_repo_id(repo.id);
+        db.assign_repository(center, Some(ordinary.id), Some("tool"))
+            .unwrap();
+        db.assign_repository(center, Some(project.id), Some("tool"))
+            .unwrap();
+        let peer = db
+            .upsert_repository("owner/notes", None, None, None, None, None)
+            .unwrap();
+        let peer = db.bump_repo_id(peer.id);
+        db.add_peer_link(center, peer).unwrap();
+
+        let support = temp.path().join("support");
+        let notes = temp.path().join("notes");
+        let missing = temp.path().join("missing");
+        fs::create_dir(&support).unwrap();
+        fs::create_dir(&notes).unwrap();
+
+        for (id, label, other_id, other_path) in [
+            (center, "support", peer, &notes),
+            (peer, "notes", center, &support),
+        ] {
+            db.set_repo_local_path(other_id, other_path.to_str())
+                .unwrap();
+            db.set_repo_local_path(id, None).unwrap();
+            let pending = run_project_sync_in(&db, project.id, None).unwrap();
+            assert!(!pending
+                .errors
+                .iter()
+                .any(|e| matches!(e.code, Code::NoLocalPath | Code::RootMissing)));
+
+            db.set_repo_local_path(id, missing.to_str()).unwrap();
+            let configured = run_project_sync_in(&db, project.id, None).unwrap();
+            assert!(configured
+                .errors
+                .iter()
+                .any(|e| e.code == Code::RootMissing && e.subject == label));
+            assert!(!missing.exists());
+        }
+
+        db.set_repo_local_path(peer, notes.to_str()).unwrap();
+        for (root, remote, name) in [
+            (&support, "notes", "NOTE-001.md"),
+            (&notes, "support", "NOTE-002.md"),
+        ] {
+            let outbox = sync::outbox_dir(root, remote);
+            fs::create_dir_all(&outbox).unwrap();
+            fs::write(outbox.join(name), name).unwrap();
+        }
+        drop(db);
+        let db = AppDb::new(db_path).unwrap();
+        run_project_sync_in(&db, project.id, None).unwrap();
+        assert_eq!(
+            fs::read_to_string(sync::inbox_dir(&notes, "support").join("NOTE-001.md")).unwrap(),
+            "NOTE-001.md"
+        );
+        assert_eq!(
+            fs::read_to_string(sync::inbox_dir(&support, "notes").join("NOTE-002.md")).unwrap(),
+            "NOTE-002.md"
+        );
     }
 
     /// T-000205 end-to-end, through the real orchestrator: an agent hands a rule

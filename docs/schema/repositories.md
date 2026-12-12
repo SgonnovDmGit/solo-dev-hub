@@ -9,23 +9,33 @@ A repository belonging to at most one project. May be GitHub-backed or local-onl
 
 ```sql
 CREATE TABLE "repositories" (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,
-            github_name TEXT UNIQUE,
-            github_url TEXT,
-            role TEXT CHECK(role IN ('server','client','test_client','admin_client','microservice','landing','tool','other')),
-            description TEXT,
-            language TEXT,
-            last_pushed_at DATETIME,
-            added_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-            local_path TEXT,
-            github_id INTEGER,
-            deploy_target TEXT
-         , sort_order INTEGER NOT NULL DEFAULT 0, bugs_migrated_at TEXT, tasks_migrated_at TEXT, deploy_repo_config TEXT NOT NULL DEFAULT '{}', autocommit_branch TEXT, codex_source_path TEXT, shared_mode INTEGER NOT NULL DEFAULT 0, shared_role TEXT
-             CHECK (shared_role IN ('main','contributor','pending')), shared_status TEXT, shared_import TEXT, share_specs INTEGER NOT NULL DEFAULT 1, rule_proposals_mode
-             TEXT NOT NULL DEFAULT 'auto'
-             CHECK (rule_proposals_mode IN ('auto', 'manual')))
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,
+                github_name TEXT UNIQUE,
+                github_url TEXT,
+                role TEXT CHECK(role IN ('server','client','test_client','admin_client','microservice','landing','tool','other','center')),
+                description TEXT,
+                language TEXT,
+                last_pushed_at DATETIME,
+                added_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                local_path TEXT,
+                github_id INTEGER,
+                deploy_target TEXT,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                bugs_migrated_at TEXT,
+                tasks_migrated_at TEXT,
+                deploy_repo_config TEXT NOT NULL DEFAULT '{}',
+                autocommit_branch TEXT,
+                codex_source_path TEXT,
+                shared_mode INTEGER NOT NULL DEFAULT 0,
+                shared_role TEXT CHECK (shared_role IN ('main','contributor','pending')),
+                shared_status TEXT,
+                shared_import TEXT,
+                share_specs INTEGER NOT NULL DEFAULT 1,
+                rule_proposals_mode TEXT NOT NULL DEFAULT 'auto'
+                    CHECK (rule_proposals_mode IN ('auto','manual'))
+             )
 ```
 
 </details>
@@ -38,7 +48,7 @@ CREATE TABLE "repositories" (
 | project_id          | INTEGER  |                   | true     |                                                                                                                                                                                                                                                                                                                                                                                                                                               | [projects](projects.md) | ON DELETE SET NULL — the only non-cascading FK in the schema. Deleting a project orphans its repositories rather than destroying them.                                                                                                                                                   |
 | github_name         | TEXT     |                   | true     |                                                                                                                                                                                                                                                                                                                                                                                                                                               |                         | UNIQUE, and nullable since v13 so local-only repos (never pushed to GitHub) can exist. The last path segment is the canonical folder name used for all cross-repo doc folders.                                                                                                           |
 | github_url          | TEXT     |                   | true     |                                                                                                                                                                                                                                                                                                                                                                                                                                               |                         |                                                                                                                                                                                                                                                                                          |
-| role                | TEXT     |                   | true     |                                                                                                                                                                                                                                                                                                                                                                                                                                               |                         | 'microservice' is still legal here but is legacy: v12 NULLed every such row when microservice became a project type rather than a repo role.                                                                                                                                             |
+| role                | TEXT     |                   | true     |                                                                                                                                                                                                                                                                                                                                                                                                                                               |                         | 'microservice' is still legal here but is legacy: v12 NULLed every such row when microservice became a project type rather than a repo role. 'center' is assigned on entry to a Center project; v42 enforces one such repository per project and rejects the role outside a Center.      |
 | description         | TEXT     |                   | true     |                                                                                                                                                                                                                                                                                                                                                                                                                                               |                         |                                                                                                                                                                                                                                                                                          |
 | language            | TEXT     |                   | true     |                                                                                                                                                                                                                                                                                                                                                                                                                                               |                         |                                                                                                                                                                                                                                                                                          |
 | last_pushed_at      | DATETIME |                   | true     |                                                                                                                                                                                                                                                                                                                                                                                                                                               |                         |                                                                                                                                                                                                                                                                                          |
@@ -62,20 +72,28 @@ CREATE TABLE "repositories" (
 
 ## Constraints
 
-| Name                            | Type        | Definition                                                                                              |
-| ------------------------------- | ----------- | ------------------------------------------------------------------------------------------------------- |
-| id                              | PRIMARY KEY | PRIMARY KEY (id)                                                                                        |
-| - (Foreign key ID: 0)           | FOREIGN KEY | FOREIGN KEY (project_id) REFERENCES projects (id) ON UPDATE NO ACTION ON DELETE SET NULL MATCH NONE     |
-| sqlite_autoindex_repositories_1 | UNIQUE      | UNIQUE (github_name)                                                                                    |
-| -                               | CHECK       | CHECK(role IN ('server','client','test_client','admin_client','microservice','landing','tool','other')) |
-| -                               | CHECK       | CHECK (shared_role IN ('main','contributor','pending'))                                                 |
-| -                               | CHECK       | CHECK (rule_proposals_mode IN ('auto', 'manual'))                                                       |
+| Name                            | Type        | Definition                                                                                                       |
+| ------------------------------- | ----------- | ---------------------------------------------------------------------------------------------------------------- |
+| id                              | PRIMARY KEY | PRIMARY KEY (id)                                                                                                 |
+| - (Foreign key ID: 0)           | FOREIGN KEY | FOREIGN KEY (project_id) REFERENCES projects (id) ON UPDATE NO ACTION ON DELETE SET NULL MATCH NONE              |
+| sqlite_autoindex_repositories_1 | UNIQUE      | UNIQUE (github_name)                                                                                             |
+| -                               | CHECK       | CHECK(role IN ('server','client','test_client','admin_client','microservice','landing','tool','other','center')) |
+| -                               | CHECK       | CHECK (shared_role IN ('main','contributor','pending'))                                                          |
+| -                               | CHECK       | CHECK (rule_proposals_mode IN ('auto','manual'))                                                                 |
 
 ## Indexes
 
-| Name                            | Definition           |
-| ------------------------------- | -------------------- |
-| sqlite_autoindex_repositories_1 | UNIQUE (github_name) |
+| Name                            | Definition                                                                                                              |
+| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| idx_repositories_center_slot    | CREATE UNIQUE INDEX idx_repositories_center_slot ON repositories(project_id)<br />                WHERE role = 'center' |
+| sqlite_autoindex_repositories_1 | UNIQUE (github_name)                                                                                                    |
+
+## Triggers
+
+| Name                       | Definition                                                                                                                                                                                                                                                                                                                                                            |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| repositories_center_insert | CREATE TRIGGER repositories_center_insert<br />             BEFORE INSERT ON repositories<br />             WHEN (NEW.role IS 'center') != EXISTS (<br />                SELECT 1 FROM projects WHERE id = NEW.project_id AND project_type = 'center'<br />             )<br />             BEGIN SELECT RAISE(ABORT, 'center.invalid_role'); END                     |
+| repositories_center_update | CREATE TRIGGER repositories_center_update<br />             BEFORE UPDATE OF role, project_id ON repositories<br />             WHEN (NEW.role IS 'center') != EXISTS (<br />                SELECT 1 FROM projects WHERE id = NEW.project_id AND project_type = 'center'<br />             )<br />             BEGIN SELECT RAISE(ABORT, 'center.invalid_role'); END |
 
 ## Relations
 

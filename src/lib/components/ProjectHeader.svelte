@@ -1,9 +1,11 @@
 <script lang="ts">
   import { editProject, removeProject, loadProjects } from '$lib/stores/projects';
+  import { loadAllRepos } from '$lib/stores/repos';
   import { updateProjectType, setProjectAutoSync } from '$lib/api/tauri-commands';
   import { selectedProjectId, currentScreen, addToast } from '$lib/stores/ui';
   import { tStore } from '$lib/i18n';
-  import type { Project } from '$lib/types';
+  import type { Project, ProjectType } from '$lib/types';
+  import { centerErrorMessage } from '$lib/utils/center-errors';
   import ConfirmDialog from './ConfirmDialog.svelte';
 
   interface Props {
@@ -30,7 +32,7 @@
 
   // Type-change confirm
   let showTypeChangeConfirm = $state(false);
-  let pendingNewType = $state<'standard' | 'microservice' | 'codex'>('standard');
+  let pendingNewType = $state<ProjectType>('standard');
 
   function startEditName() {
     editNameValue = project.name;
@@ -75,7 +77,7 @@
 
   // B-003: select-based type change — open ConfirmDialog with chosen value
   function handleTypeSelectChange(e: Event) {
-    const newType = (e.target as HTMLSelectElement).value as 'standard' | 'microservice' | 'codex';
+    const newType = (e.target as HTMLSelectElement).value as ProjectType;
     if (newType === project.project_type) return;
     pendingNewType = newType;
     showTypeChangeConfirm = true;
@@ -87,9 +89,9 @@
     try {
       await updateProjectType(project.id, pendingNewType);
       addToast($tStore('toast.projectTypeChanged' as any), 'success');
-      await loadProjects();
+      await Promise.all([loadProjects(), loadAllRepos()]);
     } catch (err) {
-      addToast(String(err), 'error');
+      addToast(centerErrorMessage(err) ?? String(err), 'error');
     } finally {
       showTypeChangeConfirm = false;
     }
@@ -169,8 +171,9 @@
         onchange={handleTypeSelectChange}
       >
         <option value="standard" disabled={hasParents}>📁 {$tStore('project.typeStandard' as any)}</option>
-        <option value="microservice">⚙ {$tStore('project.typeMicroservice' as any)}</option>
-        <option value="codex">📚 {$tStore('project.typeCodex' as any)}</option>
+        <option value="microservice" disabled={project.project_type === 'center'}>⚙ {$tStore('project.typeMicroservice' as any)}</option>
+        <option value="codex" disabled={project.project_type === 'center'}>📚 {$tStore('project.typeCodex' as any)}</option>
+        <option value="center" disabled={hasParents}>{$tStore('project.typeCenter')}</option>
       </select>
       {#if hasParents}
         <span class="type-lock-icon" aria-hidden="true" title={$tStore('project.changeTypeDisabled' as any)}>🔒</span>
@@ -229,7 +232,7 @@
 {#if showTypeChangeConfirm && project}
   <ConfirmDialog
     title={$tStore('project.changeType' as any)}
-    message={$tStore('project.changeTypeConfirm' as any).replace('{0}', pendingNewType === 'microservice' ? $tStore('project.typeMicroservice' as any) : pendingNewType === 'codex' ? $tStore('project.typeCodex' as any) : $tStore('project.typeStandard' as any))}
+    message={$tStore('project.changeTypeConfirm' as any).replace('{0}', pendingNewType === 'center' ? $tStore('project.typeCenter') : pendingNewType === 'microservice' ? $tStore('project.typeMicroservice' as any) : pendingNewType === 'codex' ? $tStore('project.typeCodex' as any) : $tStore('project.typeStandard' as any))}
     onConfirm={confirmTypeChange}
     onCancel={() => (showTypeChangeConfirm = false)}
   />

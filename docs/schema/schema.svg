@@ -12,36 +12,36 @@
 <!-- projects -->
 <g id="node1" class="node">
 <title>projects</title>
-<polygon fill="#efefef" stroke="none" points="7799.39,-258.8 7799.39,-304.8 8529.21,-304.8 8529.21,-258.8 7799.39,-258.8"/>
-<polygon fill="none" stroke="black" points="7799.39,-258.8 7799.39,-304.8 8529.21,-304.8 8529.21,-258.8 7799.39,-258.8"/>
-<text text-anchor="start" x="8101.18" y="-282.6" font-family="Arial Bold" font-size="18.00">projects</text>
-<text text-anchor="start" x="8158.16" y="-282.6" font-family="Arial" font-size="14.00">    </text>
-<text text-anchor="start" x="8189.28" y="-282.6" font-family="Arial" font-size="14.00" fill="#666666">[table]</text>
-<text text-anchor="start" x="7875.22" y="-268.2" font-family="Arial" font-size="14.00" fill="#333333">A portfolio project — the unit that groups repositories and can consume microservice projects.</text>
-<polygon fill="none" stroke="black" points="7799.39,-228 7799.39,-258.8 8529.21,-258.8 8529.21,-228 7799.39,-228"/>
-<text text-anchor="start" x="7806.39" y="-240.2" font-family="Arial" font-size="14.00">id </text>
-<text text-anchor="start" x="7821.17" y="-240.2" font-family="Arial" font-size="14.00" fill="#666666">[INTEGER]</text>
-<polygon fill="none" stroke="black" points="7799.39,-197.2 7799.39,-228 8529.21,-228 8529.21,-197.2 7799.39,-197.2"/>
-<text text-anchor="start" x="7806.39" y="-209.4" font-family="Arial" font-size="14.00">name </text>
-<text text-anchor="start" x="7845.3" y="-209.4" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
-<polygon fill="none" stroke="black" points="7799.39,-166.4 7799.39,-197.2 8529.21,-197.2 8529.21,-166.4 7799.39,-166.4"/>
-<text text-anchor="start" x="7806.39" y="-178.6" font-family="Arial" font-size="14.00">description </text>
-<text text-anchor="start" x="7877.98" y="-178.6" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
-<polygon fill="none" stroke="black" points="7799.39,-135.6 7799.39,-166.4 8529.21,-166.4 8529.21,-135.6 7799.39,-135.6"/>
-<text text-anchor="start" x="7806.39" y="-147.8" font-family="Arial" font-size="14.00">created_at </text>
-<text text-anchor="start" x="7876.44" y="-147.8" font-family="Arial" font-size="14.00" fill="#666666">[DATETIME]</text>
-<polygon fill="none" stroke="black" points="7799.39,-104.8 7799.39,-135.6 8529.21,-135.6 8529.21,-104.8 7799.39,-104.8"/>
-<text text-anchor="start" x="7806.39" y="-117" font-family="Arial" font-size="14.00">project_type </text>
-<text text-anchor="start" x="7886.55" y="-117" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
-<text text-anchor="start" x="7930.11" y="-117" font-family="Arial" font-size="14.00"> Added v12, default &#39;standard&#39;. No SQL CHECK — the legal vocabulary is enforced in Rust only.</text>
-<polygon fill="none" stroke="black" points="7799.39,-74 7799.39,-104.8 8529.21,-104.8 8529.21,-74 7799.39,-74"/>
-<text text-anchor="start" x="7806.39" y="-86.2" font-family="Arial" font-size="14.00">sort_order </text>
-<text text-anchor="start" x="7874.08" y="-86.2" font-family="Arial" font-size="14.00" fill="#666666">[INTEGER]</text>
-<text text-anchor="start" x="7944.09" y="-86.2" font-family="Arial" font-size="14.00"> Manual ordering (v14); back&#45;filled as id * 10 to leave gaps for inserts.</text>
-<polygon fill="none" stroke="black" points="7799.39,-43.2 7799.39,-74 8529.21,-74 8529.21,-43.2 7799.39,-43.2"/>
-<text text-anchor="start" x="7806.39" y="-55.4" font-family="Arial" font-size="14.00">auto_sync_enabled </text>
-<text text-anchor="start" x="7931.71" y="-55.4" font-family="Arial" font-size="14.00" fill="#666666">[INTEGER]</text>
-<text text-anchor="start" x="8001.72" y="-55.4" font-family="Arial" font-size="14.00"> v28 — 0/1 opt&#45;in for the background auto&#45;sync timer.</text>
+<polygon fill="#efefef" stroke="none" points="5069.76,-258.8 5069.76,-304.8 6036.84,-304.8 6036.84,-258.8 5069.76,-258.8"/>
+<polygon fill="none" stroke="black" points="5069.76,-258.8 5069.76,-304.8 6036.84,-304.8 6036.84,-258.8 5069.76,-258.8"/>
+<text text-anchor="start" x="5490.18" y="-282.6" font-family="Arial Bold" font-size="18.00">projects</text>
+<text text-anchor="start" x="5547.16" y="-282.6" font-family="Arial" font-size="14.00">    </text>
+<text text-anchor="start" x="5578.28" y="-282.6" font-family="Arial" font-size="14.00" fill="#666666">[table]</text>
+<text text-anchor="start" x="5264.22" y="-268.2" font-family="Arial" font-size="14.00" fill="#333333">A portfolio project — the unit that groups repositories and can consume microservice projects.</text>
+<polygon fill="none" stroke="black" points="5069.76,-228 5069.76,-258.8 6036.84,-258.8 6036.84,-228 5069.76,-228"/>
+<text text-anchor="start" x="5076.76" y="-240.2" font-family="Arial" font-size="14.00">id </text>
+<text text-anchor="start" x="5091.55" y="-240.2" font-family="Arial" font-size="14.00" fill="#666666">[INTEGER]</text>
+<polygon fill="none" stroke="black" points="5069.76,-197.2 5069.76,-228 6036.84,-228 6036.84,-197.2 5069.76,-197.2"/>
+<text text-anchor="start" x="5076.76" y="-209.4" font-family="Arial" font-size="14.00">name </text>
+<text text-anchor="start" x="5115.67" y="-209.4" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
+<polygon fill="none" stroke="black" points="5069.76,-166.4 5069.76,-197.2 6036.84,-197.2 6036.84,-166.4 5069.76,-166.4"/>
+<text text-anchor="start" x="5076.76" y="-178.6" font-family="Arial" font-size="14.00">description </text>
+<text text-anchor="start" x="5148.35" y="-178.6" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
+<polygon fill="none" stroke="black" points="5069.76,-135.6 5069.76,-166.4 6036.84,-166.4 6036.84,-135.6 5069.76,-135.6"/>
+<text text-anchor="start" x="5076.76" y="-147.8" font-family="Arial" font-size="14.00">created_at </text>
+<text text-anchor="start" x="5146.81" y="-147.8" font-family="Arial" font-size="14.00" fill="#666666">[DATETIME]</text>
+<polygon fill="none" stroke="black" points="5069.76,-104.8 5069.76,-135.6 6036.84,-135.6 6036.84,-104.8 5069.76,-104.8"/>
+<text text-anchor="start" x="5076.76" y="-117" font-family="Arial" font-size="14.00">project_type </text>
+<text text-anchor="start" x="5156.92" y="-117" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
+<text text-anchor="start" x="5200.48" y="-117" font-family="Arial" font-size="14.00"> Added v12, default &#39;standard&#39;. The Rust commands define the project type vocabulary. A &#39;center&#39; project holds at most one repository.</text>
+<polygon fill="none" stroke="black" points="5069.76,-74 5069.76,-104.8 6036.84,-104.8 6036.84,-74 5069.76,-74"/>
+<text text-anchor="start" x="5076.76" y="-86.2" font-family="Arial" font-size="14.00">sort_order </text>
+<text text-anchor="start" x="5144.46" y="-86.2" font-family="Arial" font-size="14.00" fill="#666666">[INTEGER]</text>
+<text text-anchor="start" x="5214.46" y="-86.2" font-family="Arial" font-size="14.00"> Manual ordering (v14); back&#45;filled as id * 10 to leave gaps for inserts.</text>
+<polygon fill="none" stroke="black" points="5069.76,-43.2 5069.76,-74 6036.84,-74 6036.84,-43.2 5069.76,-43.2"/>
+<text text-anchor="start" x="5076.76" y="-55.4" font-family="Arial" font-size="14.00">auto_sync_enabled </text>
+<text text-anchor="start" x="5202.08" y="-55.4" font-family="Arial" font-size="14.00" fill="#666666">[INTEGER]</text>
+<text text-anchor="start" x="5272.09" y="-55.4" font-family="Arial" font-size="14.00"> v28 — 0/1 opt&#45;in for the background auto&#45;sync timer.</text>
 </g>
 <!-- settings -->
 <g id="node2" class="node">
@@ -93,35 +93,60 @@
 <!-- project_microservices -->
 <g id="node4" class="node">
 <title>project_microservices</title>
-<polygon fill="#efefef" stroke="none" points="5567.97,-843 5567.97,-889 7110.63,-889 7110.63,-843 5567.97,-843"/>
-<polygon fill="none" stroke="black" points="5567.97,-843 5567.97,-889 7110.63,-889 7110.63,-843 5567.97,-843"/>
-<text text-anchor="start" x="6225.21" y="-866.8" font-family="Arial Bold" font-size="18.00">project_microservices</text>
-<text text-anchor="start" x="6384.14" y="-866.8" font-family="Arial" font-size="14.00">    </text>
-<text text-anchor="start" x="6415.26" y="-866.8" font-family="Arial" font-size="14.00" fill="#666666">[table]</text>
-<text text-anchor="start" x="5574.97" y="-852.4" font-family="Arial" font-size="14.00" fill="#333333">Many&#45;to&#45;many link between a parent project and a consumed microservice project. Rebuilt in v12 — before that it linked a project to a repository. Composite PK plus CHECK(project_id != microservice_project_id), so a project cannot consume itself.</text>
-<polygon fill="none" stroke="black" points="5567.97,-812.2 5567.97,-843 7110.63,-843 7110.63,-812.2 5567.97,-812.2"/>
-<text text-anchor="start" x="5574.97" y="-824.4" font-family="Arial" font-size="14.00">project_id </text>
-<text text-anchor="start" x="5639.56" y="-824.4" font-family="Arial" font-size="14.00" fill="#666666">[INTEGER]</text>
-<polygon fill="none" stroke="black" points="5567.97,-781.4 5567.97,-812.2 7110.63,-812.2 7110.63,-781.4 5567.97,-781.4"/>
-<text text-anchor="start" x="5574.97" y="-793.6" font-family="Arial" font-size="14.00">microservice_project_id </text>
-<text text-anchor="start" x="5725.92" y="-793.6" font-family="Arial" font-size="14.00" fill="#666666">[INTEGER]</text>
+<polygon fill="#efefef" stroke="none" points="3327.97,-843 3327.97,-889 4870.63,-889 4870.63,-843 3327.97,-843"/>
+<polygon fill="none" stroke="black" points="3327.97,-843 3327.97,-889 4870.63,-889 4870.63,-843 3327.97,-843"/>
+<text text-anchor="start" x="3985.21" y="-866.8" font-family="Arial Bold" font-size="18.00">project_microservices</text>
+<text text-anchor="start" x="4144.14" y="-866.8" font-family="Arial" font-size="14.00">    </text>
+<text text-anchor="start" x="4175.26" y="-866.8" font-family="Arial" font-size="14.00" fill="#666666">[table]</text>
+<text text-anchor="start" x="3334.97" y="-852.4" font-family="Arial" font-size="14.00" fill="#333333">Many&#45;to&#45;many link between a parent project and a consumed microservice project. Rebuilt in v12 — before that it linked a project to a repository. Composite PK plus CHECK(project_id != microservice_project_id), so a project cannot consume itself.</text>
+<polygon fill="none" stroke="black" points="3327.97,-812.2 3327.97,-843 4870.63,-843 4870.63,-812.2 3327.97,-812.2"/>
+<text text-anchor="start" x="3334.97" y="-824.4" font-family="Arial" font-size="14.00">project_id </text>
+<text text-anchor="start" x="3399.56" y="-824.4" font-family="Arial" font-size="14.00" fill="#666666">[INTEGER]</text>
+<polygon fill="none" stroke="black" points="3327.97,-781.4 3327.97,-812.2 4870.63,-812.2 4870.63,-781.4 3327.97,-781.4"/>
+<text text-anchor="start" x="3334.97" y="-793.6" font-family="Arial" font-size="14.00">microservice_project_id </text>
+<text text-anchor="start" x="3485.92" y="-793.6" font-family="Arial" font-size="14.00" fill="#666666">[INTEGER]</text>
 </g>
 <!-- project_microservices&#45;&gt;projects -->
 <g id="edge1" class="edge">
 <title>project_microservices:microservice_project_id&#45;&gt;projects:id</title>
-<path fill="none" stroke="black" d="M7121.59,-795.26C7196.28,-770.31 7103.48,-449.68 7163.3,-384 7260.63,-277.13 7653.84,-243.4 7798.39,-243.4"/>
-<polygon fill="black" stroke="black" points="7121.84,-795.22 7111.27,-792.3 7116.57,-796.04 7112.29,-796.7 7112.29,-796.7 7112.29,-796.7 7116.57,-796.04 7112.65,-801.2 7121.84,-795.22"/>
-<text text-anchor="start" x="6807.13" y="-780.8" font-family="Arial" font-size="10.00">FOREIGN KEY (microservice_project_id) REFERENCES projects (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
+<path fill="none" stroke="black" d="M4881.68,-795.32C4957.85,-771.39 4883.59,-463.47 4923.3,-384 4963.5,-303.57 4978.85,-243.4 5068.76,-243.4"/>
+<polygon fill="black" stroke="black" points="4881.86,-795.3 4871.31,-792.3 4876.58,-796.07 4872.29,-796.7 4872.29,-796.7 4872.29,-796.7 4876.58,-796.07 4872.62,-801.2 4881.86,-795.3"/>
+<text text-anchor="start" x="4567.13" y="-780.8" font-family="Arial" font-size="10.00">FOREIGN KEY (microservice_project_id) REFERENCES projects (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
 </g>
 <!-- project_microservices&#45;&gt;projects -->
 <g id="edge2" class="edge">
 <title>project_microservices:project_id&#45;&gt;projects:id</title>
-<path fill="none" stroke="black" d="M7121.82,-826.11C7202.66,-800.55 7099.26,-454.93 7163.3,-384 7260.17,-276.72 7653.84,-243.4 7798.39,-243.4"/>
-<polygon fill="black" stroke="black" points="7121.86,-826.1 7111.31,-823.1 7116.58,-826.87 7112.29,-827.5 7112.29,-827.5 7112.29,-827.5 7116.58,-826.87 7112.61,-832 7121.86,-826.1"/>
-<text text-anchor="start" x="6837.97" y="-811.6" font-family="Arial" font-size="10.00">FOREIGN KEY (project_id) REFERENCES projects (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
+<path fill="none" stroke="black" d="M4881.91,-826.17C4964.27,-801.65 4880.95,-469.66 4923.3,-384 4963.15,-303.4 4978.85,-243.4 5068.76,-243.4"/>
+<polygon fill="black" stroke="black" points="4881.87,-826.17 4871.34,-823.1 4876.58,-826.91 4872.29,-827.51 4872.29,-827.51 4872.29,-827.51 4876.58,-826.91 4872.58,-832.01 4881.87,-826.17"/>
+<text text-anchor="start" x="4597.97" y="-811.6" font-family="Arial" font-size="10.00">FOREIGN KEY (project_id) REFERENCES projects (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
+</g>
+<!-- repo_renames -->
+<g id="node5" class="node">
+<title>repo_renames</title>
+<polygon fill="#efefef" stroke="none" points="43.2,-1689 43.2,-1735 1973.4,-1735 1973.4,-1689 43.2,-1689"/>
+<polygon fill="none" stroke="black" points="43.2,-1689 43.2,-1735 1973.4,-1735 1973.4,-1689 43.2,-1689"/>
+<text text-anchor="start" x="923.2" y="-1712.8" font-family="Arial Bold" font-size="18.00">repo_renames</text>
+<text text-anchor="start" x="1024.15" y="-1712.8" font-family="Arial" font-size="14.00">    </text>
+<text text-anchor="start" x="1055.27" y="-1712.8" font-family="Arial" font-size="14.00" fill="#666666">[table]</text>
+<text text-anchor="start" x="50.2" y="-1698.4" font-family="Arial" font-size="14.00" fill="#333333">Append&#45;only log of repository renames, written when a known github_id shows up under a new github_name. The sync preamble replays every entry to rename cross&#45;repo folders on the counterparty&#39;s disk. There is deliberately no applied_at column — idempotency comes from filesystem checks, not DB state.</text>
+<polygon fill="none" stroke="black" points="43.2,-1658.2 43.2,-1689 1973.4,-1689 1973.4,-1658.2 43.2,-1658.2"/>
+<text text-anchor="start" x="50.2" y="-1670.4" font-family="Arial" font-size="14.00">id </text>
+<text text-anchor="start" x="64.99" y="-1670.4" font-family="Arial" font-size="14.00" fill="#666666">[INTEGER]</text>
+<polygon fill="none" stroke="black" points="43.2,-1627.4 43.2,-1658.2 1973.4,-1658.2 1973.4,-1627.4 43.2,-1627.4"/>
+<text text-anchor="start" x="50.2" y="-1639.6" font-family="Arial" font-size="14.00">repository_id </text>
+<text text-anchor="start" x="134.24" y="-1639.6" font-family="Arial" font-size="14.00" fill="#666666">[INTEGER]</text>
+<polygon fill="none" stroke="black" points="43.2,-1596.6 43.2,-1627.4 1973.4,-1627.4 1973.4,-1596.6 43.2,-1596.6"/>
+<text text-anchor="start" x="50.2" y="-1608.8" font-family="Arial" font-size="14.00">old_canonical </text>
+<text text-anchor="start" x="139.71" y="-1608.8" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
+<polygon fill="none" stroke="black" points="43.2,-1565.8 43.2,-1596.6 1973.4,-1596.6 1973.4,-1565.8 43.2,-1565.8"/>
+<text text-anchor="start" x="50.2" y="-1578" font-family="Arial" font-size="14.00">new_canonical </text>
+<text text-anchor="start" x="146.71" y="-1578" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
+<polygon fill="none" stroke="black" points="43.2,-1535 43.2,-1565.8 1973.4,-1565.8 1973.4,-1535 43.2,-1535"/>
+<text text-anchor="start" x="50.2" y="-1547.2" font-family="Arial" font-size="14.00">renamed_at </text>
+<text text-anchor="start" x="128.81" y="-1547.2" font-family="Arial" font-size="14.00" fill="#666666">[DATETIME]</text>
 </g>
 <!-- repositories -->
-<g id="node5" class="node">
+<g id="node28" class="node">
 <title>repositories</title>
 <polygon fill="#efefef" stroke="none" points="7215.31,-1197.2 7215.31,-1243.2 9113.3,-1243.2 9113.3,-1197.2 7215.31,-1197.2"/>
 <polygon fill="none" stroke="black" points="7215.31,-1197.2 7215.31,-1243.2 9113.3,-1243.2 9113.3,-1197.2 7215.31,-1197.2"/>
@@ -146,7 +171,7 @@
 <polygon fill="none" stroke="black" points="7215.31,-1043.2 7215.31,-1074 9113.3,-1074 9113.3,-1043.2 7215.31,-1043.2"/>
 <text text-anchor="start" x="7222.31" y="-1055.4" font-family="Arial" font-size="14.00">role </text>
 <text text-anchor="start" x="7249.54" y="-1055.4" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
-<text text-anchor="start" x="7293.1" y="-1055.4" font-family="Arial" font-size="14.00"> &#39;microservice&#39; is still legal here but is legacy: v12 NULLed every such row when microservice became a project type rather than a repo role.</text>
+<text text-anchor="start" x="7293.1" y="-1055.4" font-family="Arial" font-size="14.00"> &#39;microservice&#39; is still legal here but is legacy: v12 NULLed every such row when microservice became a project type rather than a repo role. &#39;center&#39; is assigned on entry to a Center project; v42 enforces one such repository per project and rejects the role outside a Center.</text>
 <polygon fill="none" stroke="black" points="7215.31,-1012.4 7215.31,-1043.2 9113.3,-1043.2 9113.3,-1012.4 7215.31,-1012.4"/>
 <text text-anchor="start" x="7222.31" y="-1024.6" font-family="Arial" font-size="14.00">description </text>
 <text text-anchor="start" x="7293.9" y="-1024.6" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
@@ -219,47 +244,15 @@
 <text text-anchor="start" x="7222.31" y="-439.4" font-family="Arial" font-size="14.00">rule_proposals_mode </text>
 <text text-anchor="start" x="7360.84" y="-439.4" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
 </g>
-<!-- repositories&#45;&gt;projects -->
-<g id="edge3" class="edge">
-<title>repositories:project_id&#45;&gt;projects:id</title>
-<path fill="none" stroke="black" d="M9121.18,-1143.73C9154.86,-1067.44 9138.14,-415.5 9113.3,-384 9030.76,-279.34 8663.5,-243.4 8530.21,-243.4"/>
-<polygon fill="black" stroke="black" points="9121.4,-1143.5 9111.26,-1147.66 9117.74,-1147.37 9114.76,-1150.51 9114.76,-1150.51 9114.76,-1150.51 9117.74,-1147.37 9117.79,-1153.85 9121.4,-1143.5"/>
-<text text-anchor="start" x="9121.3" y="-1161" font-family="Arial" font-size="10.00">FOREIGN KEY (project_id) REFERENCES projects (id) ON UPDATE NO ACTION ON DELETE SET NULL MATCH NONE</text>
-</g>
-<!-- repo_renames -->
-<g id="node6" class="node">
-<title>repo_renames</title>
-<polygon fill="#efefef" stroke="none" points="43.2,-1689 43.2,-1735 1973.4,-1735 1973.4,-1689 43.2,-1689"/>
-<polygon fill="none" stroke="black" points="43.2,-1689 43.2,-1735 1973.4,-1735 1973.4,-1689 43.2,-1689"/>
-<text text-anchor="start" x="923.2" y="-1712.8" font-family="Arial Bold" font-size="18.00">repo_renames</text>
-<text text-anchor="start" x="1024.15" y="-1712.8" font-family="Arial" font-size="14.00">    </text>
-<text text-anchor="start" x="1055.27" y="-1712.8" font-family="Arial" font-size="14.00" fill="#666666">[table]</text>
-<text text-anchor="start" x="50.2" y="-1698.4" font-family="Arial" font-size="14.00" fill="#333333">Append&#45;only log of repository renames, written when a known github_id shows up under a new github_name. The sync preamble replays every entry to rename cross&#45;repo folders on the counterparty&#39;s disk. There is deliberately no applied_at column — idempotency comes from filesystem checks, not DB state.</text>
-<polygon fill="none" stroke="black" points="43.2,-1658.2 43.2,-1689 1973.4,-1689 1973.4,-1658.2 43.2,-1658.2"/>
-<text text-anchor="start" x="50.2" y="-1670.4" font-family="Arial" font-size="14.00">id </text>
-<text text-anchor="start" x="64.99" y="-1670.4" font-family="Arial" font-size="14.00" fill="#666666">[INTEGER]</text>
-<polygon fill="none" stroke="black" points="43.2,-1627.4 43.2,-1658.2 1973.4,-1658.2 1973.4,-1627.4 43.2,-1627.4"/>
-<text text-anchor="start" x="50.2" y="-1639.6" font-family="Arial" font-size="14.00">repository_id </text>
-<text text-anchor="start" x="134.24" y="-1639.6" font-family="Arial" font-size="14.00" fill="#666666">[INTEGER]</text>
-<polygon fill="none" stroke="black" points="43.2,-1596.6 43.2,-1627.4 1973.4,-1627.4 1973.4,-1596.6 43.2,-1596.6"/>
-<text text-anchor="start" x="50.2" y="-1608.8" font-family="Arial" font-size="14.00">old_canonical </text>
-<text text-anchor="start" x="139.71" y="-1608.8" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
-<polygon fill="none" stroke="black" points="43.2,-1565.8 43.2,-1596.6 1973.4,-1596.6 1973.4,-1565.8 43.2,-1565.8"/>
-<text text-anchor="start" x="50.2" y="-1578" font-family="Arial" font-size="14.00">new_canonical </text>
-<text text-anchor="start" x="146.71" y="-1578" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
-<polygon fill="none" stroke="black" points="43.2,-1535 43.2,-1565.8 1973.4,-1565.8 1973.4,-1535 43.2,-1535"/>
-<text text-anchor="start" x="50.2" y="-1547.2" font-family="Arial" font-size="14.00">renamed_at </text>
-<text text-anchor="start" x="128.81" y="-1547.2" font-family="Arial" font-size="14.00" fill="#666666">[DATETIME]</text>
-</g>
 <!-- repo_renames&#45;&gt;repositories -->
-<g id="edge4" class="edge">
+<g id="edge3" class="edge">
 <title>repo_renames:repository_id&#45;&gt;repositories:id</title>
 <path fill="none" stroke="black" d="M1984.28,-1640.75C2039.13,-1615.62 1973.41,-1367.01 2025.3,-1322.4 2133.53,-1229.35 7042.53,-1362.46 7163.3,-1286.4 7207.07,-1258.84 7162.58,-1181.8 7214.31,-1181.8"/>
 <polygon fill="black" stroke="black" points="1984.52,-1640.7 1973.82,-1638.33 1979.3,-1641.78 1975.06,-1642.66 1975.06,-1642.66 1975.06,-1642.66 1979.3,-1641.78 1975.64,-1647.14 1984.52,-1640.7"/>
 <text text-anchor="start" x="1685.46" y="-1626.8" font-family="Arial" font-size="10.00">FOREIGN KEY (repository_id) REFERENCES repositories (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
 </g>
 <!-- bugs -->
-<g id="node7" class="node">
+<g id="node6" class="node">
 <title>bugs</title>
 <polygon fill="#efefef" stroke="none" points="2077.36,-1812.2 2077.36,-1858.2 3151.24,-1858.2 3151.24,-1812.2 2077.36,-1812.2"/>
 <polygon fill="none" stroke="black" points="2077.36,-1812.2 2077.36,-1858.2 3151.24,-1858.2 3151.24,-1812.2 2077.36,-1812.2"/>
@@ -311,14 +304,14 @@
 <text text-anchor="start" x="2267.21" y="-1424" font-family="Arial" font-size="14.00"> v22 — set when the agent removes a confirmed row from the MD file. After that, regeneration permanently excludes the row.</text>
 </g>
 <!-- bugs&#45;&gt;repositories -->
-<g id="edge5" class="edge">
+<g id="edge4" class="edge">
 <title>bugs:repository_id&#45;&gt;repositories:id</title>
 <path fill="none" stroke="black" d="M3162.39,-1764.48C3242.69,-1738.43 3132.27,-1386.3 3203.3,-1322.4 3285.08,-1248.82 7070.28,-1345.12 7163.3,-1286.4 7207.04,-1258.79 7162.58,-1181.8 7214.31,-1181.8"/>
 <polygon fill="black" stroke="black" points="3162.46,-1764.47 3151.9,-1761.5 3157.18,-1765.26 3152.9,-1765.9 3152.9,-1765.9 3152.9,-1765.9 3157.18,-1765.26 3153.24,-1770.4 3162.46,-1764.47"/>
 <text text-anchor="start" x="2863.3" y="-1750" font-family="Arial" font-size="10.00">FOREIGN KEY (repository_id) REFERENCES repositories (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
 </g>
 <!-- bug_events -->
-<g id="node8" class="node">
+<g id="node7" class="node">
 <title>bug_events</title>
 <polygon fill="#efefef" stroke="none" points="934.5,-2242.4 934.5,-2288.4 2230.11,-2288.4 2230.11,-2242.4 934.5,-2242.4"/>
 <polygon fill="none" stroke="black" points="934.5,-2242.4 934.5,-2288.4 2230.11,-2288.4 2230.11,-2242.4 934.5,-2242.4"/>
@@ -350,14 +343,14 @@
 <text text-anchor="start" x="1028.64" y="-2039" font-family="Arial" font-size="14.00"> v34 — GitHub login of whoever made the event on another install; NULL means this install.</text>
 </g>
 <!-- bug_events&#45;&gt;bugs -->
-<g id="edge6" class="edge">
+<g id="edge5" class="edge">
 <title>bug_events:bug_id&#45;&gt;bugs:id</title>
 <path fill="none" stroke="black" d="M2240.91,-2193.19C2274.61,-2170.11 2252.53,-2020.94 2230.11,-1983.6 2190.41,-1917.51 2117.22,-1967.39 2077.36,-1901.4 2053.33,-1861.6 2029.87,-1796.8 2076.36,-1796.8"/>
 <polygon fill="black" stroke="black" points="2240.99,-2193.17 2230.11,-2191.8 2235.89,-2194.73 2231.74,-2196 2231.74,-2196 2231.74,-2196 2235.89,-2194.73 2232.74,-2200.4 2240.99,-2193.17"/>
 <text text-anchor="start" x="2238.11" y="-2206.2" font-family="Arial" font-size="10.00">FOREIGN KEY (bug_id) REFERENCES bugs (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
 </g>
 <!-- deploy_environments -->
-<g id="node9" class="node">
+<g id="node8" class="node">
 <title>deploy_environments</title>
 <polygon fill="#efefef" stroke="none" points="3255.9,-1781.4 3255.9,-1827.4 4196.71,-1827.4 4196.71,-1781.4 3255.9,-1781.4"/>
 <polygon fill="none" stroke="black" points="3255.9,-1781.4 3255.9,-1827.4 4196.71,-1827.4 4196.71,-1781.4 3255.9,-1781.4"/>
@@ -401,14 +394,14 @@
 <text text-anchor="start" x="3336.85" y="-1454.8" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
 </g>
 <!-- deploy_environments&#45;&gt;repositories -->
-<g id="edge7" class="edge">
+<g id="edge6" class="edge">
 <title>deploy_environments:repository_id&#45;&gt;repositories:id</title>
 <path fill="none" stroke="black" d="M4207.67,-1733.63C4282.33,-1708.18 4187.61,-1381.3 4254.3,-1322.4 4314.87,-1268.9 7095.04,-1329.65 7163.3,-1286.4 7206.99,-1258.72 7162.58,-1181.8 7214.31,-1181.8"/>
 <polygon fill="black" stroke="black" points="4207.91,-1733.59 4197.34,-1730.7 4202.64,-1734.42 4198.37,-1735.1 4198.37,-1735.1 4198.37,-1735.1 4202.64,-1734.42 4198.74,-1739.59 4207.91,-1733.59"/>
 <text text-anchor="start" x="4204.71" y="-1745.2" font-family="Arial" font-size="10.00">FOREIGN KEY (repository_id) REFERENCES repositories (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
 </g>
 <!-- deploy_secrets -->
-<g id="node10" class="node">
+<g id="node9" class="node">
 <title>deploy_secrets</title>
 <polygon fill="#efefef" stroke="none" points="2334.5,-2242.4 2334.5,-2288.4 3160.11,-2288.4 3160.11,-2242.4 2334.5,-2242.4"/>
 <polygon fill="none" stroke="black" points="2334.5,-2242.4 2334.5,-2288.4 3160.11,-2288.4 3160.11,-2242.4 2334.5,-2242.4"/>
@@ -441,14 +434,14 @@
 <text text-anchor="start" x="2409.19" y="-2039" font-family="Arial" font-size="14.00" fill="#666666">[INTEGER]</text>
 </g>
 <!-- deploy_secrets&#45;&gt;deploy_environments -->
-<g id="edge8" class="edge">
+<g id="edge7" class="edge">
 <title>deploy_secrets:deploy_env_id&#45;&gt;deploy_environments:id</title>
 <path fill="none" stroke="black" d="M3171.19,-2194.47C3251.66,-2164.86 3160.68,-1766 3254.9,-1766"/>
 <polygon fill="black" stroke="black" points="3171.29,-2194.45 3160.67,-2191.71 3166.03,-2195.35 3161.77,-2196.09 3161.77,-2196.09 3161.77,-2196.09 3166.03,-2195.35 3162.2,-2200.58 3171.29,-2194.45"/>
 <text text-anchor="start" x="3168.11" y="-2206.2" font-family="Arial" font-size="10.00">FOREIGN KEY (deploy_env_id) REFERENCES deploy_environments (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
 </g>
 <!-- task_events -->
-<g id="node11" class="node">
+<g id="node10" class="node">
 <title>task_events</title>
 <polygon fill="#efefef" stroke="none" points="5781.24,-2242.4 5781.24,-2288.4 6447.36,-2288.4 6447.36,-2242.4 5781.24,-2242.4"/>
 <polygon fill="none" stroke="black" points="5781.24,-2242.4 5781.24,-2288.4 6447.36,-2288.4 6447.36,-2242.4 5781.24,-2242.4"/>
@@ -481,7 +474,7 @@
 <text text-anchor="start" x="5875.39" y="-2039" font-family="Arial" font-size="14.00"> v34 — GitHub login of whoever made the event on another install; NULL means this install.</text>
 </g>
 <!-- tasks -->
-<g id="node18" class="node">
+<g id="node17" class="node">
 <title>tasks</title>
 <polygon fill="#efefef" stroke="none" points="5457.51,-1796.8 5457.51,-1842.8 6771.09,-1842.8 6771.09,-1796.8 5457.51,-1796.8"/>
 <polygon fill="none" stroke="black" points="5457.51,-1796.8 5457.51,-1842.8 6771.09,-1842.8 6771.09,-1796.8 5457.51,-1796.8"/>
@@ -532,14 +525,14 @@
 <text text-anchor="start" x="5538.47" y="-1439.4" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
 </g>
 <!-- task_events&#45;&gt;tasks -->
-<g id="edge9" class="edge">
+<g id="edge8" class="edge">
 <title>task_events:task_id&#45;&gt;tasks:id</title>
 <path fill="none" stroke="black" d="M6458.71,-2196.08C6648.9,-2191.7 6693.65,-2065.46 6771.09,-1886 6789.51,-1843.31 6818.58,-1781.4 6772.09,-1781.4"/>
 <polygon fill="black" stroke="black" points="6458.69,-2196.08 6448.64,-2191.7 6453.36,-2196.14 6449.03,-2196.19 6449.03,-2196.19 6449.03,-2196.19 6453.36,-2196.14 6448.74,-2200.7 6458.69,-2196.08"/>
 <text text-anchor="start" x="6455.36" y="-2206.2" font-family="Arial" font-size="10.00">FOREIGN KEY (task_id) REFERENCES tasks (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
 </g>
 <!-- deploy_events -->
-<g id="node12" class="node">
+<g id="node11" class="node">
 <title>deploy_events</title>
 <polygon fill="#efefef" stroke="none" points="4292.6,-2227 4292.6,-2273 5158,-2273 5158,-2227 4292.6,-2227"/>
 <polygon fill="none" stroke="black" points="4292.6,-2227 4292.6,-2273 5158,-2273 5158,-2227 4292.6,-2227"/>
@@ -566,54 +559,54 @@
 <text text-anchor="start" x="4299.6" y="-2054.4" font-family="Arial" font-size="14.00">details </text>
 <text text-anchor="start" x="4343.96" y="-2054.4" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
 </g>
-<!-- deploy_events&#45;&gt;repositories -->
-<g id="edge10" class="edge">
-<title>deploy_events:repository_id&#45;&gt;repositories:id</title>
-<path fill="none" stroke="black" d="M4288.23,-2140.41C4271.23,-2051.11 4243.01,-1367.25 4287.3,-1322.4 4343.44,-1265.55 7095.81,-1329.16 7163.3,-1286.4 7206.99,-1258.72 7162.58,-1181.8 7214.31,-1181.8"/>
-<polygon fill="black" stroke="black" points="4288.17,-2140.25 4287.25,-2151.18 4289.94,-2145.28 4291.38,-2149.37 4291.38,-2149.37 4291.38,-2149.37 4289.94,-2145.28 4295.74,-2148.19 4288.17,-2140.25"/>
-<text text-anchor="start" x="3706.72" y="-2160" font-family="Arial" font-size="10.00">FOREIGN KEY (repository_id) REFERENCES repositories (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
-</g>
 <!-- deploy_events&#45;&gt;deploy_environments -->
-<g id="edge11" class="edge">
+<g id="edge10" class="edge">
 <title>deploy_events:deploy_env_id&#45;&gt;deploy_environments:id</title>
 <path fill="none" stroke="black" d="M4281.37,-2178.95C4204.24,-2149.03 4288.52,-1766 4197.71,-1766"/>
 <polygon fill="black" stroke="black" points="4281.43,-2178.96 4290.47,-2185.17 4286.68,-2179.91 4290.95,-2180.68 4290.95,-2180.68 4290.95,-2180.68 4286.68,-2179.91 4292.07,-2176.31 4281.43,-2178.96"/>
-<text text-anchor="start" x="4298.6" y="-2190.8" font-family="Arial" font-size="10.00">FOREIGN KEY (deploy_env_id) REFERENCES deploy_environments (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
+<text text-anchor="start" x="3816.73" y="-2164.8" font-family="Arial" font-size="10.00">FOREIGN KEY (deploy_env_id) REFERENCES deploy_environments (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
+</g>
+<!-- deploy_events&#45;&gt;repositories -->
+<g id="edge9" class="edge">
+<title>deploy_events:repository_id&#45;&gt;repositories:id</title>
+<path fill="none" stroke="black" d="M4288.23,-2140.41C4271.23,-2051.11 4243.01,-1367.25 4287.3,-1322.4 4343.44,-1265.55 7095.81,-1329.16 7163.3,-1286.4 7206.99,-1258.72 7162.58,-1181.8 7214.31,-1181.8"/>
+<polygon fill="black" stroke="black" points="4288.17,-2140.25 4287.25,-2151.18 4289.94,-2145.28 4291.38,-2149.37 4291.38,-2149.37 4291.38,-2149.37 4289.94,-2145.28 4295.74,-2148.19 4288.17,-2140.25"/>
+<text text-anchor="start" x="3854.69" y="-2134" font-family="Arial" font-size="10.00">FOREIGN KEY (repository_id) REFERENCES repositories (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
 </g>
 <!-- project_renames -->
-<g id="node13" class="node">
+<g id="node12" class="node">
 <title>project_renames</title>
-<polygon fill="#efefef" stroke="none" points="10296.51,-889.2 10296.51,-935.2 11452.09,-935.2 11452.09,-889.2 10296.51,-889.2"/>
-<polygon fill="none" stroke="black" points="10296.51,-889.2 10296.51,-935.2 11452.09,-935.2 11452.09,-889.2 10296.51,-889.2"/>
-<text text-anchor="start" x="10780.2" y="-913" font-family="Arial Bold" font-size="18.00">project_renames</text>
-<text text-anchor="start" x="10899.14" y="-913" font-family="Arial" font-size="14.00">    </text>
-<text text-anchor="start" x="10930.26" y="-913" font-family="Arial" font-size="14.00" fill="#666666">[table]</text>
-<text text-anchor="start" x="10303.51" y="-898.6" font-family="Arial" font-size="14.00" fill="#333333">Project&#45;level twin of repo_renames (v24). Needed because microservice&#45;api/&lt;name&gt;/ folders on the parent&#45;server side are keyed by project name, which repo_renames does not cover.</text>
-<polygon fill="none" stroke="black" points="10296.51,-858.4 10296.51,-889.2 11452.09,-889.2 11452.09,-858.4 10296.51,-858.4"/>
-<text text-anchor="start" x="10303.51" y="-870.6" font-family="Arial" font-size="14.00">id </text>
-<text text-anchor="start" x="10318.3" y="-870.6" font-family="Arial" font-size="14.00" fill="#666666">[INTEGER]</text>
-<polygon fill="none" stroke="black" points="10296.51,-827.6 10296.51,-858.4 11452.09,-858.4 11452.09,-827.6 10296.51,-827.6"/>
-<text text-anchor="start" x="10303.51" y="-839.8" font-family="Arial" font-size="14.00">project_id </text>
-<text text-anchor="start" x="10368.1" y="-839.8" font-family="Arial" font-size="14.00" fill="#666666">[INTEGER]</text>
-<polygon fill="none" stroke="black" points="10296.51,-796.8 10296.51,-827.6 11452.09,-827.6 11452.09,-796.8 10296.51,-796.8"/>
-<text text-anchor="start" x="10303.51" y="-809" font-family="Arial" font-size="14.00">old_name </text>
-<text text-anchor="start" x="10368.89" y="-809" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
-<polygon fill="none" stroke="black" points="10296.51,-766 10296.51,-796.8 11452.09,-796.8 11452.09,-766 10296.51,-766"/>
-<text text-anchor="start" x="10303.51" y="-778.2" font-family="Arial" font-size="14.00">new_name </text>
-<text text-anchor="start" x="10375.89" y="-778.2" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
-<polygon fill="none" stroke="black" points="10296.51,-735.2 10296.51,-766 11452.09,-766 11452.09,-735.2 10296.51,-735.2"/>
-<text text-anchor="start" x="10303.51" y="-747.4" font-family="Arial" font-size="14.00">renamed_at </text>
-<text text-anchor="start" x="10382.12" y="-747.4" font-family="Arial" font-size="14.00" fill="#666666">[DATETIME]</text>
+<polygon fill="#efefef" stroke="none" points="4975.51,-889.2 4975.51,-935.2 6131.09,-935.2 6131.09,-889.2 4975.51,-889.2"/>
+<polygon fill="none" stroke="black" points="4975.51,-889.2 4975.51,-935.2 6131.09,-935.2 6131.09,-889.2 4975.51,-889.2"/>
+<text text-anchor="start" x="5459.2" y="-913" font-family="Arial Bold" font-size="18.00">project_renames</text>
+<text text-anchor="start" x="5578.14" y="-913" font-family="Arial" font-size="14.00">    </text>
+<text text-anchor="start" x="5609.26" y="-913" font-family="Arial" font-size="14.00" fill="#666666">[table]</text>
+<text text-anchor="start" x="4982.51" y="-898.6" font-family="Arial" font-size="14.00" fill="#333333">Project&#45;level twin of repo_renames (v24). Needed because microservice&#45;api/&lt;name&gt;/ folders on the parent&#45;server side are keyed by project name, which repo_renames does not cover.</text>
+<polygon fill="none" stroke="black" points="4975.51,-858.4 4975.51,-889.2 6131.09,-889.2 6131.09,-858.4 4975.51,-858.4"/>
+<text text-anchor="start" x="4982.51" y="-870.6" font-family="Arial" font-size="14.00">id </text>
+<text text-anchor="start" x="4997.3" y="-870.6" font-family="Arial" font-size="14.00" fill="#666666">[INTEGER]</text>
+<polygon fill="none" stroke="black" points="4975.51,-827.6 4975.51,-858.4 6131.09,-858.4 6131.09,-827.6 4975.51,-827.6"/>
+<text text-anchor="start" x="4982.51" y="-839.8" font-family="Arial" font-size="14.00">project_id </text>
+<text text-anchor="start" x="5047.1" y="-839.8" font-family="Arial" font-size="14.00" fill="#666666">[INTEGER]</text>
+<polygon fill="none" stroke="black" points="4975.51,-796.8 4975.51,-827.6 6131.09,-827.6 6131.09,-796.8 4975.51,-796.8"/>
+<text text-anchor="start" x="4982.51" y="-809" font-family="Arial" font-size="14.00">old_name </text>
+<text text-anchor="start" x="5047.89" y="-809" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
+<polygon fill="none" stroke="black" points="4975.51,-766 4975.51,-796.8 6131.09,-796.8 6131.09,-766 4975.51,-766"/>
+<text text-anchor="start" x="4982.51" y="-778.2" font-family="Arial" font-size="14.00">new_name </text>
+<text text-anchor="start" x="5054.89" y="-778.2" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
+<polygon fill="none" stroke="black" points="4975.51,-735.2 4975.51,-766 6131.09,-766 6131.09,-735.2 4975.51,-735.2"/>
+<text text-anchor="start" x="4982.51" y="-747.4" font-family="Arial" font-size="14.00">renamed_at </text>
+<text text-anchor="start" x="5061.12" y="-747.4" font-family="Arial" font-size="14.00" fill="#666666">[DATETIME]</text>
 </g>
 <!-- project_renames&#45;&gt;projects -->
-<g id="edge12" class="edge">
+<g id="edge11" class="edge">
 <title>project_renames:project_id&#45;&gt;projects:id</title>
-<path fill="none" stroke="black" d="M10285.26,-841.52C10201.66,-815.41 10315.27,-452.92 10244.3,-384 10107.21,-250.87 8721.31,-243.4 8530.21,-243.4"/>
-<polygon fill="black" stroke="black" points="10285.28,-841.52 10294.53,-847.41 10290.56,-842.28 10294.85,-842.9 10294.85,-842.9 10294.85,-842.9 10290.56,-842.28 10295.82,-838.5 10285.28,-841.52"/>
-<text text-anchor="start" x="9881.52" y="-827" font-family="Arial" font-size="10.00">FOREIGN KEY (project_id) REFERENCES projects (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
+<path fill="none" stroke="black" d="M6141.14,-838.52C6190.03,-783.65 6101.86,-243.4 6037.84,-243.4"/>
+<polygon fill="black" stroke="black" points="6141.35,-838.41 6130.39,-838.82 6136.57,-840.78 6132.69,-842.7 6132.69,-842.7 6132.69,-842.7 6136.57,-840.78 6134.39,-846.88 6141.35,-838.41"/>
+<text text-anchor="start" x="5858.43" y="-827" font-family="Arial" font-size="10.00">FOREIGN KEY (project_id) REFERENCES projects (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
 </g>
 <!-- sync_events -->
-<g id="node14" class="node">
+<g id="node13" class="node">
 <title>sync_events</title>
 <polygon fill="#efefef" stroke="none" points="4339.42,-1704.4 4339.42,-1750.4 5353.18,-1750.4 5353.18,-1704.4 4339.42,-1704.4"/>
 <polygon fill="none" stroke="black" points="4339.42,-1704.4 4339.42,-1750.4 5353.18,-1750.4 5353.18,-1704.4 4339.42,-1704.4"/>
@@ -642,14 +635,14 @@
 <text text-anchor="start" x="4390.78" y="-1531.8" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
 </g>
 <!-- sync_events&#45;&gt;repositories -->
-<g id="edge13" class="edge">
+<g id="edge12" class="edge">
 <title>sync_events:repository_id&#45;&gt;repositories:id</title>
 <path fill="none" stroke="black" d="M5364.15,-1656.22C5422.07,-1630.83 5351.33,-1369.75 5405.3,-1322.4 5478.74,-1257.98 7080.99,-1339.02 7163.3,-1286.4 7206.88,-1258.54 7162.58,-1181.8 7214.31,-1181.8"/>
 <polygon fill="black" stroke="black" points="5364.32,-1656.18 5353.63,-1653.72 5359.09,-1657.22 5354.84,-1658.07 5354.84,-1658.07 5354.84,-1658.07 5359.09,-1657.22 5355.39,-1662.55 5364.32,-1656.18"/>
 <text text-anchor="start" x="5065.24" y="-1642.2" font-family="Arial" font-size="10.00">FOREIGN KEY (repository_id) REFERENCES repositories (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
 </g>
 <!-- secret_bundles -->
-<g id="node15" class="node">
+<g id="node14" class="node">
 <title>secret_bundles</title>
 <polygon fill="#efefef" stroke="none" points="21089.97,-1689 21089.97,-1735 22020.63,-1735 22020.63,-1689 21089.97,-1689"/>
 <polygon fill="none" stroke="black" points="21089.97,-1689 21089.97,-1735 22020.63,-1735 22020.63,-1689 21089.97,-1689"/>
@@ -674,7 +667,7 @@
 <text text-anchor="start" x="21170.93" y="-1547.2" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
 </g>
 <!-- secret_bundle_items -->
-<g id="node16" class="node">
+<g id="node15" class="node">
 <title>secret_bundle_items</title>
 <polygon fill="#efefef" stroke="none" points="21256.85,-2211.6 21256.85,-2257.6 21853.75,-2257.6 21853.75,-2211.6 21256.85,-2211.6"/>
 <polygon fill="none" stroke="black" points="21256.85,-2211.6 21256.85,-2257.6 21853.75,-2257.6 21853.75,-2211.6 21256.85,-2211.6"/>
@@ -699,14 +692,14 @@
 <text text-anchor="start" x="21305.89" y="-2069.8" font-family="Arial" font-size="14.00" fill="#666666">[BLOB]</text>
 </g>
 <!-- secret_bundle_items&#45;&gt;secret_bundles -->
-<g id="edge14" class="edge">
+<g id="edge13" class="edge">
 <title>secret_bundle_items:bundle_id&#45;&gt;secret_bundles:id</title>
 <path fill="none" stroke="black" d="M21865.17,-2164.78C21932.94,-2156.09 21874.74,-2057.64 21905.3,-1983.6 21945.24,-1886.82 21993.66,-1879.36 22020.63,-1778.2 22032.61,-1733.28 22068.12,-1673.6 22021.63,-1673.6"/>
 <polygon fill="black" stroke="black" points="21865.06,-2164.79 21854.81,-2160.89 21859.74,-2165.1 21855.42,-2165.36 21855.42,-2165.36 21855.42,-2165.36 21859.74,-2165.1 21855.35,-2169.87 21865.06,-2164.79"/>
 <text text-anchor="start" x="21564.68" y="-2149.4" font-family="Arial" font-size="10.00">FOREIGN KEY (bundle_id) REFERENCES secret_bundles (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
 </g>
 <!-- deploy_secret_values -->
-<g id="node17" class="node">
+<g id="node16" class="node">
 <title>deploy_secret_values</title>
 <polygon fill="#efefef" stroke="none" points="3264.86,-2227 3264.86,-2273 4187.74,-2273 4187.74,-2227 3264.86,-2227"/>
 <polygon fill="none" stroke="black" points="3264.86,-2227 3264.86,-2273 4187.74,-2273 4187.74,-2227 3264.86,-2227"/>
@@ -736,21 +729,21 @@
 <text text-anchor="start" x="3345.82" y="-2054.4" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
 </g>
 <!-- deploy_secret_values&#45;&gt;deploy_environments -->
-<g id="edge15" class="edge">
+<g id="edge14" class="edge">
 <title>deploy_secret_values:deploy_env_id&#45;&gt;deploy_environments:id</title>
 <path fill="none" stroke="black" d="M4197.43,-2175.56C4235.79,-2127.54 4240.74,-1766 4197.71,-1766"/>
 <polygon fill="black" stroke="black" points="4197.59,-2175.46 4186.7,-2176.77 4193.02,-2178.22 4189.31,-2180.45 4189.31,-2180.45 4189.31,-2180.45 4193.02,-2178.22 4191.35,-2184.48 4197.59,-2175.46"/>
 <text text-anchor="start" x="3553.24" y="-2190.8" font-family="Arial" font-size="10.00">FOREIGN KEY (deploy_env_id) REFERENCES deploy_environments (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
 </g>
 <!-- tasks&#45;&gt;repositories -->
-<g id="edge16" class="edge">
+<g id="edge15" class="edge">
 <title>tasks:repository_id&#45;&gt;repositories:id</title>
 <path fill="none" stroke="black" d="M6782.39,-1748.99C6859.38,-1722.85 6757.74,-1387.08 6823.3,-1322.4 6877.39,-1269.04 7101.08,-1330.01 7163.3,-1286.4 7205.66,-1256.72 7162.58,-1181.8 7214.31,-1181.8"/>
 <polygon fill="black" stroke="black" points="6782.3,-1749 6771.72,-1746.1 6777.03,-1749.83 6772.75,-1750.5 6772.75,-1750.5 6772.75,-1750.5 6777.03,-1749.83 6773.11,-1754.99 6782.3,-1749"/>
 <text text-anchor="start" x="6779.09" y="-1760.6" font-family="Arial" font-size="10.00">FOREIGN KEY (repository_id) REFERENCES repositories (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
 </g>
 <!-- peer_links -->
-<g id="node19" class="node">
+<g id="node18" class="node">
 <title>peer_links</title>
 <polygon fill="#efefef" stroke="none" points="6875.05,-1673.6 6875.05,-1719.6 9453.55,-1719.6 9453.55,-1673.6 6875.05,-1673.6"/>
 <polygon fill="none" stroke="black" points="6875.05,-1673.6 6875.05,-1719.6 9453.55,-1719.6 9453.55,-1673.6 6875.05,-1673.6"/>
@@ -772,21 +765,21 @@
 <text text-anchor="start" x="6952.1" y="-1562.6" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
 </g>
 <!-- peer_links&#45;&gt;repositories -->
-<g id="edge17" class="edge">
+<g id="edge16" class="edge">
 <title>peer_links:repo_b_id&#45;&gt;repositories:id</title>
-<path fill="none" stroke="black" d="M9464.79,-1595.01C9489.67,-1585.85 9469.51,-1539.14 9453.55,-1507.2 9381.59,-1363.15 9268.6,-1410.75 9166.3,-1286.4 9133.32,-1246.31 9166.21,-1181.8 9114.3,-1181.8"/>
-<polygon fill="black" stroke="black" points="9464.76,-1595.01 9454.19,-1592.1 9459.49,-1595.83 9455.21,-1596.5 9455.21,-1596.5 9455.21,-1596.5 9459.49,-1595.83 9455.57,-1601 9464.76,-1595.01"/>
+<path fill="none" stroke="black" d="M9464.67,-1595.34C9552.07,-1570.3 9229.68,-1181.8 9114.3,-1181.8"/>
+<polygon fill="black" stroke="black" points="9464.81,-1595.32 9454.33,-1592.09 9459.51,-1595.98 9455.22,-1596.52 9455.22,-1596.52 9455.22,-1596.52 9459.51,-1595.98 9455.44,-1601.02 9464.81,-1595.32"/>
 <text text-anchor="start" x="9172" y="-1580.6" font-family="Arial" font-size="10.00">FOREIGN KEY (repo_b_id) REFERENCES repositories (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
 </g>
 <!-- peer_links&#45;&gt;repositories -->
-<g id="edge18" class="edge">
+<g id="edge17" class="edge">
 <title>peer_links:repo_a_id&#45;&gt;repositories:id</title>
-<path fill="none" stroke="black" d="M9464.61,-1626.36C9503.7,-1617.34 9475.69,-1551.66 9453.55,-1507.2 9381.79,-1363.05 9268.6,-1410.75 9166.3,-1286.4 9133.32,-1246.31 9166.21,-1181.8 9114.3,-1181.8"/>
-<polygon fill="black" stroke="black" points="9464.83,-1626.34 9454.42,-1622.89 9459.53,-1626.89 9455.22,-1627.33 9455.22,-1627.33 9455.22,-1627.33 9459.53,-1626.89 9455.35,-1631.84 9464.83,-1626.34"/>
+<path fill="none" stroke="black" d="M9464.57,-1626.38C9503.36,-1617.5 9473.23,-1552.8 9453.55,-1507.2 9370.79,-1315.36 9323.22,-1181.8 9114.3,-1181.8"/>
+<polygon fill="black" stroke="black" points="9464.83,-1626.35 9454.43,-1622.89 9459.53,-1626.89 9455.22,-1627.33 9455.22,-1627.33 9455.22,-1627.33 9459.53,-1626.89 9455.34,-1631.84 9464.83,-1626.35"/>
 <text text-anchor="start" x="9172" y="-1611.4" font-family="Arial" font-size="10.00">FOREIGN KEY (repo_a_id) REFERENCES repositories (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
 </g>
 <!-- rule_conflicts -->
-<g id="node20" class="node">
+<g id="node19" class="node">
 <title>rule_conflicts</title>
 <polygon fill="#efefef" stroke="none" points="21957.66,-2180.8 21957.66,-2226.8 23794.94,-2226.8 23794.94,-2180.8 21957.66,-2180.8"/>
 <polygon fill="none" stroke="black" points="21957.66,-2180.8 21957.66,-2226.8 23794.94,-2226.8 23794.94,-2180.8 21957.66,-2180.8"/>
@@ -808,7 +801,7 @@
 <text text-anchor="start" x="22065.82" y="-2100.6" font-family="Arial" font-size="14.00"> JSON array of repositories.id, sorted: the sides of the conflict. Only grows while the conflict is open (a repo joining is added). The conflict closes only once every side still in the portfolio with a local path has been read again; ids, unlike labels, survive a rename.</text>
 </g>
 <!-- rule_proposals -->
-<g id="node21" class="node">
+<g id="node20" class="node">
 <title>rule_proposals</title>
 <polygon fill="#efefef" stroke="none" points="9557.94,-1858.4 9557.94,-1904.4 12166.67,-1904.4 12166.67,-1858.4 9557.94,-1858.4"/>
 <polygon fill="none" stroke="black" points="9557.94,-1858.4 9557.94,-1904.4 12166.67,-1904.4 12166.67,-1858.4 9557.94,-1858.4"/>
@@ -877,14 +870,14 @@
 <text text-anchor="start" x="9683.26" y="-1377.8" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
 </g>
 <!-- rule_proposals&#45;&gt;repositories -->
-<g id="edge19" class="edge">
+<g id="edge18" class="edge">
 <title>rule_proposals:repo_id&#45;&gt;repositories:id</title>
-<path fill="none" stroke="black" d="M9546.79,-1841.74C9449.62,-1815.97 9584.66,-1402.31 9505.3,-1322.4 9451.92,-1268.65 9228.5,-1329.65 9166.3,-1286.4 9123.68,-1256.76 9166.21,-1181.8 9114.3,-1181.8"/>
-<polygon fill="black" stroke="black" points="9546.68,-1841.73 9556.05,-1847.42 9551.97,-1842.38 9556.27,-1842.92 9556.27,-1842.92 9556.27,-1842.92 9551.97,-1842.38 9557.16,-1838.49 9546.68,-1841.73"/>
+<path fill="none" stroke="black" d="M9546.76,-1841.77C9448.98,-1816.52 9574.55,-1411.22 9505.3,-1322.4 9448.53,-1249.58 9206.63,-1181.8 9114.3,-1181.8"/>
+<polygon fill="black" stroke="black" points="9546.68,-1841.76 9556.06,-1847.43 9551.97,-1842.4 9556.27,-1842.92 9556.27,-1842.92 9556.27,-1842.92 9551.97,-1842.4 9557.15,-1838.49 9546.68,-1841.76"/>
 <text text-anchor="start" x="8995.95" y="-1853" font-family="Arial" font-size="10.00">FOREIGN KEY (repo_id) REFERENCES repositories (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
 </g>
 <!-- rule_proposal_seq -->
-<g id="node22" class="node">
+<g id="node21" class="node">
 <title>rule_proposal_seq</title>
 <polygon fill="#efefef" stroke="none" points="12270.61,-1658.2 12270.61,-1704.2 13503.99,-1704.2 13503.99,-1658.2 12270.61,-1658.2"/>
 <polygon fill="none" stroke="black" points="12270.61,-1658.2 12270.61,-1704.2 13503.99,-1704.2 13503.99,-1658.2 12270.61,-1658.2"/>
@@ -905,14 +898,14 @@
 <text text-anchor="start" x="12408.32" y="-1578" font-family="Arial" font-size="14.00"> Highest seq ever issued for this file on this install.</text>
 </g>
 <!-- rule_proposal_seq&#45;&gt;repositories -->
-<g id="edge20" class="edge">
+<g id="edge19" class="edge">
 <title>rule_proposal_seq:repo_id&#45;&gt;repositories:id</title>
-<path fill="none" stroke="black" d="M12259.41,-1640.59C12205.22,-1614.61 12270.92,-1367.08 12219.3,-1322.4 12155.17,-1266.9 9238.13,-1331.49 9166.3,-1286.4 9122.33,-1258.8 9166.21,-1181.8 9114.3,-1181.8"/>
-<polygon fill="black" stroke="black" points="12259.51,-1640.62 12268.34,-1647.13 12264.73,-1641.74 12268.96,-1642.66 12268.96,-1642.66 12268.96,-1642.66 12264.73,-1641.74 12270.24,-1638.33 12259.51,-1640.62"/>
+<path fill="none" stroke="black" d="M12259.74,-1640.76C12204.87,-1615.72 12270.27,-1368.03 12219.3,-1322.4 12090.64,-1207.23 9286.97,-1181.8 9114.3,-1181.8"/>
+<polygon fill="black" stroke="black" points="12259.49,-1640.71 12268.38,-1647.14 12264.72,-1641.79 12268.96,-1642.66 12268.96,-1642.66 12268.96,-1642.66 12264.72,-1641.79 12270.2,-1638.33 12259.49,-1640.71"/>
 <text text-anchor="start" x="11708.62" y="-1652.8" font-family="Arial" font-size="10.00">FOREIGN KEY (repo_id) REFERENCES repositories (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
 </g>
 <!-- rule_acceptances -->
-<g id="node23" class="node">
+<g id="node22" class="node">
 <title>rule_acceptances</title>
 <polygon fill="#efefef" stroke="none" points="13608.53,-1827.6 13608.53,-1873.6 17046.07,-1873.6 17046.07,-1827.6 13608.53,-1827.6"/>
 <polygon fill="none" stroke="black" points="13608.53,-1827.6 13608.53,-1873.6 17046.07,-1873.6 17046.07,-1827.6 13608.53,-1827.6"/>
@@ -973,14 +966,14 @@
 <text text-anchor="start" x="13703.49" y="-1408.6" font-family="Arial" font-size="14.00" fill="#666666">[INTEGER]</text>
 </g>
 <!-- rule_acceptances&#45;&gt;repositories -->
-<g id="edge21" class="edge">
+<g id="edge20" class="edge">
 <title>rule_acceptances:repo_id&#45;&gt;repositories:id</title>
-<path fill="none" stroke="black" d="M13597.43,-1810.85C13507.09,-1784.94 13634.62,-1393.54 13556.3,-1322.4 13466.03,-1240.41 9269.7,-1351.05 9166.3,-1286.4 9122.28,-1258.87 9166.21,-1181.8 9114.3,-1181.8"/>
+<path fill="none" stroke="black" d="M13597.43,-1810.85C13507.04,-1785 13633.78,-1394.45 13556.3,-1322.4 13465.9,-1238.33 9237.75,-1181.8 9114.3,-1181.8"/>
 <polygon fill="black" stroke="black" points="13597.28,-1810.83 13606.6,-1816.62 13602.57,-1811.54 13606.86,-1812.11 13606.86,-1812.11 13606.86,-1812.11 13602.57,-1811.54 13607.79,-1807.7 13597.28,-1810.83"/>
 <text text-anchor="start" x="13046.54" y="-1822.2" font-family="Arial" font-size="10.00">FOREIGN KEY (repo_id) REFERENCES repositories (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
 </g>
 <!-- rule_events -->
-<g id="node24" class="node">
+<g id="node23" class="node">
 <title>rule_events</title>
 <polygon fill="#efefef" stroke="none" points="23899.37,-2227 23899.37,-2273 25683.24,-2273 25683.24,-2227 23899.37,-2227"/>
 <polygon fill="none" stroke="black" points="23899.37,-2227 23899.37,-2273 25683.24,-2273 25683.24,-2227 23899.37,-2227"/>
@@ -1013,7 +1006,7 @@
 <text text-anchor="start" x="24019.97" y="-2054.4" font-family="Arial" font-size="14.00"> RFC 3339 UTC.</text>
 </g>
 <!-- peer_channel_deliveries -->
-<g id="node25" class="node">
+<g id="node24" class="node">
 <title>peer_channel_deliveries</title>
 <polygon fill="#efefef" stroke="none" points="17150.17,-1689 17150.17,-1735 19796.43,-1735 19796.43,-1689 17150.17,-1689"/>
 <polygon fill="none" stroke="black" points="17150.17,-1689 17150.17,-1735 19796.43,-1735 19796.43,-1689 17150.17,-1689"/>
@@ -1043,87 +1036,87 @@
 <text text-anchor="start" x="17280.9" y="-1547.2" font-family="Arial" font-size="14.00"> RFC 3339 UTC of the last delivery.</text>
 </g>
 <!-- peer_channel_deliveries&#45;&gt;repositories -->
-<g id="edge22" class="edge">
+<g id="edge21" class="edge">
 <title>peer_channel_deliveries:dst_repo_id&#45;&gt;repositories:id</title>
-<path fill="none" stroke="black" d="M17139.3,-1640.75C17084.46,-1615.61 17150.24,-1366.95 17098.3,-1322.4 17014.68,-1250.68 9259.82,-1344.64 9166.3,-1286.4 9122.23,-1258.96 9166.21,-1181.8 9114.3,-1181.8"/>
+<path fill="none" stroke="black" d="M17139.3,-1640.75C17084.43,-1615.64 17149.95,-1367.29 17098.3,-1322.4 17014.59,-1249.65 9225.2,-1181.8 9114.3,-1181.8"/>
 <polygon fill="black" stroke="black" points="17139.06,-1640.7 17147.93,-1647.14 17144.28,-1641.78 17148.52,-1642.66 17148.52,-1642.66 17148.52,-1642.66 17144.28,-1641.78 17149.76,-1638.33 17139.06,-1640.7"/>
 <text text-anchor="start" x="16569.28" y="-1652.8" font-family="Arial" font-size="10.00">FOREIGN KEY (dst_repo_id) REFERENCES repositories (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
 </g>
 <!-- peer_channel_deliveries&#45;&gt;repositories -->
-<g id="edge23" class="edge">
+<g id="edge22" class="edge">
 <title>peer_channel_deliveries:src_repo_id&#45;&gt;repositories:id</title>
-<path fill="none" stroke="black" d="M17139.15,-1671.68C17078.2,-1646.07 17155.02,-1371.72 17098.3,-1322.4 17015.17,-1250.11 9259.82,-1344.64 9166.3,-1286.4 9122.23,-1258.96 9166.21,-1181.8 9114.3,-1181.8"/>
+<path fill="none" stroke="black" d="M17139.15,-1671.68C17078.16,-1646.11 17154.7,-1372.09 17098.3,-1322.4 17015.09,-1249.08 9225.2,-1181.8 9114.3,-1181.8"/>
 <polygon fill="black" stroke="black" points="17139.02,-1671.66 17148,-1677.96 17144.26,-1672.66 17148.52,-1673.47 17148.52,-1673.47 17148.52,-1673.47 17144.26,-1672.66 17149.69,-1669.12 17139.02,-1671.66"/>
 <text text-anchor="start" x="16569.29" y="-1683.6" font-family="Arial" font-size="10.00">FOREIGN KEY (src_repo_id) REFERENCES repositories (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
 </g>
 <!-- shared_topology_anchors -->
-<g id="node26" class="node">
+<g id="node25" class="node">
 <title>shared_topology_anchors</title>
-<polygon fill="#efefef" stroke="none" points="11556.95,-889.2 11556.95,-935.2 12431.65,-935.2 12431.65,-889.2 11556.95,-889.2"/>
-<polygon fill="none" stroke="black" points="11556.95,-889.2 11556.95,-935.2 12431.65,-935.2 12431.65,-889.2 11556.95,-889.2"/>
-<text text-anchor="start" x="11867.2" y="-913" font-family="Arial Bold" font-size="18.00">shared_topology_anchors</text>
-<text text-anchor="start" x="12052.15" y="-913" font-family="Arial" font-size="14.00">    </text>
-<text text-anchor="start" x="12083.27" y="-913" font-family="Arial" font-size="14.00" fill="#666666">[table]</text>
-<text text-anchor="start" x="11563.95" y="-898.6" font-family="Arial" font-size="14.00" fill="#333333">Installation&#45;local pinned owner publication binding. The server&#45;first election only runs before binding; project name is not part of the identity.</text>
-<polygon fill="none" stroke="black" points="11556.95,-858.4 11556.95,-889.2 12431.65,-889.2 12431.65,-858.4 11556.95,-858.4"/>
-<text text-anchor="start" x="11563.95" y="-870.6" font-family="Arial" font-size="14.00">project_id </text>
-<text text-anchor="start" x="11628.54" y="-870.6" font-family="Arial" font-size="14.00" fill="#666666">[INTEGER]</text>
-<polygon fill="none" stroke="black" points="11556.95,-827.6 11556.95,-858.4 12431.65,-858.4 12431.65,-827.6 11556.95,-827.6"/>
-<text text-anchor="start" x="11563.95" y="-839.8" font-family="Arial" font-size="14.00">owner </text>
-<text text-anchor="start" x="11605.97" y="-839.8" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
-<text text-anchor="start" x="11649.53" y="-839.8" font-family="Arial" font-size="14.00"> Normalized GitHub owner or verified administrator login of the shared installation.</text>
-<polygon fill="none" stroke="black" points="11556.95,-796.8 11556.95,-827.6 12431.65,-827.6 12431.65,-796.8 11556.95,-796.8"/>
-<text text-anchor="start" x="11563.95" y="-809" font-family="Arial" font-size="14.00">project_uuid </text>
-<text text-anchor="start" x="11644.11" y="-809" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
-<text text-anchor="start" x="11687.67" y="-809" font-family="Arial" font-size="14.00"> Immutable project UUID carried by the additive shared structure pointer.</text>
-<polygon fill="none" stroke="black" points="11556.95,-766 11556.95,-796.8 12431.65,-796.8 12431.65,-766 11556.95,-766"/>
-<text text-anchor="start" x="11563.95" y="-778.2" font-family="Arial" font-size="14.00">anchor </text>
-<text text-anchor="start" x="11610.64" y="-778.2" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
-<text text-anchor="start" x="11654.2" y="-778.2" font-family="Arial" font-size="14.00"> Normalized canonical GitHub owner/repo; a missing anchor never elects a replacement implicitly.</text>
-<polygon fill="none" stroke="black" points="11556.95,-735.2 11556.95,-766 12431.65,-766 12431.65,-735.2 11556.95,-735.2"/>
-<text text-anchor="start" x="11563.95" y="-747.4" font-family="Arial" font-size="14.00">dev_ref </text>
-<text text-anchor="start" x="11614.53" y="-747.4" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
-<text text-anchor="start" x="11658.09" y="-747.4" font-family="Arial" font-size="14.00"> Exact configured owner branch pinned at publication.</text>
+<polygon fill="#efefef" stroke="none" points="6235.95,-889.2 6235.95,-935.2 7110.65,-935.2 7110.65,-889.2 6235.95,-889.2"/>
+<polygon fill="none" stroke="black" points="6235.95,-889.2 6235.95,-935.2 7110.65,-935.2 7110.65,-889.2 6235.95,-889.2"/>
+<text text-anchor="start" x="6546.2" y="-913" font-family="Arial Bold" font-size="18.00">shared_topology_anchors</text>
+<text text-anchor="start" x="6731.15" y="-913" font-family="Arial" font-size="14.00">    </text>
+<text text-anchor="start" x="6762.27" y="-913" font-family="Arial" font-size="14.00" fill="#666666">[table]</text>
+<text text-anchor="start" x="6242.95" y="-898.6" font-family="Arial" font-size="14.00" fill="#333333">Installation&#45;local pinned owner publication binding. The server&#45;first election only runs before binding; project name is not part of the identity.</text>
+<polygon fill="none" stroke="black" points="6235.95,-858.4 6235.95,-889.2 7110.65,-889.2 7110.65,-858.4 6235.95,-858.4"/>
+<text text-anchor="start" x="6242.95" y="-870.6" font-family="Arial" font-size="14.00">project_id </text>
+<text text-anchor="start" x="6307.54" y="-870.6" font-family="Arial" font-size="14.00" fill="#666666">[INTEGER]</text>
+<polygon fill="none" stroke="black" points="6235.95,-827.6 6235.95,-858.4 7110.65,-858.4 7110.65,-827.6 6235.95,-827.6"/>
+<text text-anchor="start" x="6242.95" y="-839.8" font-family="Arial" font-size="14.00">owner </text>
+<text text-anchor="start" x="6284.97" y="-839.8" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
+<text text-anchor="start" x="6328.53" y="-839.8" font-family="Arial" font-size="14.00"> Normalized GitHub owner or verified administrator login of the shared installation.</text>
+<polygon fill="none" stroke="black" points="6235.95,-796.8 6235.95,-827.6 7110.65,-827.6 7110.65,-796.8 6235.95,-796.8"/>
+<text text-anchor="start" x="6242.95" y="-809" font-family="Arial" font-size="14.00">project_uuid </text>
+<text text-anchor="start" x="6323.11" y="-809" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
+<text text-anchor="start" x="6366.67" y="-809" font-family="Arial" font-size="14.00"> Immutable project UUID carried by the additive shared structure pointer.</text>
+<polygon fill="none" stroke="black" points="6235.95,-766 6235.95,-796.8 7110.65,-796.8 7110.65,-766 6235.95,-766"/>
+<text text-anchor="start" x="6242.95" y="-778.2" font-family="Arial" font-size="14.00">anchor </text>
+<text text-anchor="start" x="6289.64" y="-778.2" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
+<text text-anchor="start" x="6333.2" y="-778.2" font-family="Arial" font-size="14.00"> Normalized canonical GitHub owner/repo; a missing anchor never elects a replacement implicitly.</text>
+<polygon fill="none" stroke="black" points="6235.95,-735.2 6235.95,-766 7110.65,-766 7110.65,-735.2 6235.95,-735.2"/>
+<text text-anchor="start" x="6242.95" y="-747.4" font-family="Arial" font-size="14.00">dev_ref </text>
+<text text-anchor="start" x="6293.53" y="-747.4" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
+<text text-anchor="start" x="6337.09" y="-747.4" font-family="Arial" font-size="14.00"> Exact configured owner branch pinned at publication.</text>
 </g>
 <!-- shared_topology_anchors&#45;&gt;projects -->
-<g id="edge24" class="edge">
+<g id="edge23" class="edge">
 <title>shared_topology_anchors:project_id&#45;&gt;projects:id</title>
-<path fill="none" stroke="black" d="M11545.85,-872.46C11455.38,-846.64 11581.25,-456.63 11504.3,-384 11384.01,-270.47 8695.63,-243.4 8530.21,-243.4"/>
-<polygon fill="black" stroke="black" points="11545.7,-872.44 11555.02,-878.22 11550.99,-873.14 11555.28,-873.71 11555.28,-873.71 11555.28,-873.71 11550.99,-873.14 11556.21,-869.3 11545.7,-872.44"/>
-<text text-anchor="start" x="11001.63" y="-883.8" font-family="Arial" font-size="10.00">FOREIGN KEY (project_id) REFERENCES projects (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
+<path fill="none" stroke="black" d="M6225.88,-869.14C6183.31,-821.88 6205.84,-430.21 6183.3,-384 6143.89,-303.18 6127.75,-243.4 6037.84,-243.4"/>
+<polygon fill="black" stroke="black" points="6225.76,-869.08 6232.59,-877.65 6230.5,-871.51 6234.35,-873.49 6234.35,-873.49 6234.35,-873.49 6230.5,-871.51 6236.71,-869.64 6225.76,-869.08"/>
+<text text-anchor="start" x="5680.63" y="-883.8" font-family="Arial" font-size="10.00">FOREIGN KEY (project_id) REFERENCES projects (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
 </g>
 <!-- shared_topology_projections -->
-<g id="node27" class="node">
+<g id="node26" class="node">
 <title>shared_topology_projections</title>
-<polygon fill="#efefef" stroke="none" points="9218.17,-904.6 9218.17,-950.6 10192.43,-950.6 10192.43,-904.6 9218.17,-904.6"/>
-<polygon fill="none" stroke="black" points="9218.17,-904.6 9218.17,-950.6 10192.43,-950.6 10192.43,-904.6 9218.17,-904.6"/>
-<text text-anchor="start" x="9566.19" y="-928.4" font-family="Arial Bold" font-size="18.00">shared_topology_projections</text>
-<text text-anchor="start" x="9775.15" y="-928.4" font-family="Arial" font-size="14.00">    </text>
-<text text-anchor="start" x="9806.27" y="-928.4" font-family="Arial" font-size="14.00" fill="#666666">[table]</text>
-<text text-anchor="start" x="9225.17" y="-914" font-family="Arial" font-size="14.00" fill="#333333">Last verified canonical owner snapshot, keyed by GitHub owner identity and immutable project UUID. It is not a repository, local relationship, or route grant.</text>
-<polygon fill="none" stroke="black" points="9218.17,-873.8 9218.17,-904.6 10192.43,-904.6 10192.43,-873.8 9218.17,-873.8"/>
-<text text-anchor="start" x="9225.17" y="-886" font-family="Arial" font-size="14.00">owner </text>
-<text text-anchor="start" x="9267.19" y="-886" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
-<polygon fill="none" stroke="black" points="9218.17,-843 9218.17,-873.8 10192.43,-873.8 10192.43,-843 9218.17,-843"/>
-<text text-anchor="start" x="9225.17" y="-855.2" font-family="Arial" font-size="14.00">project_uuid </text>
-<text text-anchor="start" x="9305.34" y="-855.2" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
-<polygon fill="none" stroke="black" points="9218.17,-812.2 9218.17,-843 10192.43,-843 10192.43,-812.2 9218.17,-812.2"/>
-<text text-anchor="start" x="9225.17" y="-824.4" font-family="Arial" font-size="14.00">anchor </text>
-<text text-anchor="start" x="9271.87" y="-824.4" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
-<polygon fill="none" stroke="black" points="9218.17,-781.4 9218.17,-812.2 10192.43,-812.2 10192.43,-781.4 9218.17,-781.4"/>
-<text text-anchor="start" x="9225.17" y="-793.6" font-family="Arial" font-size="14.00">dev_ref </text>
-<text text-anchor="start" x="9275.76" y="-793.6" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
-<polygon fill="none" stroke="black" points="9218.17,-750.6 9218.17,-781.4 10192.43,-781.4 10192.43,-750.6 9218.17,-750.6"/>
-<text text-anchor="start" x="9225.17" y="-762.8" font-family="Arial" font-size="14.00">anchor_revision </text>
-<text text-anchor="start" x="9327.9" y="-762.8" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
-<text text-anchor="start" x="9371.45" y="-762.8" font-family="Arial" font-size="14.00"> Pinned Git commit containing both the authoritative structure and topology payload.</text>
-<polygon fill="none" stroke="black" points="9218.17,-719.8 9218.17,-750.6 10192.43,-750.6 10192.43,-719.8 9218.17,-719.8"/>
-<text text-anchor="start" x="9225.17" y="-732" font-family="Arial" font-size="14.00">payload_json </text>
-<text text-anchor="start" x="9311.57" y="-732" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
-<text text-anchor="start" x="9355.13" y="-732" font-family="Arial" font-size="14.00"> Validated owner payload including part roles and edges keyed by full GitHub identities.</text>
+<polygon fill="#efefef" stroke="none" points="19956.17,-904.6 19956.17,-950.6 20930.43,-950.6 20930.43,-904.6 19956.17,-904.6"/>
+<polygon fill="none" stroke="black" points="19956.17,-904.6 19956.17,-950.6 20930.43,-950.6 20930.43,-904.6 19956.17,-904.6"/>
+<text text-anchor="start" x="20304.19" y="-928.4" font-family="Arial Bold" font-size="18.00">shared_topology_projections</text>
+<text text-anchor="start" x="20513.15" y="-928.4" font-family="Arial" font-size="14.00">    </text>
+<text text-anchor="start" x="20544.27" y="-928.4" font-family="Arial" font-size="14.00" fill="#666666">[table]</text>
+<text text-anchor="start" x="19963.17" y="-914" font-family="Arial" font-size="14.00" fill="#333333">Last verified canonical owner snapshot, keyed by GitHub owner identity and immutable project UUID. It is not a repository, local relationship, or route grant.</text>
+<polygon fill="none" stroke="black" points="19956.17,-873.8 19956.17,-904.6 20930.43,-904.6 20930.43,-873.8 19956.17,-873.8"/>
+<text text-anchor="start" x="19963.17" y="-886" font-family="Arial" font-size="14.00">owner </text>
+<text text-anchor="start" x="20005.19" y="-886" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
+<polygon fill="none" stroke="black" points="19956.17,-843 19956.17,-873.8 20930.43,-873.8 20930.43,-843 19956.17,-843"/>
+<text text-anchor="start" x="19963.17" y="-855.2" font-family="Arial" font-size="14.00">project_uuid </text>
+<text text-anchor="start" x="20043.34" y="-855.2" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
+<polygon fill="none" stroke="black" points="19956.17,-812.2 19956.17,-843 20930.43,-843 20930.43,-812.2 19956.17,-812.2"/>
+<text text-anchor="start" x="19963.17" y="-824.4" font-family="Arial" font-size="14.00">anchor </text>
+<text text-anchor="start" x="20009.87" y="-824.4" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
+<polygon fill="none" stroke="black" points="19956.17,-781.4 19956.17,-812.2 20930.43,-812.2 20930.43,-781.4 19956.17,-781.4"/>
+<text text-anchor="start" x="19963.17" y="-793.6" font-family="Arial" font-size="14.00">dev_ref </text>
+<text text-anchor="start" x="20013.76" y="-793.6" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
+<polygon fill="none" stroke="black" points="19956.17,-750.6 19956.17,-781.4 20930.43,-781.4 20930.43,-750.6 19956.17,-750.6"/>
+<text text-anchor="start" x="19963.17" y="-762.8" font-family="Arial" font-size="14.00">anchor_revision </text>
+<text text-anchor="start" x="20065.9" y="-762.8" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
+<text text-anchor="start" x="20109.45" y="-762.8" font-family="Arial" font-size="14.00"> Pinned Git commit containing both the authoritative structure and topology payload.</text>
+<polygon fill="none" stroke="black" points="19956.17,-719.8 19956.17,-750.6 20930.43,-750.6 20930.43,-719.8 19956.17,-719.8"/>
+<text text-anchor="start" x="19963.17" y="-732" font-family="Arial" font-size="14.00">payload_json </text>
+<text text-anchor="start" x="20049.57" y="-732" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
+<text text-anchor="start" x="20093.13" y="-732" font-family="Arial" font-size="14.00"> Validated owner payload including part roles and edges keyed by full GitHub identities.</text>
 </g>
 <!-- shared_topology_sources -->
-<g id="node28" class="node">
+<g id="node27" class="node">
 <title>shared_topology_sources</title>
 <polygon fill="#efefef" stroke="none" points="19900.9,-1704.4 19900.9,-1750.4 20985.71,-1750.4 20985.71,-1704.4 19900.9,-1704.4"/>
 <polygon fill="none" stroke="black" points="19900.9,-1704.4 19900.9,-1750.4 20985.71,-1750.4 20985.71,-1704.4 19900.9,-1704.4"/>
@@ -1153,19 +1146,26 @@
 <text text-anchor="start" x="20033.21" y="-1531.8" font-family="Arial" font-size="14.00" fill="#666666">[TEXT]</text>
 <text text-anchor="start" x="20076.77" y="-1531.8" font-family="Arial" font-size="14.00"> Non&#45;null when the source cannot currently be proved, including after restart before fresh verification; keep the last snapshot for read&#45;only display.</text>
 </g>
+<!-- shared_topology_sources&#45;&gt;shared_topology_projections -->
+<g id="edge24" class="edge">
+<title>shared_topology_sources:owner&#45;&gt;shared_topology_projections:owner</title>
+<path fill="none" stroke="black" d="M20996.14,-1623.78C21064.38,-1568.09 21010.31,-889.2 20931.43,-889.2"/>
+<polygon fill="black" stroke="black" points="20996.35,-1623.69 20985.4,-1623.08 20991.37,-1625.61 20987.33,-1627.16 20987.33,-1627.16 20987.33,-1627.16 20991.37,-1625.61 20988.63,-1631.48 20996.35,-1623.69"/>
+<text text-anchor="start" x="20993.71" y="-1637.4" font-family="Arial" font-size="10.00">FOREIGN KEY (owner, project_uuid) REFERENCES shared_topology_projections (owner, project_uuid) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
+</g>
 <!-- shared_topology_sources&#45;&gt;repositories -->
-<g id="edge26" class="edge">
+<g id="edge25" class="edge">
 <title>shared_topology_sources:repo_id&#45;&gt;repositories:id</title>
-<path fill="none" stroke="black" d="M19889.84,-1687.16C19825.64,-1661.44 19907.52,-1374.04 19848.3,-1322.4 19792.39,-1273.64 9229.29,-1325.58 9166.3,-1286.4 9122.21,-1258.98 9166.21,-1181.8 9114.3,-1181.8"/>
+<path fill="none" stroke="black" d="M19889.84,-1687.16C19825.62,-1661.47 19907.27,-1374.33 19848.3,-1322.4 19736.41,-1223.86 9263.39,-1181.8 9114.3,-1181.8"/>
 <polygon fill="black" stroke="black" points="19889.73,-1687.14 19898.76,-1693.37 19894.98,-1688.1 19899.24,-1688.88 19899.24,-1688.88 19899.24,-1688.88 19894.98,-1688.1 19900.38,-1684.51 19889.73,-1687.14"/>
 <text text-anchor="start" x="19338.91" y="-1699" font-family="Arial" font-size="10.00">FOREIGN KEY (repo_id) REFERENCES repositories (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
 </g>
-<!-- shared_topology_sources&#45;&gt;shared_topology_projections -->
-<g id="edge25" class="edge">
-<title>shared_topology_sources:owner&#45;&gt;shared_topology_projections:owner</title>
-<path fill="none" stroke="black" d="M19889.82,-1625.14C19838.4,-1599.55 19897.86,-1364.44 19848.3,-1322.4 19746.58,-1236.11 10344.27,-1374.71 10244.3,-1286.4 10177.61,-1227.48 10282.42,-889.2 10193.43,-889.2"/>
-<polygon fill="black" stroke="black" points="19889.81,-1625.14 19898.59,-1631.72 19895.02,-1626.31 19899.24,-1627.25 19899.24,-1627.25 19899.24,-1627.25 19895.02,-1626.31 19900.55,-1622.94 19889.81,-1625.14"/>
-<text text-anchor="start" x="19129.32" y="-1637.4" font-family="Arial" font-size="10.00">FOREIGN KEY (owner, project_uuid) REFERENCES shared_topology_projections (owner, project_uuid) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE</text>
+<!-- repositories&#45;&gt;projects -->
+<g id="edge26" class="edge">
+<title>repositories:project_id&#45;&gt;projects:id</title>
+<path fill="none" stroke="black" d="M7204.67,-1147.54C7136.27,-1094.26 7219.52,-443.57 7163.3,-384 7076.81,-292.35 6163.86,-243.4 6037.84,-243.4"/>
+<polygon fill="black" stroke="black" points="7204.58,-1147.5 7212.47,-1155.12 7209.6,-1149.31 7213.68,-1150.77 7213.68,-1150.77 7213.68,-1150.77 7209.6,-1149.31 7215.51,-1146.65 7204.58,-1147.5"/>
+<text text-anchor="start" x="6660.54" y="-1161" font-family="Arial" font-size="10.00">FOREIGN KEY (project_id) REFERENCES projects (id) ON UPDATE NO ACTION ON DELETE SET NULL MATCH NONE</text>
 </g>
 </g>
 </svg>

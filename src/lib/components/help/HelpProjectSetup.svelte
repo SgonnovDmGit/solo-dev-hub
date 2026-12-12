@@ -20,6 +20,17 @@
   </ul>
 </section>
 
+<section id="pr-centers">
+  <h3>{$tStore('help.pr.centers.h')}</h3>
+  <p>{$tStore('help.pr.centers.p')}</p>
+  <ol class="steps">
+    <li>{$tStore('help.pr.centers.create')}</li>
+    <li>{$tStore('help.pr.centers.link')}</li>
+  </ol>
+  <p>{$tStore('help.pr.centers.release')}</p>
+  <p>{$tStore('help.pr.centers.shared')}</p>
+</section>
+
 <section id="pr-workspace">
   <h3>{$tStore('help.pr.workspace.h')}</h3>
   <p>{$tStore('help.pr.workspace.p')}</p>

@@ -6,6 +6,7 @@ export const ru = {
   'role.microservice': 'Микросервис',
   'role.landing': 'Лендинг',
   'role.tool': 'Утилита',
+  'role.center': 'Центр',
   'role.other': 'Другое',
 } as const;
 
@@ -17,5 +18,6 @@ export const en: Record<keyof typeof ru, string> = {
   'role.microservice': 'Microservice',
   'role.landing': 'Landing',
   'role.tool': 'Tool',
+  'role.center': 'Center',
   'role.other': 'Other',
 };

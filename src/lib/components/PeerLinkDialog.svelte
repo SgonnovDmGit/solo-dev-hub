@@ -3,6 +3,7 @@
   // nothing is inferred from a shared role — so this dialog is the only way a
   // channel between equals comes into existence.
   import { tStore } from '$lib/i18n';
+  import type { TranslationKey } from '$lib/i18n/translations';
   import { getDisplayName, type Project, type Repository } from '$lib/types';
 
   interface Props {
@@ -26,6 +27,16 @@
 
   const projectTypeById = $derived(new Map(projects.map((p) => [p.id, p.project_type])));
   const selfRepo = $derived(myRepos.find((r) => r.id === selfId));
+  const centerSelected = $derived(isCenter(selfRepo));
+
+  function roleLabel(role: NonNullable<Repository['role']>): string {
+    return $tStore(`role.${role}` as TranslationKey);
+  }
+
+  function isCenter(repo: Repository | undefined): boolean {
+    return repo?.role === 'center' && repo.project_id !== null
+      && projectTypeById.get(repo.project_id) === 'center';
+  }
 
   // T-000201: are these two actually equals? Mirrors
   // `AppDb::check_peers_are_equal` in src-tauri/src/db/peers.rs — that one
@@ -37,7 +48,8 @@
   }
 
   function arePeers(a: Repository | undefined, b: Repository): boolean {
-    if (!a) return false;
+    if (!a || a.id === b.id) return false;
+    if (isCenter(a) || isCenter(b)) return true;
     if (!a.role || !b.role) return false;
     if (a.role === 'other' || b.role === 'other') return false;
     if (a.role === 'tool' || b.role === 'tool') return true;
@@ -71,7 +83,8 @@
         if (!q) return true;
         return (
           getDisplayName(r).toLowerCase().includes(q) ||
-          (r.role ?? '').toLowerCase().includes(q)
+          (!centerSelected && !isCenter(r) && r.role !== null
+            && (r.role.toLowerCase().includes(q) || roleLabel(r.role).toLowerCase().includes(q)))
         );
       })
   );
@@ -106,14 +119,12 @@
     onkeydown={(e) => e.key === 'Escape' && onCancel()}
   >
     <h3 id="peer-link-title" class="title">{$tStore('project.peerLinkTitle' as any)}</h3>
-    <p class="hint">{$tStore('project.peerLinkHint' as any)}</p>
-    <p class="hint">{$tStore('project.peerLinkEqualityHint' as any)}</p>
 
     <label class="field">
       <span class="label">{$tStore('project.peerLinkSelf' as any)}</span>
       <select bind:value={selfId}>
         {#each myRepos as r (r.id)}
-          <option value={r.id}>{getDisplayName(r)}{r.role ? ` · ${r.role}` : ''}</option>
+          <option value={r.id}>{getDisplayName(r)}{r.role ? ` · ${roleLabel(r.role)}` : ''}</option>
         {/each}
       </select>
     </label>
@@ -123,7 +134,7 @@
       <input
         type="text"
         bind:value={filter}
-        placeholder={$tStore('project.peerLinkSearch' as any)}
+        placeholder={$tStore(centerSelected ? 'project.peerLinkCenterSearch' : 'project.peerLinkSearch')}
       />
       <div class="candidates">
         {#each candidates as r (r.id)}
@@ -137,7 +148,7 @@
             onclick={() => (peerId = r.id)}
           >
             <span class="cand-name">{getDisplayName(r)}</span>
-            <span class="cand-meta">{r.role ?? '—'}</span>
+            {#if r.role}<span class="cand-meta">{roleLabel(r.role)}</span>{/if}
             {#if linked}
               <span class="cand-flag">{$tStore('project.peerAlreadyLinked' as any)}</span>
             {/if}
@@ -184,12 +195,6 @@
   .title {
     margin: 0;
     font-size: 16px;
-  }
-
-  .hint {
-    margin: 0;
-    color: var(--text-muted);
-    font-size: 12px;
   }
 
   .field {

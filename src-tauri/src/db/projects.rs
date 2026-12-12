@@ -4,8 +4,150 @@
 use super::*;
 use rusqlite::OptionalExtension;
 
+pub(super) fn center_error(code: &str) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT),
+        Some(code.into()),
+    )
+}
+
+pub(super) fn project_type(conn: &Connection, id: i64) -> SqlResult<String> {
+    conn.query_row(
+        "SELECT project_type FROM projects WHERE id = ?1",
+        [id],
+        |r| r.get(0),
+    )
+}
+
+pub(super) fn require_center_owner(conn: &Connection, repo_id: i64) -> SqlResult<()> {
+    let foreign_source = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM repositories WHERE id = ?1
+                 AND shared_role IN ('contributor', 'pending'))
+             OR EXISTS(SELECT 1 FROM shared_topology_sources WHERE repo_id = ?1)",
+        [repo_id],
+        |r| r.get::<_, bool>(0),
+    )?;
+    if foreign_source {
+        return Err(center_error("center.shared_read_only"));
+    }
+    Ok(())
+}
+
+fn require_no_center_peers(conn: &Connection, project_id: i64) -> SqlResult<()> {
+    let linked = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM repositories r JOIN peer_links p
+          ON (p.repo_a_id = r.id OR p.repo_b_id = r.id) WHERE r.project_id = ?1)",
+        [project_id],
+        |r| r.get::<_, bool>(0),
+    )?;
+    if linked {
+        return Err(center_error("center.unlink_first"));
+    }
+    Ok(())
+}
+
 impl AppDb {
+    pub(crate) fn apply_imported_center(
+        &self,
+        repo: i64,
+        github: &str,
+        name: &str,
+    ) -> SqlResult<()> {
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        let (current, role): (Option<i64>, Option<String>) = tx.query_row(
+            "SELECT project_id, role FROM repositories WHERE id = ?1 AND github_name = ?2 COLLATE NOCASE",
+            rusqlite::params![repo, github],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if let Some(id) = current {
+            if role.as_deref() == Some(CENTER) && project_type(&tx, id)? == CENTER {
+                return Ok(());
+            }
+            return Err(center_error("center.import_conflict"));
+        }
+        let name_exists = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE name = ?1 COLLATE NOCASE)",
+            [name],
+            |r| r.get::<_, bool>(0),
+        )?;
+        if name_exists {
+            return Err(center_error("center.import_conflict"));
+        }
+        tx.execute(
+            "INSERT INTO projects (name, project_type, sort_order)
+             VALUES (?1, 'center', (SELECT COALESCE(MIN(sort_order), 0) - 10 FROM projects))",
+            [name],
+        )?;
+        let project = tx.last_insert_rowid();
+        tx.execute(
+            "UPDATE repositories SET project_id = ?1, role = 'center', sort_order = 10,
+                updated_at = CURRENT_TIMESTAMP WHERE id = ?2",
+            [project, repo],
+        )?;
+        tx.commit()
+    }
+
     // ── Projects ──────────────────────────────────────────────────────────────
+
+    #[cfg(test)]
+    fn assert_center_member_and_explicit_peers_follow_project_lifecycle() {
+        let db = AppDb::new(PathBuf::from(":memory:")).unwrap();
+        let ordinary = db.create_project("Ordinary", None, "standard").unwrap();
+        let center = db.create_project("Marketing", None, CENTER).unwrap();
+        let a = db
+            .insert_local_repository("/notes", "notes", Some(ordinary.id), Some("tool"))
+            .unwrap();
+        let b = db
+            .insert_local_repository("/web", "web", None, None)
+            .unwrap();
+        let c = db
+            .insert_local_repository("/other", "other", None, Some("other"))
+            .unwrap();
+        assert!(db
+            .list_repos_by_project(Some(center.id))
+            .unwrap()
+            .is_empty());
+        assert!(db.add_peer_link(a.id, b.id).is_err());
+
+        let moved = db
+            .assign_repository(a.id, Some(center.id), a.role.as_deref())
+            .unwrap();
+        assert_eq!(moved.id, a.id);
+        assert_eq!(moved.local_path, a.local_path);
+        assert_eq!(moved.role.as_deref(), Some(CENTER));
+        assert!(db
+            .assign_repository(b.id, Some(center.id), None)
+            .unwrap_err()
+            .to_string()
+            .contains("center.slot_occupied"));
+        for target in [None, Some(ordinary.id)] {
+            assert!(db.assign_repository(a.id, target, Some("other")).is_err());
+        }
+        assert!(db.delete_repository(a.id).is_err());
+        assert!(db
+            .assign_repository(b.id, Some(ordinary.id), Some(CENTER))
+            .is_err());
+        assert!(db.peers_of_repo(a.id).unwrap().is_empty());
+        db.add_peer_link(b.id, a.id).unwrap();
+        db.add_peer_link(a.id, b.id).unwrap();
+        db.add_peer_link(a.id, c.id).unwrap();
+        assert!(db.add_peer_link(c.id, b.id).is_err());
+        assert_eq!(db.peers_of_repo(a.id).unwrap().len(), 2);
+        assert!(db.delete_project(center.id).is_err());
+        assert!(db.update_project_type(center.id, "standard").is_err());
+        db.remove_peer_link(a.id, c.id).unwrap();
+        db.remove_peer_link(a.id, b.id).unwrap();
+        db.update_project_type(center.id, "standard").unwrap();
+        assert_eq!(
+            db.get_repository(a.id).unwrap().role.as_deref(),
+            Some("other")
+        );
+        db.update_project_type(center.id, CENTER).unwrap();
+        db.delete_project(center.id).unwrap();
+        let released = db.get_repository(a.id).unwrap();
+        assert_eq!((released.project_id, released.role), (None, None));
+    }
 
     pub fn create_project(
         &self,
@@ -165,8 +307,20 @@ impl AppDb {
                 ));
             }
         }
-        conn.execute("DELETE FROM projects WHERE id = ?1", rusqlite::params![id])
-            .map_err(|e| e.to_string())?;
+        let delete = || -> SqlResult<()> {
+            let tx = conn.unchecked_transaction()?;
+            if ptype.as_deref() == Some(CENTER) {
+                require_no_center_peers(&tx, id)?;
+                tx.execute(
+                    "UPDATE repositories SET project_id = NULL, role = NULL,
+                     updated_at = CURRENT_TIMESTAMP WHERE project_id = ?1",
+                    [id],
+                )?;
+            }
+            tx.execute("DELETE FROM projects WHERE id = ?1", [id])?;
+            tx.commit()
+        };
+        delete().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -656,7 +810,7 @@ impl AppDb {
         Self::check_codex_repo_slot(&conn, project_id, role, exclude_repo_id)
     }
 
-    /// Change project_type. Accepts `standard` / `microservice` / `codex`.
+    /// Change project_type without dropping any active Center channels.
     ///
     /// If the project is currently consumed by parents via `project_microservices`
     /// (`parent_count > 0`), it may still switch **among** the parent-consumable types
@@ -668,54 +822,104 @@ impl AppDb {
     /// satisfy the Codex composition gate: only `server`/`admin_client` roles, at most
     /// one of each (shared with `enforce_codex_repo_gate` via `check_codex_repo_slot`).
     pub fn update_project_type(&self, id: i64, new_type: &str) -> Result<Project, String> {
-        if new_type != "standard" && new_type != "microservice" && new_type != "codex" {
+        if !PROJECT_TYPES.contains(&new_type) {
             return Err(format!("Invalid project_type: {}", new_type));
         }
         {
             let conn = self.conn.lock().unwrap();
-            let parent_count: i64 = conn
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            let old_type = project_type(&tx, id).map_err(|e| e.to_string())?;
+            if old_type != new_type && (old_type == CENTER || new_type == CENTER) {
+                let change_center = || -> SqlResult<()> {
+                    if new_type == CENTER {
+                        let (members, vertical): (i64, bool) = tx.query_row(
+                            "SELECT (SELECT COUNT(*) FROM repositories WHERE project_id = ?1),
+                                EXISTS(SELECT 1 FROM project_microservices
+                                       WHERE project_id = ?1 OR microservice_project_id = ?1)",
+                            [id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )?;
+                        if members > 1 {
+                            return Err(center_error("center.too_many_repos"));
+                        }
+                        if vertical {
+                            return Err(center_error("center.vertical_link"));
+                        }
+                        let member = tx
+                            .query_row(
+                                "SELECT id FROM repositories WHERE project_id = ?1",
+                                [id],
+                                |r| r.get::<_, i64>(0),
+                            )
+                            .optional()?;
+                        if let Some(member) = member {
+                            require_center_owner(&tx, member)?;
+                        }
+                    } else {
+                        if new_type != "standard" {
+                            return Err(center_error("center.standard_first"));
+                        }
+                        require_no_center_peers(&tx, id)?;
+                    }
+                    let role = if new_type == CENTER { CENTER } else { "other" };
+                    tx.execute(
+                        "UPDATE projects SET project_type = ?1 WHERE id = ?2",
+                        rusqlite::params![new_type, id],
+                    )?;
+                    tx.execute(
+                        "UPDATE repositories SET role = ?1, updated_at = CURRENT_TIMESTAMP WHERE project_id = ?2",
+                        rusqlite::params![role, id],
+                    )?;
+                    Ok(())
+                };
+                change_center().map_err(|e| e.to_string())?;
+                tx.commit().map_err(|e| e.to_string())?;
+            } else {
+                let parent_count: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM project_microservices WHERE microservice_project_id = ?1",
                     rusqlite::params![id],
                     |row| row.get(0),
                 )
                 .map_err(|e| e.to_string())?;
-            if parent_count > 0 && new_type == "standard" {
-                return Err(
+                if parent_count > 0 && new_type == "standard" {
+                    return Err(
                     "Project is connected to parents — cannot become 'standard'; disconnect first"
                         .to_string(),
                 );
-            }
-            // Switching to codex: the project's CURRENT repos must satisfy the Codex
-            // composition gate (only server/admin_client, at most one each). Reuses
-            // check_codex_repo_slot per repo so the rule lives in one place.
-            if new_type == "codex" {
-                let repos: Vec<(i64, Option<String>)> = {
-                    let mut stmt = conn
-                        .prepare("SELECT id, role FROM repositories WHERE project_id = ?1")
-                        .map_err(|e| e.to_string())?;
-                    let rows = stmt
-                        .query_map(rusqlite::params![id], |row| {
-                            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
-                        })
-                        .map_err(|e| e.to_string())?;
-                    rows.collect::<SqlResult<Vec<_>>>()
-                        .map_err(|e| e.to_string())?
-                };
-                for (repo_id, role) in &repos {
-                    Self::check_codex_repo_slot(&conn, id, role.as_deref(), *repo_id).map_err(
+                }
+                // Switching to codex: the project's CURRENT repos must satisfy the Codex
+                // composition gate (only server/admin_client, at most one each). Reuses
+                // check_codex_repo_slot per repo so the rule lives in one place.
+                if new_type == "codex" {
+                    let repos: Vec<(i64, Option<String>)> = {
+                        let mut stmt = conn
+                            .prepare("SELECT id, role FROM repositories WHERE project_id = ?1")
+                            .map_err(|e| e.to_string())?;
+                        let rows = stmt
+                            .query_map(rusqlite::params![id], |row| {
+                                Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+                            })
+                            .map_err(|e| e.to_string())?;
+                        rows.collect::<SqlResult<Vec<_>>>()
+                            .map_err(|e| e.to_string())?
+                    };
+                    for (repo_id, role) in &repos {
+                        Self::check_codex_repo_slot(&conn, id, role.as_deref(), *repo_id).map_err(
                         |_| {
                             "Cannot switch to Codex: repos must be only 'server'/'admin_client', one each"
                                 .to_string()
                         },
                     )?;
+                    }
                 }
+                conn.execute(
+                    "UPDATE projects SET project_type = ?1 WHERE id = ?2",
+                    rusqlite::params![new_type, id],
+                )
+                .map_err(|e| e.to_string())?;
+                tx.commit().map_err(|e| e.to_string())?;
             }
-            conn.execute(
-                "UPDATE projects SET project_type = ?1 WHERE id = ?2",
-                rusqlite::params![new_type, id],
-            )
-            .map_err(|e| e.to_string())?;
         }
         // Return the updated project
         let conn = self.conn.lock().unwrap();
@@ -894,6 +1098,83 @@ mod tests {
 
     fn make_db() -> AppDb {
         AppDb::new(PathBuf::from(":memory:")).unwrap()
+    }
+
+    #[test]
+    fn center_member_and_explicit_peers_follow_project_lifecycle() {
+        AppDb::assert_center_member_and_explicit_peers_follow_project_lifecycle();
+    }
+
+    #[test]
+    fn moving_the_only_shared_anchor_preserves_its_identity_after_restart() {
+        use crate::sync::topology::{Identity, Pointer};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("portfolio.db");
+        let db = AppDb::new(path.clone()).unwrap();
+        let source = db.create_project("Old", None, "standard").unwrap();
+        let target = db.create_project("New", None, CENTER).unwrap();
+        let repo = db
+            .upsert_repository("owner/notes", None, None, None, None, None)
+            .unwrap();
+        db.assign_repository(repo.id, Some(source.id), Some("tool"))
+            .unwrap();
+        db.set_shared_mode(repo.id, true).unwrap();
+        db.set_shared_role(repo.id, Some("main")).unwrap();
+        let identity = Identity {
+            owner: "owner".into(),
+            pointer: Pointer {
+                format: 1,
+                anchor: "owner/notes".into(),
+                project_uuid: uuid::Uuid::new_v4(),
+                dev_ref: "dev".into(),
+            },
+        };
+        db.pin_topology_owner(source.id, &identity).unwrap();
+        let sibling = db
+            .upsert_repository("owner/sibling", None, None, None, None, None)
+            .unwrap();
+        db.assign_repository(sibling.id, Some(source.id), Some("tool"))
+            .unwrap();
+        db.set_shared_mode(sibling.id, true).unwrap();
+        db.set_shared_role(sibling.id, Some("main")).unwrap();
+        for id in [repo.id, sibling.id] {
+            let refused = db
+                .assign_repository(id, Some(target.id), Some("tool"))
+                .unwrap_err();
+            assert!(refused
+                .to_string()
+                .contains("center.topology_split_required"));
+            let unchanged = db.get_repository(id).unwrap();
+            assert_eq!(unchanged.project_id, Some(source.id));
+            assert_eq!(unchanged.role.as_deref(), Some("tool"));
+            assert!(db.get_shared_state(id).unwrap().shared_mode);
+        }
+        assert_eq!(
+            db.topology_owner_binding(source.id).unwrap().as_ref(),
+            Some(&identity)
+        );
+        assert!(db.topology_owner_binding(target.id).unwrap().is_none());
+        db.set_shared_mode(sibling.id, false).unwrap();
+        db.set_shared_role(sibling.id, None).unwrap();
+        db.assign_repository(repo.id, Some(target.id), Some("tool"))
+            .unwrap();
+        drop(db);
+
+        let reopened = AppDb::new(path).unwrap();
+        assert!(reopened
+            .topology_owner_binding(source.id)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            reopened.topology_owner_binding(target.id).unwrap(),
+            Some(identity)
+        );
+        assert_eq!(
+            reopened.get_repository(repo.id).unwrap().role.as_deref(),
+            Some(CENTER)
+        );
+        assert!(reopened.get_shared_state(repo.id).unwrap().shared_mode);
     }
 
     #[test]

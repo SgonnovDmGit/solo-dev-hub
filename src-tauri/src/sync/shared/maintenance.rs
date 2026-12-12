@@ -411,6 +411,13 @@ fn run(
         // Only an explicit owner shared-mode setup can bootstrap. Never
         // promote a checkout-only structure (and its unproved writer roster).
         let built = ss::build_structure(db, id, login, None).map_err(authority)?;
+        if built.project.project_type == crate::models::CENTER
+            && !center_writers_ready(git, root, &built)
+        {
+            return Err(authority(
+                "Shared Centers require Solo Dev Hub 1.26.0 or later".into(),
+            ));
+        }
         let built = super::super::topology::enrollment_only(built, None, github);
         let body = ss::serialize_structure(&built);
         let template = db

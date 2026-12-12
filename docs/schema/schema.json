@@ -32,7 +32,7 @@
           "type": "TEXT",
           "nullable": false,
           "default": "'standard'",
-          "comment": "Added v12, default 'standard'. No SQL CHECK — the legal vocabulary is enforced in Rust only."
+          "comment": "Added v12, default 'standard'. The Rust commands define the project type vocabulary. A 'center' project holds at most one repository."
         },
         {
           "name": "sort_order",
@@ -278,232 +278,13 @@
           ]
         }
       ],
+      "triggers": [
+        {
+          "name": "project_microservices_center_insert",
+          "def": "CREATE TRIGGER project_microservices_center_insert\n             BEFORE INSERT ON project_microservices\n             WHEN EXISTS (\n                SELECT 1 FROM projects WHERE project_type = 'center'\n                  AND id IN (NEW.project_id, NEW.microservice_project_id)\n             )\n             BEGIN SELECT RAISE(ABORT, 'center.vertical_link'); END"
+        }
+      ],
       "def": "CREATE TABLE \"project_microservices\" (\n            project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,\n            microservice_project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,\n            PRIMARY KEY (project_id, microservice_project_id),\n            CHECK (project_id != microservice_project_id)\n         )"
-    },
-    {
-      "name": "repositories",
-      "type": "table",
-      "comment": "A repository belonging to at most one project. May be GitHub-backed or local-only.",
-      "columns": [
-        {
-          "name": "id",
-          "type": "INTEGER",
-          "nullable": true
-        },
-        {
-          "name": "project_id",
-          "type": "INTEGER",
-          "nullable": true,
-          "comment": "ON DELETE SET NULL — the only non-cascading FK in the schema. Deleting a project orphans its repositories rather than destroying them."
-        },
-        {
-          "name": "github_name",
-          "type": "TEXT",
-          "nullable": true,
-          "comment": "UNIQUE, and nullable since v13 so local-only repos (never pushed to GitHub) can exist. The last path segment is the canonical folder name used for all cross-repo doc folders."
-        },
-        {
-          "name": "github_url",
-          "type": "TEXT",
-          "nullable": true
-        },
-        {
-          "name": "role",
-          "type": "TEXT",
-          "nullable": true,
-          "comment": "'microservice' is still legal here but is legacy: v12 NULLed every such row when microservice became a project type rather than a repo role."
-        },
-        {
-          "name": "description",
-          "type": "TEXT",
-          "nullable": true
-        },
-        {
-          "name": "language",
-          "type": "TEXT",
-          "nullable": true
-        },
-        {
-          "name": "last_pushed_at",
-          "type": "DATETIME",
-          "nullable": true
-        },
-        {
-          "name": "added_at",
-          "type": "DATETIME",
-          "nullable": true,
-          "default": "CURRENT_TIMESTAMP"
-        },
-        {
-          "name": "updated_at",
-          "type": "DATETIME",
-          "nullable": true,
-          "default": "CURRENT_TIMESTAMP"
-        },
-        {
-          "name": "local_path",
-          "type": "TEXT",
-          "nullable": true
-        },
-        {
-          "name": "github_id",
-          "type": "INTEGER",
-          "nullable": true,
-          "comment": "Stable GitHub identifier — the basis of rename detection."
-        },
-        {
-          "name": "deploy_target",
-          "type": "TEXT",
-          "nullable": true,
-          "comment": "Matches templates.language_key."
-        },
-        {
-          "name": "sort_order",
-          "type": "INTEGER",
-          "nullable": false,
-          "default": "0"
-        },
-        {
-          "name": "bugs_migrated_at",
-          "type": "TEXT",
-          "nullable": true,
-          "comment": "Lazy-migration marker (v18); NULL means the repo's MD has never been imported."
-        },
-        {
-          "name": "tasks_migrated_at",
-          "type": "TEXT",
-          "nullable": true,
-          "comment": "Lazy-migration marker (v21). While NULL, the first task sync suppresses 'created' events so backfilling legacy files doesn't flood the timeline."
-        },
-        {
-          "name": "deploy_repo_config",
-          "type": "TEXT",
-          "nullable": false,
-          "default": "'{}'",
-          "comment": "v25 — JSON map of repo-wide (not per-environment) deploy placeholder values."
-        },
-        {
-          "name": "autocommit_branch",
-          "type": "TEXT",
-          "nullable": true,
-          "comment": "v28 — NULL means auto-commit is off for this repo."
-        },
-        {
-          "name": "codex_source_path",
-          "type": "TEXT",
-          "nullable": true
-        },
-        {
-          "name": "shared_mode",
-          "type": "INTEGER",
-          "nullable": false,
-          "default": "0",
-          "comment": "v34 — the owner's switch (main side) that puts this repo into contributor mode. 0 = not shared."
-        },
-        {
-          "name": "shared_role",
-          "type": "TEXT",
-          "nullable": true,
-          "comment": "v34 — cached role of THIS install for the repo: 'main' (owner, publishes the structure), 'contributor', or 'pending' (a contributor who has requested access). NULL means the repo is not shared."
-        },
-        {
-          "name": "shared_status",
-          "type": "TEXT",
-          "nullable": true,
-          "comment": "v34 — status code of the shared-mode sync (e.g. 'needs_manual_merge'); NULL means no pending condition."
-        },
-        {
-          "name": "shared_import",
-          "type": "TEXT",
-          "nullable": true,
-          "comment": "v34 — JSON map of the last imported blob sha per shared file, so an unchanged file is not imported again."
-        },
-        {
-          "name": "share_specs",
-          "type": "INTEGER",
-          "nullable": false,
-          "default": "1",
-          "comment": "v35 (T-000243) — per-repo opt-out for sharing docs/superpowers/ in contributor mode. 1 (default) = the folder travels with the shared set; 0 = specs stay local-only. Independent of shared_mode: settable before sharing is enabled, so it lives on the row, not in shared_import JSON."
-        },
-        {
-          "name": "rule_proposals_mode",
-          "type": "TEXT",
-          "nullable": false,
-          "default": "'auto'"
-        }
-      ],
-      "indexes": [
-        {
-          "name": "sqlite_autoindex_repositories_1",
-          "def": "UNIQUE (github_name)",
-          "table": "repositories",
-          "columns": [
-            "github_name"
-          ]
-        }
-      ],
-      "constraints": [
-        {
-          "name": "id",
-          "type": "PRIMARY KEY",
-          "def": "PRIMARY KEY (id)",
-          "table": "repositories",
-          "columns": [
-            "id"
-          ]
-        },
-        {
-          "name": "- (Foreign key ID: 0)",
-          "type": "FOREIGN KEY",
-          "def": "FOREIGN KEY (project_id) REFERENCES projects (id) ON UPDATE NO ACTION ON DELETE SET NULL MATCH NONE",
-          "table": "repositories",
-          "referenced_table": "projects",
-          "columns": [
-            "project_id"
-          ],
-          "referenced_columns": [
-            "id"
-          ]
-        },
-        {
-          "name": "sqlite_autoindex_repositories_1",
-          "type": "UNIQUE",
-          "def": "UNIQUE (github_name)",
-          "table": "repositories",
-          "columns": [
-            "github_name"
-          ]
-        },
-        {
-          "name": "-",
-          "type": "CHECK",
-          "def": "CHECK(role IN ('server','client','test_client','admin_client','microservice','landing','tool','other'))",
-          "table": "repositories",
-          "columns": [
-            "role"
-          ]
-        },
-        {
-          "name": "-",
-          "type": "CHECK",
-          "def": "CHECK (shared_role IN ('main','contributor','pending'))",
-          "table": "repositories",
-          "columns": [
-            "role",
-            "shared_role"
-          ]
-        },
-        {
-          "name": "-",
-          "type": "CHECK",
-          "def": "CHECK (rule_proposals_mode IN ('auto', 'manual'))",
-          "table": "repositories",
-          "columns": [
-            "rule_proposals_mode"
-          ]
-        }
-      ],
-      "def": "CREATE TABLE \"repositories\" (\n            id INTEGER PRIMARY KEY AUTOINCREMENT,\n            project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,\n            github_name TEXT UNIQUE,\n            github_url TEXT,\n            role TEXT CHECK(role IN ('server','client','test_client','admin_client','microservice','landing','tool','other')),\n            description TEXT,\n            language TEXT,\n            last_pushed_at DATETIME,\n            added_at DATETIME DEFAULT CURRENT_TIMESTAMP,\n            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,\n            local_path TEXT,\n            github_id INTEGER,\n            deploy_target TEXT\n         , sort_order INTEGER NOT NULL DEFAULT 0, bugs_migrated_at TEXT, tasks_migrated_at TEXT, deploy_repo_config TEXT NOT NULL DEFAULT '{}', autocommit_branch TEXT, codex_source_path TEXT, shared_mode INTEGER NOT NULL DEFAULT 0, shared_role TEXT\n             CHECK (shared_role IN ('main','contributor','pending')), shared_status TEXT, shared_import TEXT, share_specs INTEGER NOT NULL DEFAULT 1, rule_proposals_mode\n             TEXT NOT NULL DEFAULT 'auto'\n             CHECK (rule_proposals_mode IN ('auto', 'manual')))"
     },
     {
       "name": "repo_renames",
@@ -2937,6 +2718,249 @@
         }
       ],
       "def": "CREATE TABLE shared_topology_sources (\n            repo_id INTEGER PRIMARY KEY REFERENCES repositories(id) ON DELETE CASCADE,\n            source_repo TEXT NOT NULL,\n            owner TEXT NOT NULL,\n            project_uuid TEXT NOT NULL,\n            source_revision TEXT NOT NULL,\n            unavailable_reason TEXT,\n            FOREIGN KEY (owner, project_uuid)\n                REFERENCES shared_topology_projections(owner, project_uuid) ON DELETE CASCADE\n         )"
+    },
+    {
+      "name": "repositories",
+      "type": "table",
+      "comment": "A repository belonging to at most one project. May be GitHub-backed or local-only.",
+      "columns": [
+        {
+          "name": "id",
+          "type": "INTEGER",
+          "nullable": true
+        },
+        {
+          "name": "project_id",
+          "type": "INTEGER",
+          "nullable": true,
+          "comment": "ON DELETE SET NULL — the only non-cascading FK in the schema. Deleting a project orphans its repositories rather than destroying them."
+        },
+        {
+          "name": "github_name",
+          "type": "TEXT",
+          "nullable": true,
+          "comment": "UNIQUE, and nullable since v13 so local-only repos (never pushed to GitHub) can exist. The last path segment is the canonical folder name used for all cross-repo doc folders."
+        },
+        {
+          "name": "github_url",
+          "type": "TEXT",
+          "nullable": true
+        },
+        {
+          "name": "role",
+          "type": "TEXT",
+          "nullable": true,
+          "comment": "'microservice' is still legal here but is legacy: v12 NULLed every such row when microservice became a project type rather than a repo role. 'center' is assigned on entry to a Center project; v42 enforces one such repository per project and rejects the role outside a Center."
+        },
+        {
+          "name": "description",
+          "type": "TEXT",
+          "nullable": true
+        },
+        {
+          "name": "language",
+          "type": "TEXT",
+          "nullable": true
+        },
+        {
+          "name": "last_pushed_at",
+          "type": "DATETIME",
+          "nullable": true
+        },
+        {
+          "name": "added_at",
+          "type": "DATETIME",
+          "nullable": true,
+          "default": "CURRENT_TIMESTAMP"
+        },
+        {
+          "name": "updated_at",
+          "type": "DATETIME",
+          "nullable": true,
+          "default": "CURRENT_TIMESTAMP"
+        },
+        {
+          "name": "local_path",
+          "type": "TEXT",
+          "nullable": true
+        },
+        {
+          "name": "github_id",
+          "type": "INTEGER",
+          "nullable": true,
+          "comment": "Stable GitHub identifier — the basis of rename detection."
+        },
+        {
+          "name": "deploy_target",
+          "type": "TEXT",
+          "nullable": true,
+          "comment": "Matches templates.language_key."
+        },
+        {
+          "name": "sort_order",
+          "type": "INTEGER",
+          "nullable": false,
+          "default": "0"
+        },
+        {
+          "name": "bugs_migrated_at",
+          "type": "TEXT",
+          "nullable": true,
+          "comment": "Lazy-migration marker (v18); NULL means the repo's MD has never been imported."
+        },
+        {
+          "name": "tasks_migrated_at",
+          "type": "TEXT",
+          "nullable": true,
+          "comment": "Lazy-migration marker (v21). While NULL, the first task sync suppresses 'created' events so backfilling legacy files doesn't flood the timeline."
+        },
+        {
+          "name": "deploy_repo_config",
+          "type": "TEXT",
+          "nullable": false,
+          "default": "'{}'",
+          "comment": "v25 — JSON map of repo-wide (not per-environment) deploy placeholder values."
+        },
+        {
+          "name": "autocommit_branch",
+          "type": "TEXT",
+          "nullable": true,
+          "comment": "v28 — NULL means auto-commit is off for this repo."
+        },
+        {
+          "name": "codex_source_path",
+          "type": "TEXT",
+          "nullable": true
+        },
+        {
+          "name": "shared_mode",
+          "type": "INTEGER",
+          "nullable": false,
+          "default": "0",
+          "comment": "v34 — the owner's switch (main side) that puts this repo into contributor mode. 0 = not shared."
+        },
+        {
+          "name": "shared_role",
+          "type": "TEXT",
+          "nullable": true,
+          "comment": "v34 — cached role of THIS install for the repo: 'main' (owner, publishes the structure), 'contributor', or 'pending' (a contributor who has requested access). NULL means the repo is not shared."
+        },
+        {
+          "name": "shared_status",
+          "type": "TEXT",
+          "nullable": true,
+          "comment": "v34 — status code of the shared-mode sync (e.g. 'needs_manual_merge'); NULL means no pending condition."
+        },
+        {
+          "name": "shared_import",
+          "type": "TEXT",
+          "nullable": true,
+          "comment": "v34 — JSON map of the last imported blob sha per shared file, so an unchanged file is not imported again."
+        },
+        {
+          "name": "share_specs",
+          "type": "INTEGER",
+          "nullable": false,
+          "default": "1",
+          "comment": "v35 (T-000243) — per-repo opt-out for sharing docs/superpowers/ in contributor mode. 1 (default) = the folder travels with the shared set; 0 = specs stay local-only. Independent of shared_mode: settable before sharing is enabled, so it lives on the row, not in shared_import JSON."
+        },
+        {
+          "name": "rule_proposals_mode",
+          "type": "TEXT",
+          "nullable": false,
+          "default": "'auto'"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "idx_repositories_center_slot",
+          "def": "CREATE UNIQUE INDEX idx_repositories_center_slot ON repositories(project_id)\n                WHERE role = 'center'",
+          "table": "repositories",
+          "columns": [
+            "project_id"
+          ]
+        },
+        {
+          "name": "sqlite_autoindex_repositories_1",
+          "def": "UNIQUE (github_name)",
+          "table": "repositories",
+          "columns": [
+            "github_name"
+          ]
+        }
+      ],
+      "constraints": [
+        {
+          "name": "id",
+          "type": "PRIMARY KEY",
+          "def": "PRIMARY KEY (id)",
+          "table": "repositories",
+          "columns": [
+            "id"
+          ]
+        },
+        {
+          "name": "- (Foreign key ID: 0)",
+          "type": "FOREIGN KEY",
+          "def": "FOREIGN KEY (project_id) REFERENCES projects (id) ON UPDATE NO ACTION ON DELETE SET NULL MATCH NONE",
+          "table": "repositories",
+          "referenced_table": "projects",
+          "columns": [
+            "project_id"
+          ],
+          "referenced_columns": [
+            "id"
+          ]
+        },
+        {
+          "name": "sqlite_autoindex_repositories_1",
+          "type": "UNIQUE",
+          "def": "UNIQUE (github_name)",
+          "table": "repositories",
+          "columns": [
+            "github_name"
+          ]
+        },
+        {
+          "name": "-",
+          "type": "CHECK",
+          "def": "CHECK(role IN ('server','client','test_client','admin_client','microservice','landing','tool','other','center'))",
+          "table": "repositories",
+          "columns": [
+            "role"
+          ]
+        },
+        {
+          "name": "-",
+          "type": "CHECK",
+          "def": "CHECK (shared_role IN ('main','contributor','pending'))",
+          "table": "repositories",
+          "columns": [
+            "role",
+            "shared_role"
+          ]
+        },
+        {
+          "name": "-",
+          "type": "CHECK",
+          "def": "CHECK (rule_proposals_mode IN ('auto','manual'))",
+          "table": "repositories",
+          "columns": [
+            "rule_proposals_mode"
+          ]
+        }
+      ],
+      "triggers": [
+        {
+          "name": "repositories_center_insert",
+          "def": "CREATE TRIGGER repositories_center_insert\n             BEFORE INSERT ON repositories\n             WHEN (NEW.role IS 'center') != EXISTS (\n                SELECT 1 FROM projects WHERE id = NEW.project_id AND project_type = 'center'\n             )\n             BEGIN SELECT RAISE(ABORT, 'center.invalid_role'); END"
+        },
+        {
+          "name": "repositories_center_update",
+          "def": "CREATE TRIGGER repositories_center_update\n             BEFORE UPDATE OF role, project_id ON repositories\n             WHEN (NEW.role IS 'center') != EXISTS (\n                SELECT 1 FROM projects WHERE id = NEW.project_id AND project_type = 'center'\n             )\n             BEGIN SELECT RAISE(ABORT, 'center.invalid_role'); END"
+        }
+      ],
+      "def": "CREATE TABLE \"repositories\" (\n                id INTEGER PRIMARY KEY AUTOINCREMENT,\n                project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,\n                github_name TEXT UNIQUE,\n                github_url TEXT,\n                role TEXT CHECK(role IN ('server','client','test_client','admin_client','microservice','landing','tool','other','center')),\n                description TEXT,\n                language TEXT,\n                last_pushed_at DATETIME,\n                added_at DATETIME DEFAULT CURRENT_TIMESTAMP,\n                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,\n                local_path TEXT,\n                github_id INTEGER,\n                deploy_target TEXT,\n                sort_order INTEGER NOT NULL DEFAULT 0,\n                bugs_migrated_at TEXT,\n                tasks_migrated_at TEXT,\n                deploy_repo_config TEXT NOT NULL DEFAULT '{}',\n                autocommit_branch TEXT,\n                codex_source_path TEXT,\n                shared_mode INTEGER NOT NULL DEFAULT 0,\n                shared_role TEXT CHECK (shared_role IN ('main','contributor','pending')),\n                shared_status TEXT,\n                shared_import TEXT,\n                share_specs INTEGER NOT NULL DEFAULT 1,\n                rule_proposals_mode TEXT NOT NULL DEFAULT 'auto'\n                    CHECK (rule_proposals_mode IN ('auto','manual'))\n             )"
     }
   ],
   "relations": [
@@ -2965,19 +2989,6 @@
       ],
       "parent_cardinality": "exactly_one",
       "def": "FOREIGN KEY (project_id) REFERENCES projects (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE"
-    },
-    {
-      "table": "repositories",
-      "columns": [
-        "project_id"
-      ],
-      "cardinality": "zero_or_more",
-      "parent_table": "projects",
-      "parent_columns": [
-        "id"
-      ],
-      "parent_cardinality": "zero_or_one",
-      "def": "FOREIGN KEY (project_id) REFERENCES projects (id) ON UPDATE NO ACTION ON DELETE SET NULL MATCH NONE"
     },
     {
       "table": "repo_renames",
@@ -3279,6 +3290,19 @@
       ],
       "parent_cardinality": "zero_or_one",
       "def": "FOREIGN KEY (repo_id) REFERENCES repositories (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE"
+    },
+    {
+      "table": "repositories",
+      "columns": [
+        "project_id"
+      ],
+      "cardinality": "zero_or_more",
+      "parent_table": "projects",
+      "parent_columns": [
+        "id"
+      ],
+      "parent_cardinality": "zero_or_one",
+      "def": "FOREIGN KEY (project_id) REFERENCES projects (id) ON UPDATE NO ACTION ON DELETE SET NULL MATCH NONE"
     }
   ],
   "driver": {

@@ -1093,6 +1093,71 @@ pub fn sync_peer_pair_ctx(
     sync_peer_pair_after_req_check(db, a, b, &BTreeSet::new())
 }
 
+fn lane_names(db: &AppDb, counterparty: &Repository) -> Vec<String> {
+    let mut names = vec![counterparty.canonical_folder_name()];
+    if let Ok(renames) = db.list_renames_for_repo(counterparty.id) {
+        names.extend(renames.into_iter().map(|rename| rename.old_canonical));
+    }
+    names
+}
+
+fn same_lane(root: &Path, a: &str, b: &str) -> bool {
+    a == b
+        || (a.eq_ignore_ascii_case(b)
+            && ["outbox", "inbox", "pact"].iter().any(|area| {
+                let dir = root.join("docs").join("InOutBox").join(area);
+                std::fs::canonicalize(dir.join(a))
+                    .ok()
+                    .zip(std::fs::canonicalize(dir.join(b)).ok())
+                    .is_some_and(|(a, b)| a == b)
+                    || (!dir.join(a).exists() && !dir.join(b).exists())
+            }))
+}
+
+/// InOutBox's basename lanes are shared with local vertical routes. The
+/// separate remote REQ writer uses docs/remote-req and a ref-only exchange
+/// subtree, neither of which can claim these paths.
+pub(crate) fn center_lane_conflict(
+    db: &AppDb,
+    a: &Repository,
+    b: &Repository,
+) -> Option<SyncIssue> {
+    for (local, peer) in [(a, b), (b, a)] {
+        let Some(root) = local.local_path.as_deref().map(Path::new) else {
+            continue;
+        };
+        let mut neighbors = db.peers_of_repo(local.id).unwrap_or_default();
+        if peer.role.as_deref() == Some(crate::models::CENTER) {
+            neighbors.extend(db.vertical_inoutbox_neighbors(local.id).unwrap_or_default());
+        }
+        let peer_names = lane_names(db, peer);
+        for other in neighbors {
+            if other.id == peer.id
+                || (peer.role.as_deref() != Some(crate::models::CENTER)
+                    && other.role.as_deref() != Some(crate::models::CENTER))
+            {
+                continue;
+            }
+            if lane_names(db, &other)
+                .iter()
+                .any(|name| peer_names.iter().any(|p| same_lane(root, p, name)))
+            {
+                let label = |repo: &Repository| {
+                    repo.github_name
+                        .clone()
+                        .unwrap_or_else(|| repo.display_name())
+                };
+                return Some(
+                    SyncIssue::new(Code::CenterLaneConflict, label(local))
+                        .target(label(peer))
+                        .detail(label(&other)),
+                );
+            }
+        }
+    }
+    None
+}
+
 /// The hierarchical pass can already have checked legacy artifacts for a→b
 /// and must carry that same fence through the unified fallback and mirror.
 pub(crate) fn sync_peer_pair_after_req_check(
@@ -1102,6 +1167,11 @@ pub(crate) fn sync_peer_pair_after_req_check(
     req_holds: &BTreeSet<String>,
 ) -> PeerChannelOutcome {
     let mut out = PeerChannelOutcome::default();
+
+    if let Some(issue) = db.and_then(|db| center_lane_conflict(db, a, b)) {
+        out.errors.push(issue);
+        return out;
+    }
 
     let (Some(a_local), Some(b_local)) = (a.local_path.as_deref(), b.local_path.as_deref()) else {
         // No local path on one side — nothing to sync, and not an error worth
@@ -1275,6 +1345,29 @@ pub fn run_peer_channels(db: &AppDb, project_id: i64) -> PeerChannelOutcome {
                 continue;
             }
             done.push(key);
+            let center_pair = [repo, &peer]
+                .iter()
+                .any(|r| r.role.as_deref() == Some(crate::models::CENTER));
+            if center_pair && (repo.local_path.is_none() || peer.local_path.is_none()) {
+                continue;
+            }
+            if center_pair {
+                if let Some(missing) = [repo, &peer].into_iter().find(|r| {
+                    r.local_path
+                        .as_deref()
+                        .is_some_and(|path| sync::ensure_root_exists(Path::new(path)).is_err())
+                }) {
+                    out.errors.push(
+                        SyncIssue::new(Code::RootMissing, missing.display_name())
+                            .detail(missing.local_path.as_deref().unwrap_or_default()),
+                    );
+                    continue;
+                }
+            }
+            if let Some(issue) = center_lane_conflict(db, repo, &peer) {
+                out.errors.push(issue);
+                continue;
+            }
             // T-000190: replay renames on the peer-named dirs first — each
             // side's outbox/inbox/pact/<peer> follows the counterparty's
             // canonical name, so a rename of one repo lands on the other's fs.
@@ -1293,6 +1386,57 @@ pub fn run_peer_channels(db: &AppDb, project_id: i64) -> PeerChannelOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn center_name_collision_holds_both_routes_and_delivers_an_unrelated_note() {
+        let db = AppDb::new(std::path::PathBuf::from(":memory:")).unwrap();
+        let center = db
+            .create_project("Marketing", None, crate::models::CENTER)
+            .unwrap();
+        let product = db.create_project("Product", None, "standard").unwrap();
+        let roots: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+        let register = |i: usize, name: &str, p: i64, role: &str| {
+            let r = db
+                .upsert_repository(name, None, None, None, None, Some(i as i64 + 1))
+                .unwrap();
+            let id = db.bump_repo_id(r.id);
+            db.set_repo_local_path(id, Some(roots[i].path().to_str().unwrap()))
+                .unwrap();
+            db.assign_repository(id, Some(p), Some(role)).unwrap()
+        };
+        let notes = register(0, "marketing/notes", center.id, "other");
+        let api = register(1, "product/api", product.id, "server");
+        let other = register(2, "engineering/notes", product.id, "server");
+        let unrelated = register(3, "product/toolbox", product.id, "tool");
+        db.add_peer_link(notes.id, api.id).unwrap();
+        db.add_peer_link(api.id, other.id).unwrap();
+        db.add_peer_link(api.id, unrelated.id).unwrap();
+        let hold = outbox_dir(roots[1].path(), "notes");
+        let good = outbox_dir(roots[1].path(), "toolbox");
+        std::fs::create_dir_all(&hold).unwrap();
+        std::fs::create_dir_all(&good).unwrap();
+        std::fs::write(hold.join("NOTE-001.md"), "untouched").unwrap();
+        std::fs::write(good.join("NOTE-001.md"), "unrelated").unwrap();
+        for project in [center.id, product.id] {
+            assert!(run_peer_channels(&db, project)
+                .errors
+                .iter()
+                .any(|e| e.code == Code::CenterLaneConflict));
+        }
+        for i in [0, 2] {
+            assert!(!inbox_dir(roots[i].path(), "api")
+                .join("NOTE-001.md")
+                .exists());
+        }
+        assert_eq!(
+            std::fs::read_to_string(hold.join("NOTE-001.md")).unwrap(),
+            "untouched"
+        );
+        assert_eq!(
+            std::fs::read_to_string(inbox_dir(roots[3].path(), "api").join("NOTE-001.md")).unwrap(),
+            "unrelated"
+        );
+    }
     use std::fs;
     use tempfile::TempDir;
 

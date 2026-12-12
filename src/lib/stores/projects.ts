@@ -1,5 +1,6 @@
 import { writable } from 'svelte/store';
-import type { Project } from '$lib/types';
+import type { Project, ProjectType } from '$lib/types';
+import { centerErrorMessage } from '$lib/utils/center-errors';
 import {
   createProject as tauriCreateProject,
   listProjects as tauriListProjects,
@@ -24,7 +25,7 @@ export async function loadProjects(): Promise<void> {
 export async function addProject(
   name: string,
   description?: string,
-  projectType: 'standard' | 'microservice' | 'codex' = 'standard',
+  projectType: ProjectType = 'standard',
 ): Promise<Project | null> {
   try {
     const project = await tauriCreateProject(name, description, projectType);
@@ -64,7 +65,7 @@ export async function removeProject(id: number): Promise<boolean> {
     addToast(t('toast.projectDeleted'), 'success');
     return true;
   } catch (err) {
-    addToast(tf('toast.failedToDeleteProject', String(err)), 'error');
+    addToast(centerErrorMessage(err) ?? tf('toast.failedToDeleteProject', String(err)), 'error');
     return false;
   }
 }

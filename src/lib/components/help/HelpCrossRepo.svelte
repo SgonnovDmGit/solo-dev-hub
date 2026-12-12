@@ -23,6 +23,7 @@
   <p>{$tStore('help.cr.peers.p')}</p>
   <p>{$tStore('help.cr.peers.kinds')}</p>
   <p>{$tStore('help.cr.peers.explicit')}</p>
+  <p>{$tStore('help.cr.peers.eligibility')}</p>
 </section>
 
 <section id="cr-broadcast">

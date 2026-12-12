@@ -25,6 +25,42 @@ fn identity(row: &Row<'_>, offset: usize) -> Result<Identity> {
 }
 
 impl AppDb {
+    pub(super) fn move_center_anchor(
+        conn: &rusqlite::Connection,
+        source: i64,
+        target: i64,
+        repo_id: i64,
+    ) -> Result<()> {
+        let binding = conn.query_row(
+            "SELECT a.anchor, r.github_name, r.shared_mode, r.shared_role,
+                    EXISTS(SELECT 1 FROM repositories s WHERE s.project_id = ?1 AND s.id != r.id AND s.shared_mode = 1)
+             FROM shared_topology_anchors a JOIN repositories r ON r.id = ?2
+             WHERE a.project_id = ?1",
+            rusqlite::params![source, repo_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, bool>(2)?,
+                r.get::<_, Option<String>>(3)?, r.get::<_, bool>(4)?)),
+        ).optional()?;
+        let Some((anchor, github, shared, role, has_siblings)) = binding else {
+            return Ok(());
+        };
+        let is_anchor = github.is_some_and(|name| name.eq_ignore_ascii_case(&anchor));
+        if !shared && !is_anchor && role.is_none() {
+            return Ok(());
+        }
+        if !is_anchor || !shared || role.as_deref() != Some("main") || has_siblings {
+            // Keep the existing publication and binding intact until the
+            // multi-ref split can be completed by the verified owner.
+            return Err(super::projects::center_error(
+                "center.topology_split_required",
+            ));
+        }
+        conn.execute(
+            "UPDATE shared_topology_anchors SET project_id = ?2 WHERE project_id = ?1",
+            [source, target],
+        )?;
+        Ok(())
+    }
+
     pub fn topology_owner_binding(&self, project_id: i64) -> Result<Option<Identity>> {
         self.conn
             .lock()

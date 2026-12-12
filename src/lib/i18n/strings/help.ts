@@ -11,6 +11,7 @@ export const ru = {
   'help.nav.qs.map': 'Карта интерфейса',
   'help.nav.pr.structure': 'Проект и репозитории',
   'help.nav.pr.roles': 'Роли репозиториев',
+  'help.nav.pr.centers': 'Центры',
   'help.nav.pr.workspace': 'Рабочая папка и токен',
   'help.nav.bg.flow': 'Жизненный цикл',
   'help.nav.bg.edit': 'Что правит агент',
@@ -34,15 +35,26 @@ export const ru = {
     'Дальше начните с раздела «Настройка проекта» — там подробно про роли репозиториев, рабочую папку и токен.',
   'help.pr.h1': 'Настройка проекта',
   'help.pr.lead':
-    'Проект — это контейнер для репозиториев одного продукта. Разберёмся, как их связать и какие роли бывают.',
+    'Проекты объединяют репозитории. От типа проекта и роли репозитория зависит, с кем он может обмениваться файлами.',
   'help.pr.structure.h': 'Проект и репозитории',
   'help.pr.structure.p':
-    'Репозиторий принадлежит одному проекту. Добавьте репозиторий в проект и назначьте ему роль — она определяет, какие кросс-репо связи станут доступны.',
+    'Репозиторий может входить в один проект или оставаться без проекта. В обычном проекте роль можно выбрать в карточке репозитория.',
   'help.pr.roles.h': 'Роли репозиториев',
   'help.pr.roles.client': 'Клиент — знает только один сервер, к микросервисам напрямую не обращается.',
   'help.pr.roles.server': 'Сервер — оркеструет микросервисы, у него может быть много клиентов.',
-  'help.pr.roles.ms': 'Микросервис — это тип проекта; подключается к проектам many-to-many.',
-  'help.pr.roles.tool': 'Инструмент / Лендинг — самостоятельные репозитории без кросс-репо контрактов.',
+  'help.pr.roles.ms': 'Микросервис — отдельный тип проекта. Один микросервис можно подключить к нескольким проектам.',
+  'help.pr.roles.tool': 'Утилита и лендинг — самостоятельные роли. Их репозитории могут участвовать в каналах равных.',
+  'help.pr.centers.h': 'Центры',
+  'help.pr.centers.p':
+    'Центр — проект с одним репозиторием, который можно связать на равных с любым другим репозиторием. Например, «Центр маркетинга» может обмениваться заметками с несколькими продуктами.',
+  'help.pr.centers.create':
+    'Нажмите «+» в списке проектов и выберите тип «Центр». Перетащите в новый проект существующий репозиторий или выберите Центр в поле «Проект» в карточке репозитория. Роль «Центр» назначится автоматически.',
+  'help.pr.centers.link':
+    'Откройте «Связи» → «Связать равных». Найдите второй репозиторий по короткому имени и нажмите «Связать». Подойдёт и репозиторий без роли или проекта. Для обмена через InOutBox у обеих сторон должны быть настроены локальные папки.',
+  'help.pr.centers.release':
+    'В Центре только одно место. Чтобы открепить репозиторий, сначала закройте его каналы на вкладке «Связи», затем смените тип проекта на «Стандартный» или удалите сам проект. Удаление проекта не удаляет репозиторий.',
+  'help.pr.centers.shared':
+    'Репозиторий нельзя перенести, если это разделит уже опубликованный общий проект на два. Можно оставить его на месте и связать с Центром через «Связи».',
   'help.pr.workspace.h': 'Рабочая папка и токен',
   'help.pr.workspace.p':
     'Рабочая папка — корень с локальными клонами репозиториев. PAT — персональный токен GitHub со scope repo.',
@@ -108,7 +120,9 @@ export const ru = {
   'help.cr.peers.kinds':
     'Три рода обмена: пакт — договорённость, требующая ответа второй стороны; передача — вы отдаёте область ответственности; заметка — наблюдение или вопрос. Поскольку долга здесь нет, «отклонено» — законный ответ на любой из них.',
   'help.cr.peers.explicit':
-    'Связи равных заводятся вручную во вкладке «Связи» проекта, ровно как подключается микросервис. Совпадение роли само по себе канала не открывает — иначе в проекте с шестью клиентами все начали бы писать всем.',
+    'Откройте двусторонний канал вручную на вкладке «Связи». Отмена связи прекращает дальнейший обмен и не удаляет уже доставленные файлы.',
+  'help.cr.peers.eligibility':
+    'Обычно роли и типы проектов должны совпадать. Лендинг считается клиентом, а утилиту можно связать с репозиторием любой роли, кроме «Другое». Если один из репозиториев — Центр, таких ограничений нет.',
   'help.cr.broadcast.h': 'Анонсы и своды',
   'help.cr.broadcast.announce':
     'Анонс — односторонний толчок вниз по иерархии, когда вы хотите что-то сообщить, а ответа не ждёте. Получатель удаляет файл после того, как учёл его у себя; квитанции здесь нет.',
@@ -185,6 +199,7 @@ export const en: Record<keyof typeof ru, string> = {
   'help.nav.qs.map': 'Interface map',
   'help.nav.pr.structure': 'Project & repositories',
   'help.nav.pr.roles': 'Repository roles',
+  'help.nav.pr.centers': 'Centers',
   'help.nav.pr.workspace': 'Workspace root & token',
   'help.nav.bg.flow': 'Lifecycle',
   'help.nav.bg.edit': 'What the agent edits',
@@ -208,15 +223,26 @@ export const en: Record<keyof typeof ru, string> = {
     'Next, start with the “Project setup” section — it covers repository roles, the workspace root and the token in detail.',
   'help.pr.h1': 'Project setup',
   'help.pr.lead':
-    'A project is a container for one product’s repositories. Let’s see how to link them and what roles exist.',
+    'Projects group repositories. The project type and repository role determine which other repositories they can exchange files with.',
   'help.pr.structure.h': 'Project & repositories',
   'help.pr.structure.p':
-    'A repository belongs to a single project. Add a repository to a project and assign it a role — the role determines which cross-repo links become available.',
+    'A repository can belong to one project or remain unassigned. In a standard project, you can choose the role in the repository details.',
   'help.pr.roles.h': 'Repository roles',
   'help.pr.roles.client': 'Client — knows only one server, never talks to microservices directly.',
   'help.pr.roles.server': 'Server — orchestrates microservices, can have many clients.',
-  'help.pr.roles.ms': 'Microservice — a project type; connected to projects many-to-many.',
-  'help.pr.roles.tool': 'Tool / Landing — standalone repositories with no cross-repo contracts.',
+  'help.pr.roles.ms': 'Microservice — a separate project type. You can connect one microservice to multiple projects.',
+  'help.pr.roles.tool': 'Tool and Landing are standalone roles. These repositories can use peer channels.',
+  'help.pr.centers.h': 'Centers',
+  'help.pr.centers.p':
+    'A Center is a project with one repository that can link to any other repository as a peer. For example, a Marketing Center can exchange notes with several products.',
+  'help.pr.centers.create':
+    'Click “+” in the project list and select the Center type. Drag an existing repository into the new project or select the Center in the Project field of the repository details. The Center role is assigned automatically.',
+  'help.pr.centers.link':
+    'Open Connections → Link peers. Search for the other repository by its short name and click Link. You can also link to a repository without a role or project. Both repositories need local folders for InOutBox delivery.',
+  'help.pr.centers.release':
+    'A Center has only one slot. To release its repository, first unlink its channels on the Connections tab, then change the project type to Standard or delete the project. Deleting the project keeps the repository.',
+  'help.pr.centers.shared':
+    'You cannot move a repository if that would split an already published shared project in two. You can leave the repository in place and link it to the Center on the Connections tab.',
   'help.pr.workspace.h': 'Workspace root & token',
   'help.pr.workspace.p':
     'Workspace root — the root folder with local clones. PAT — a GitHub personal access token with the repo scope.',
@@ -282,7 +308,9 @@ export const en: Record<keyof typeof ru, string> = {
   'help.cr.peers.kinds':
     'Three kinds of exchange: a pact — an agreement that needs the other side’s answer; a handoff — you give away an area of responsibility; a note — an observation or a question. Since nobody owes anybody here, “declined” is a legitimate answer to any of them.',
   'help.cr.peers.explicit':
-    'Peer links are created by hand on the project’s Links tab, exactly the way a microservice is connected. A matching role alone opens nothing — otherwise in a project with six clients everyone would start writing to everyone.',
+    'Open a two-way channel manually on the Connections tab. Unlinking stops further exchange without deleting files already delivered.',
+  'help.cr.peers.eligibility':
+    'Usually the roles and project types must match. A landing counts as a client, and a utility can link to any role except Other. These restrictions do not apply when one of the repositories is a Center.',
   'help.cr.broadcast.h': 'Announcements and svods',
   'help.cr.broadcast.announce':
     'An announcement is a one-way push down the hierarchy, for when you want to tell someone something and expect no answer. The recipient deletes the file once they have taken it into account; there is no receipt here.',

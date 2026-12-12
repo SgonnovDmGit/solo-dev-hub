@@ -156,7 +156,7 @@
         <div class="empty-repos">
           <div class="empty-icon">📦</div>
           <div class="empty-title">{$tStore('project.noRepos')}</div>
-          <div class="empty-hint">{$tStore('project.noReposHint')}</div>
+          <div class="empty-hint">{$tStore(project.project_type === 'center' ? 'project.centerNoReposHint' : 'project.noReposHint')}</div>
         </div>
       {:else}
         <div class="repo-table-wrapper">
@@ -188,6 +188,9 @@
                     {/if}
                   </td>
                   <td>
+                    {#if repo.role === 'center'}
+                      {getRoleLabel('center')}
+                    {:else}
                     <select
                       value={repo.role ?? ''}
                       onchange={(e) =>
@@ -198,8 +201,10 @@
                         <option value={key}>{label}</option>
                       {/each}
                     </select>
+                    {/if}
                   </td>
                   <td>
+                    {#if repo.role !== 'center'}
                     <button
                       class="ghost unassign-btn"
                       onclick={() => handleUnassignRepo(repo.id)}
@@ -207,6 +212,7 @@
                     >
                       ×
                     </button>
+                    {/if}
                   </td>
                 </tr>
               {/each}

@@ -4,7 +4,7 @@
   import { allRepos, isSyncing, syncFromGitHub, assignRepo, loadAllRepos } from '$lib/stores/repos';
   import { pat } from '$lib/stores/settings';
   import { currentScreen, selectedRepoId, selectedProjectId, addToast } from '$lib/stores/ui';
-  import { ROLE_ICONS, getDisplayName } from '$lib/types';
+  import { ROLE_ICONS, getDisplayName, type ProjectType } from '$lib/types';
   import type { Role, Repository } from '$lib/types';
   import { tStore, tf } from '$lib/i18n';
   import {
@@ -120,7 +120,7 @@
   let showNewProjectForm = $state(false);
   let newProjectName = $state('');
   let newProjectDesc = $state('');
-  let newProjectType = $state<'standard' | 'microservice' | 'codex'>('standard');
+  let newProjectType = $state<ProjectType>('standard');
   let isCreating = $state(false);
 
 
@@ -322,6 +322,7 @@
       const c = cleaned.slice(0, 1).toUpperCase();
       return `📚${c}`;
     }
+    if (project.project_type === 'center') return `${ROLE_ICONS.center}${cleaned.slice(0, 1).toUpperCase()}`;
     // Standard: first 2 chars
     return cleaned.slice(0, 2).toUpperCase() || '??';
   }
@@ -533,7 +534,8 @@
 
     if (repo.project_id !== targetProjectId) {
       // Cross-project move — Rust assign_repository places it at group end (F-025).
-      await assignRepo(repoId, targetProjectId, repo.role);
+      const targetType = $projects.find((p) => p.id === targetProjectId)?.project_type;
+      await assignRepo(repoId, targetProjectId, targetType === 'center' ? 'center' : repo.role);
       await loadAllRepos();
       return;
     }
@@ -713,6 +715,7 @@
           <option value="standard">📁 {$tStore('project.typeStandard' as any)}</option>
           <option value="microservice">⚙ {$tStore('project.typeMicroservice' as any)}</option>
           <option value="codex">📚 {$tStore('project.typeCodex' as any)}</option>
+          <option value="center">{$tStore('project.typeCenter')}</option>
         </select>
       </label>
       <div class="form-actions">
@@ -801,6 +804,8 @@
                 <span class="type-icon" title={$tStore('project.typeMicroservice' as any)}>⚙</span>
               {:else if project.project_type === 'codex'}
                 <span class="type-icon" title={$tStore('project.typeCodex' as any)}>📚</span>
+              {:else if project.project_type === 'center'}
+                <span class="type-icon" title={$tStore('project.typeCenter')}>{ROLE_ICONS.center}</span>
               {/if}
               {project.name}
               {#if repos.length > 0}
@@ -821,7 +826,7 @@
                     class="repo-draggable"
                     class:dragging={draggedRepoId === repo.id}
                     data-repo-id={repo.id}
-                    onpointerdown={(e) => handlePointerDown(e, repo.id)}
+                    onpointerdown={(e) => { if (repo.role !== 'center') handlePointerDown(e, repo.id); }}
                   >
                     <div
                       class="repo-item"

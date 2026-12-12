@@ -59,6 +59,7 @@
       // to the violet microservice nodes — every other node is surface-bg + colored border.
       { selector: 'node[role = "codex"]',        style: { 'border-color': accentCodex, 'background-color': accentCodex, 'color': '#ffffff' }},
       { selector: 'node[role = "tool"]',         style: { 'border-color': accentTool }},
+      { selector: 'node[role = "center"]',       style: { 'border-color': accentTool, 'border-style': 'double' }},
       { selector: 'edge', style: {
         'line-color': textMuted,
         'opacity': 0.7,
