@@ -1996,7 +1996,11 @@ fn render_global_skills(db: &AppDb, claude_dir: Option<&Path>) -> (usize, Vec<Sy
 /// leaves alone) and a stale marker is reported lost.
 ///
 /// Returns `None` when there is nothing to tell and nothing was rendered.
-pub fn deliver_rules_at_startup(db: &AppDb, claude_dir: Option<&Path>) -> Option<RulesRefresh> {
+pub(crate) fn deliver_rules_at_startup(
+    db: &AppDb,
+    claude_dir: Option<&Path>,
+    on_canon_ready: impl FnOnce(&mut RulesRefresh),
+) -> Option<RulesRefresh> {
     let (mut report, render, pending_reset) = {
         let _guard = rules_guard();
         let mut report = RulesRefresh::default();
@@ -2022,8 +2026,9 @@ pub fn deliver_rules_at_startup(db: &AppDb, claude_dir: Option<&Path>) -> Option
         }
         (report, render, pending_reset)
     };
-    // The per-repo renders run only now — after the rules lock is released
-    // (T-000243 review, nineteenth pass).
+    // Wake durable deliveries after canon collection, but before a portfolio
+    // sweep can wait on an unrelated checkout's policy guard.
+    on_canon_ready(&mut report);
     finish_rule_refresh(db, &mut report);
     if let Some(revision) = pending_reset {
         finish_reset_delivery(db, &revision, &report);
@@ -3934,7 +3939,16 @@ mod tests {
             )
             .unwrap();
 
-        let report = deliver_rules_at_startup(&db, Some(home.path()));
+        let report = deliver_rules_at_startup(&db, Some(home.path()), |_| {
+            assert_eq!(
+                db.get_template_file("_global", "skill.sdh-debugging.md.tmpl")
+                    .unwrap()
+                    .unwrap()
+                    .content,
+                edited,
+                "the queue sees the collected canon"
+            );
+        });
 
         assert!(
             report.is_some(),
@@ -3974,7 +3988,7 @@ mod tests {
         let (_, skills) = rendered_repo(&db, &repo_dir, "stale");
         fs::write(skills.join("sdh-debugging.md.approved"), "").unwrap();
 
-        let report = deliver_rules_at_startup(&db, Some(home.path()))
+        let report = deliver_rules_at_startup(&db, Some(home.path()), |_| {})
             .expect("the seed changed something, so there is a report");
 
         let bundle =
@@ -4017,7 +4031,7 @@ mod tests {
         let (_, skills) = rendered_repo(&db, &repo_dir, "pending");
         let edited = hand_back_edit(repo_dir.path(), "sdh-retro");
 
-        let report = deliver_rules_at_startup(&db, Some(home.path()));
+        let report = deliver_rules_at_startup(&db, Some(home.path()), |_| {});
 
         assert_eq!(
             db.get_template_file("_global", "skill.sdh-retro.md.tmpl")
@@ -4038,7 +4052,7 @@ mod tests {
         crate::template_seeder::seed_bundled_templates(&db).unwrap();
         let home = TempDir::new().unwrap();
 
-        let report = deliver_rules_at_startup(&db, Some(home.path()));
+        let report = deliver_rules_at_startup(&db, Some(home.path()), |_| {});
 
         assert!(report.is_none());
         assert!(!home.path().join("skills").exists());
@@ -4355,7 +4369,13 @@ mod tests {
             "approved\n",
         );
 
-        deliver_rules_at_startup(&db, None);
+        deliver_rules_at_startup(&db, None, |_| {
+            assert_eq!(
+                ls_files(repo_dir.path(), "docs/sdh_skills/*.approved"),
+                vec!["docs/sdh_skills/sdh-debugging.md.approved".to_string()],
+                "the delivery queue wakes before the portfolio index sweep"
+            );
+        });
 
         assert!(
             ls_files(repo_dir.path(), "docs/sdh_skills/*.approved").is_empty(),

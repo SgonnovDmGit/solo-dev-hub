@@ -4,7 +4,7 @@
   // lines) and the switch-off confirmation.
   import { onDestroy } from 'svelte';
   import { tStore } from '$lib/i18n';
-  import { pat } from '$lib/stores/settings';
+  import { pat, rulesAutoAcceptAll } from '$lib/stores/settings';
   import { githubLogin } from '$lib/stores/shared';
   import { verifyAdmin } from '$lib/sync-core';
   import { needsOwnAdminCheck } from '$lib/utils/shared-admin';
@@ -279,6 +279,7 @@
 <!-- T-000264: who decides rule proposals. Checked = the post-pass machine
      accepts conflict-free ones; unchecked = every proposal waits for the
      owner's click. Same draft-writeback discipline as the specs box. -->
+{#if $rulesAutoAcceptAll === false}
 <label class="chip" class:on={proposalsAuto} title={$tStore('shared.proposalsMode.hint' as any)}>
   <input
     class="specs-check"
@@ -289,6 +290,7 @@
   />
   <span class="chip-label">{$tStore('shared.proposalsMode.label' as any)}</span>
 </label>
+{/if}
 
 {#if showEnable}
   <SharedEnableDialog

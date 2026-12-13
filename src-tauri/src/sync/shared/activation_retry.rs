@@ -1,4 +1,4 @@
-//! Interrupted activation files are evidence, never inputs to publication.
+//! Local chronology obstructions are never inputs to publication.
 
 use super::{
     current_branch, git_bytes, git_sync, ls_tree_with_modes, run_with_stdin, GitBinary,
@@ -72,75 +72,171 @@ impl Residue {
         install: impl FnOnce() -> Result<bool, String>,
     ) -> Result<bool, String> {
         self.verify(git)?;
-        let backup = tempfile::Builder::new()
-            .prefix("sdh-activation-retry-")
-            .tempdir_in(&self.common)
-            .map_err(|e| e.to_string())?
-            .keep();
-        let mut moved = Vec::new();
-        let result = (|| {
-            // The marker goes last, so a partially interrupted relocation is
-            // still discoverable on the next pass.
-            let paths = self.paths().filter(|p| p.as_str() != PROTOCOL_PATH);
-            for rel in paths.chain(self.blobs.get_key_value(PROTOCOL_PATH).map(|(p, _)| p)) {
-                check_clock_parents(&self.checkout, rel)?;
-                let from = self.checkout.join(rel);
-                let to = backup.join(rel);
-                fs::create_dir_all(to.parent().ok_or("invalid activation backup path")?)
-                    .map_err(|e| e.to_string())?;
-                fs::rename(&from, &to).map_err(|e| format!("{rel}: {e}"))?;
-                moved.push(rel);
-            }
-            // Compare the moved bytes rather than trusting the time-of-check.
-            if raw_blobs(git, &self.checkout, &backup, moved.iter().copied())? != self.blobs {
-                return Err("activation residue changed during relocation".into());
-            }
-            let paths: Vec<_> = self.paths().cloned().collect();
-            if !git_bytes(
-                git,
-                &self.checkout,
-                &["--literal-pathspecs", "ls-files", "-z", "--stage"],
-                &paths,
-            )?
-            .is_empty()
-            {
-                return Err("activation residue was staged during relocation".into());
-            }
-            install()
-        })();
-        if matches!(result, Ok(true)) {
-            return result;
-        }
-        let mut unrestored = Vec::new();
-        for rel in moved.into_iter().rev() {
-            let from = backup.join(rel);
-            let dest = self.checkout.join(rel);
-            // A hard link is an atomic no-clobber restore on the same volume.
-            if check_clock_parents(&self.checkout, rel).is_err()
-                || fs::hard_link(&from, &dest).is_err()
-            {
-                unrestored.push(rel.as_str());
-            } else if fs::remove_file(&from).is_ok() {
-                let mut parent = from.parent();
-                while let Some(dir) = parent.filter(|p| *p != backup) {
-                    if fs::remove_dir(dir).is_err() {
-                        break;
-                    }
-                    parent = dir.parent();
-                }
-            }
-        }
-        if !unrestored.is_empty() {
-            return Err(format!(
-                "{}; activation artifacts retained at {}: {}",
-                result.err().unwrap_or_else(|| "checkout changed".into()),
-                backup.display(),
-                unrestored.join(", ")
-            ));
-        }
-        let _ = fs::remove_dir(backup);
-        result
+        let paths: Vec<_> = self.paths().cloned().collect();
+        preserve_before_checkout(
+            git,
+            &self.checkout,
+            &self.common,
+            &self.blobs,
+            &[],
+            &paths,
+            install,
+        )
     }
+}
+
+/// Called only for a checkout update to a fully proved published tree.
+pub(super) fn adopt_published(
+    git: &GitBinary,
+    checkout: &Path,
+    head: &str,
+    target: &str,
+    install: impl FnOnce() -> Result<bool, String>,
+) -> Result<bool, String> {
+    const ATTRS: &str = ".gitattributes";
+    let paths = [PROTOCOL_PATH.into(), ATTRS.into()];
+    let before = ls_tree_with_modes(git, checkout, head, &paths)?;
+    let incoming = ls_tree_with_modes(git, checkout, target, &paths)?;
+    let index = index_entries(git, checkout, &paths)?;
+    let mut backups = BTreeMap::new();
+    for path in &paths {
+        let Some((mode, oid)) = incoming.get(path) else {
+            continue;
+        };
+        if mode != "100644" || before.get(path) == incoming.get(path) {
+            continue;
+        }
+        let stages = index.split(|b| *b == 0).filter_map(|entry| {
+            let split = entry.iter().position(|b| *b == b'\t')?;
+            (&entry[split + 1..] == path.as_bytes()).then_some(&entry[..split])
+        });
+        let expected = before
+            .get(path)
+            .map(|(mode, oid)| format!("{mode} {oid} 0"));
+        if !stages.eq(expected.as_deref().map(str::as_bytes)) {
+            continue;
+        }
+        if path == PROTOCOL_PATH && before.contains_key(path) {
+            continue;
+        }
+        check_artifact_parents(checkout, path)?;
+        let meta = match fs::symlink_metadata(checkout.join(path)) {
+            Ok(meta) if meta.file_type().is_file() => meta,
+            Ok(_) => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{path}: {e}")),
+        };
+        #[cfg(unix)]
+        if path == ATTRS {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 != 0 {
+                continue;
+            }
+        }
+        let _ = meta;
+        let blob = raw_blobs(git, checkout, checkout, [path])?
+            .remove(path)
+            .ok_or("missing checkout artifact hash")?;
+        // The marker is disposable checkout metadata, even if it is invalid.
+        // Attributes can contain user rules: only move an exact incoming copy.
+        if path == PROTOCOL_PATH || blob == *oid {
+            backups.insert(path.clone(), blob);
+        }
+    }
+    if backups.is_empty() {
+        return install();
+    }
+    let root = checkout.canonicalize().map_err(|e| e.to_string())?;
+    if git_sync::transport::git_path(git, checkout, "--show-toplevel")? != root {
+        return Err("chronology checkout binding changed".into());
+    }
+    let common = git_sync::transport::git_path(git, &root, "--git-common-dir")?;
+    preserve_before_checkout(git, &root, &common, &backups, &index, &paths, install)
+}
+
+fn check_artifact_parents(root: &Path, path: &str) -> Result<(), String> {
+    if path.contains('/') {
+        check_clock_parents(root, path)?;
+    }
+    Ok(())
+}
+
+fn index_entries(git: &GitBinary, checkout: &Path, paths: &[String]) -> Result<Vec<u8>, String> {
+    git_bytes(
+        git,
+        checkout,
+        &["--literal-pathspecs", "ls-files", "-z", "--stage"],
+        paths,
+    )
+}
+
+fn preserve_before_checkout(
+    git: &GitBinary,
+    checkout: &Path,
+    common: &Path,
+    blobs: &BTreeMap<String, String>,
+    index: &[u8],
+    paths: &[String],
+    install: impl FnOnce() -> Result<bool, String>,
+) -> Result<bool, String> {
+    let backup = tempfile::Builder::new()
+        .prefix("sdh-activation-retry-")
+        .tempdir_in(common)
+        .map_err(|e| e.to_string())?
+        .keep();
+    let mut moved = Vec::new();
+    let result = (|| {
+        // The marker goes last, so a partially interrupted relocation is
+        // still discoverable on the next pass.
+        let others = blobs.keys().filter(|p| p.as_str() != PROTOCOL_PATH);
+        for rel in others.chain(blobs.get_key_value(PROTOCOL_PATH).map(|(p, _)| p)) {
+            check_artifact_parents(checkout, rel)?;
+            let from = checkout.join(rel);
+            let to = backup.join(rel);
+            fs::create_dir_all(to.parent().ok_or("invalid activation backup path")?)
+                .map_err(|e| e.to_string())?;
+            fs::rename(&from, &to).map_err(|e| format!("{rel}: {e}"))?;
+            moved.push(rel);
+        }
+        // Compare the moved bytes rather than trusting the time-of-check.
+        if raw_blobs(git, checkout, &backup, moved.iter().copied())? != *blobs {
+            return Err("activation residue changed during relocation".into());
+        }
+        if index_entries(git, checkout, paths)? != index {
+            return Err("the index changed during chronology relocation".into());
+        }
+        install()
+    })();
+    if matches!(result, Ok(true)) {
+        return result;
+    }
+    let mut unrestored = Vec::new();
+    for rel in moved.into_iter().rev() {
+        let from = backup.join(rel);
+        let dest = checkout.join(rel);
+        // A hard link is an atomic no-clobber restore on the same volume.
+        if check_artifact_parents(checkout, rel).is_err() || fs::hard_link(&from, &dest).is_err() {
+            unrestored.push(rel.as_str());
+        } else if fs::remove_file(&from).is_ok() {
+            let mut parent = from.parent();
+            while let Some(dir) = parent.filter(|p| *p != backup) {
+                if fs::remove_dir(dir).is_err() {
+                    break;
+                }
+                parent = dir.parent();
+            }
+        }
+    }
+    if !unrestored.is_empty() {
+        return Err(format!(
+            "{}; activation artifacts retained at {}: {}",
+            result.err().unwrap_or_else(|| "checkout changed".into()),
+            backup.display(),
+            unrestored.join(", ")
+        ));
+    }
+    let _ = fs::remove_dir(backup);
+    result
 }
 
 /// List exactly the untracked metadata. A tracked, staged, ignored, symlinked
@@ -191,7 +287,7 @@ fn raw_blobs<'a>(
         if rel.contains(['\r', '\n']) {
             return Err("invalid activation artifact path".into());
         }
-        check_clock_parents(base, rel)?;
+        check_artifact_parents(base, rel)?;
         let p = base.join(rel);
         if !fs::symlink_metadata(&p)
             .map_err(|e| format!("{rel}: {e}"))?

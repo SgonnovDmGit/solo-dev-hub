@@ -204,6 +204,7 @@ pub struct SharedOutcome {
     pub issues: Vec<SyncIssue>,
     /// Display names of repos that received an SDH commit this pass.
     pub committed: Vec<String>,
+    retry_rule_delivery: bool,
     requested_activation: Option<Result<ActivationOutcome, String>>,
 }
 
@@ -2979,7 +2980,7 @@ fn chronology_proof(reason: String) -> String {
 pub(crate) fn mirror_issue(repo: &Repository, reason: &str) -> Option<SyncIssue> {
     if let Some(branch) = reason.strip_prefix(MIRROR_BRANCH) {
         Some(repo_issue(Code::SharedCheckoutBranch, repo).target(branch))
-    } else if reason.starts_with(MIRROR_WAIT) {
+    } else if reason.starts_with(MIRROR_WAIT) || reason.contains(edit_history::REPLAY_PENDING) {
         Some(repo_issue(Code::SharedChronologyDeferred, repo).detail(reason))
     } else if reason.starts_with(MIRROR_PROOF) {
         Some(repo_issue(Code::SharedClockDegraded, repo).detail(reason))
@@ -3641,6 +3642,7 @@ fn shared_plan_changes(
     let mut retired = BTreeSet::new();
     let mut held = BTreeSet::new();
     if compact {
+        let mut paths_by_oid = BTreeMap::<&str, Vec<&str>>::new();
         let mut insert = |path: &str| -> Result<(), String> {
             let clock = compact_ledger_path(path)?;
             if let Some(old) = clock_owners.insert(clock.clone(), path.to_owned()) {
@@ -3655,34 +3657,37 @@ fn shared_plan_changes(
             if kind_for_path(path).is_some() || uses_whole_file_clock(path) {
                 insert(path)?;
             } else if path.starts_with(&clock_prefix) {
-                let read = |sha: &str| {
-                    let bytes = git_sync::blob_capped(
-                        git,
-                        root,
-                        sha,
-                        crate::sync::edit_clocks::MAX_BYTES as u64,
-                    )?;
-                    ClockLedger::parse_at(&bytes, path)
-                };
                 // A tombstoned artifact may be found only through its ledger.
-                let left = match &ctx.ours {
+                match &ctx.ours {
                     OursSide::Tree(tree) => {
-                        shortcuts::read_ledger(git, root, tree.get(path), path)?
+                        if let Some((mode, oid)) = tree.get(path) {
+                            if !matches!(mode.as_str(), "100644" | "100755") {
+                                return Err(format!("{path}: not a regular ledger"));
+                            }
+                            paths_by_oid.entry(oid).or_default().push(path);
+                        }
                     }
-                    OursSide::Worktree(_) => crate::sync::edit_clocks::read_worktree_file(
-                        root,
-                        path,
-                        Some(crate::sync::edit_clocks::MAX_BYTES),
-                    )?
-                    .map(|bytes| ClockLedger::parse_at(&bytes, path))
-                    .transpose()?,
-                };
-                let right = ctx.theirs.get(path).map(|sha| read(sha)).transpose()?;
-                for ledger in [left, right].into_iter().flatten() {
-                    insert(&ledger.file)?;
+                    OursSide::Worktree(_) => {
+                        if let Some(bytes) = crate::sync::edit_clocks::read_worktree_file(
+                            root,
+                            path,
+                            Some(crate::sync::edit_clocks::MAX_BYTES),
+                        )? {
+                            insert(&ClockLedger::parse_at(&bytes, path)?.file)?;
+                        }
+                    }
+                }
+                if let Some(oid) = ctx.theirs.get(path) {
+                    let paths = paths_by_oid.entry(oid).or_default();
+                    if paths.last().copied() != Some(path.as_str()) {
+                        paths.push(path);
+                    }
                 }
             }
         }
+        edit_history::visit_journal_blobs(git, root, &paths_by_oid, |path, _, bytes| {
+            insert(&ClockLedger::parse_at(bytes, path)?.file)
+        })?;
     }
     for (legacy, mut owners) in legacy_clock_owners(all.iter().chain(ctx.base.keys()))
         .into_iter()
@@ -5889,6 +5894,131 @@ fn fetch_into(git: &GitBinary, pass: &mut RepoPass, mode: FetchMode) {
                 pass.note(SharedStatus::FetchFailed, e.to_string());
             }
         }
+    }
+}
+
+/// Run the same checked shared pass for one owner repository, independently
+/// of the portfolio timer. The caller retries only transient network failures.
+pub(crate) fn deliver_rule_proposals(
+    db: &AppDb,
+    git: &GitBinary,
+    repo: &Repository,
+    root: &Path,
+    branch: &str,
+    require_chronology: bool,
+) -> Result<bool, String> {
+    let generation = lifecycle_generation(repo.id, root);
+    let account = super::topology::remote_req::rule_proposal_account(db);
+    let origin = git_sync::rev_parse(git, root, &remote_ref(branch))?;
+    let Some(verified) = verified_rule_owner(db, git, repo, root, branch, origin.as_deref()) else {
+        return Ok(false);
+    };
+    // The queue keys identities case-insensitively; the shared pass must
+    // preserve the spelling the normal project sync writes to the structure.
+    let Some(login) = db
+        .github_login()
+        .filter(|login| ss::logins_equal(login, &verified))
+    else {
+        return Ok(false);
+    };
+    let guard = specs_policy_guard(repo.id);
+    let fetched = {
+        let _hold = guard.lock().unwrap();
+        if !lifecycle_is_current(repo.id, root, generation)
+            || account != super::topology::remote_req::rule_proposal_account(db)
+        {
+            return Ok(false);
+        }
+        git_sync::fetch_shared_heads(git, root)
+    };
+    match fetched {
+        Ok(()) => {}
+        Err(e)
+            if matches!(
+                e.kind,
+                git_sync::NetErrorKind::Network | git_sync::NetErrorKind::Timeout
+            ) =>
+        {
+            return Ok(true);
+        }
+        Err(e) => {
+            if e.kind == git_sync::NetErrorKind::Auth {
+                let _ = db.block_pending_rule_acceptances(repo.id);
+            }
+            return Err(e.to_string());
+        }
+    }
+    if account != super::topology::remote_req::rule_proposal_account(db)
+        || !lifecycle_is_current(repo.id, root, generation)
+    {
+        return Ok(false);
+    }
+    let mut pass = phase_a_main(
+        db,
+        git,
+        repo,
+        root,
+        &login,
+        generation,
+        true,
+        require_chronology,
+    );
+    let still_pending = || {
+        db.list_rule_acceptances(repo.id)
+            .map(|rows| {
+                rows.iter().any(|row| {
+                    use crate::models::{acceptance_pub_state as ps, acceptance_status as s};
+                    row.pub_state == ps::PENDING
+                        && matches!(
+                            row.status.as_str(),
+                            s::PREPARED | s::DECIDED | s::APPLIED | s::RENDERED
+                        )
+                })
+            })
+            .map_err(|e| e.to_string())
+    };
+    if pass.halt
+        && pass.issues.iter().any(|issue| {
+            issue.code == Code::SharedChronologyDeferred
+                && issue
+                    .detail
+                    .as_deref()
+                    .is_some_and(|d| d.starts_with(MIRROR_WAIT))
+        })
+    {
+        // The normal pass requires a checkout that already carries the proved
+        // marker. Let maintenance adopt it, then retry the durable decision.
+        if !still_pending()? {
+            return Ok(false);
+        }
+        if let Some(attempt) = maintenance::ChronologyAttempt::for_repo(repo, true) {
+            if lifecycle_is_current(repo.id, root, generation)
+                && account == super::topology::remote_req::rule_proposal_account(db)
+            {
+                maintenance::run_chronology_attempt(db, git, attempt);
+            }
+        }
+        return Ok(true);
+    }
+    pass.seal_lifecycle_gen(generation);
+    let mut sync = SharedSync::empty();
+    sync.passes.push(pass);
+    let result = sync.finish_with_activation(db, Some(git), false);
+    let publish = sweep_rule_publications(db, git, repo, root, branch);
+    for issue in &result.issues {
+        eprintln!(
+            "[rule-proposals] repo {}: {}",
+            repo.id,
+            issue.detail.as_deref().unwrap_or("shared delivery issue")
+        );
+    }
+    if !publish.is_empty() {
+        eprintln!("[rule-proposals] repo {}: {}", repo.id, publish.join("; "));
+    }
+    if result.retry_rule_delivery {
+        still_pending()
+    } else {
+        Ok(false)
     }
 }
 
@@ -8202,6 +8332,7 @@ fn sync_rule_proposals(db: &AppDb, git: &GitBinary, pass: &mut RepoPass, dev_bra
     if !cats.any {
         return;
     }
+    let catalog_complete = issues.is_empty();
     for i in issues {
         pass.issue(
             repo_issue(Code::ManagedFileFailed, &pass.repo)
@@ -8215,7 +8346,7 @@ fn sync_rule_proposals(db: &AppDb, git: &GitBinary, pass: &mut RepoPass, dev_bra
             contributor_proposals_transport(db, git, pass, dev_branch, &cats);
         }
         Some(Role::Main) => {
-            main_decisions_transport(db, git, pass, dev_branch, &cats);
+            main_decisions_transport(db, git, pass, dev_branch, &cats, catalog_complete);
         }
         _ => {}
     }
@@ -8350,7 +8481,15 @@ fn main_decisions_transport(
     pass: &mut RepoPass,
     dev_branch: &str,
     cats: &ProposalCatalogs,
+    catalog_complete: bool,
 ) {
+    if catalog_complete {
+        if let Err(error) =
+            advance_rule_decisions(db, git, &pass.repo, &pass.root, dev_branch, cats)
+        {
+            pass.issue(repo_issue(Code::RuleFailed, &pass.repo).detail(error));
+        }
+    }
     publish_pending_receipts(db, git, pass, dev_branch, cats);
     // Owner-side `proposed` history: once per newly seen OPEN version —
     // note `(<file> seq <n>)` is the dedup key.
@@ -8386,6 +8525,34 @@ fn main_decisions_transport(
     }
 }
 
+fn advance_rule_decisions(
+    db: &AppDb,
+    git: &GitBinary,
+    repo: &Repository,
+    root: &Path,
+    dev: &str,
+    cats: &ProposalCatalogs,
+) -> Result<(), String> {
+    let mut errors = Vec::new();
+    for a in db
+        .list_unfinished_rule_acceptances()
+        .map_err(|e| e.to_string())?
+    {
+        if a.repo_id == repo.id && matches!(a.status.as_str(), "prepared" | "decided") {
+            if let Err(e) =
+                crate::commands::rule_proposals::advance_acceptance(db, git, root, dev, cats, &a)
+            {
+                errors.push(e);
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
 /// The publish half of the main-side transport — also the publication
 /// sweep's body: write the missing receipts to dev (an identical existing
 /// one is reused — retry is idempotent by construction; a conflicting one
@@ -8401,22 +8568,68 @@ fn publish_pending_receipts(
     cats: &ProposalCatalogs,
 ) {
     use crate::models::acceptance_pub_state as ps;
+    let Some(owner) = verified_rule_owner(
+        db,
+        git,
+        &pass.repo,
+        &pass.root,
+        dev_branch,
+        cats.tips.1.as_deref(),
+    ) else {
+        return;
+    };
     let mut writes: Vec<FileChange> = Vec::new();
     for a in db.list_publishable_rule_acceptances().unwrap_or_default() {
         if a.repo_id != pass.repo.id {
             continue;
         }
         let name = rp::decision_file_name(&a.rule, &a.proposer_login, &a.decided_rev);
+        let Ok(receipt) = serde_json::from_str::<crate::models::RuleDecisionFile>(&a.receipt_json)
+        else {
+            continue;
+        };
+        if !ss::logins_equal(&owner, &receipt.decided_by) {
+            continue;
+        }
+        if !db
+            .rule_acceptance_matches_binding(
+                &a,
+                &pass.root.to_string_lossy(),
+                pass.repo.github_name.as_deref().unwrap_or_default(),
+                dev_branch,
+            )
+            .unwrap_or(false)
+        {
+            continue;
+        }
         if cats.decisions.conflicts.contains_key(&name) {
             // D8: the refs carry different bytes under this name — a write
             // would join the conflict; the union already surfaced it.
             continue;
         }
-        match cats.decisions.entries.get(&name) {
+        if let Some((_, d)) = cats.origin.1.get(&name) {
+            if serde_json::to_string(d).ok().as_deref() == Some(a.receipt_json.as_str()) {
+                let paired = a.action == crate::models::decision_action::REJECT
+                    || cats.tips.1.as_deref().is_some_and(|tip| {
+                        decision_rule_matches(git, &pass.root, tip, &a).unwrap_or(false)
+                    });
+                if paired {
+                    let _ = db.set_rule_acceptance_pub_state(
+                        pass.repo.id,
+                        &a.rule,
+                        &a.proposer_login,
+                        &a.decided_rev,
+                        ps::PUBLISHED,
+                    );
+                    continue;
+                }
+            }
+        }
+        let already_local = match cats.decisions.entries.get(&name) {
             Some((_, d))
                 if serde_json::to_string(d).ok().as_deref() == Some(a.receipt_json.as_str()) =>
             {
-                // Identical receipt already on dev — idempotent reuse.
+                true
             }
             Some((sha, _)) => {
                 pass.issue(
@@ -8427,28 +8640,64 @@ fn publish_pending_receipts(
                             sha
                         )),
                 );
+                continue;
             }
-            None => {
-                writes.push(FileChange {
-                    rel_path: PathBuf::from(format!("{}/{}", rp::RULE_DECISIONS_REL_DIR, name)),
-                    content: Some(FileContent::Bytes(a.receipt_json.clone().into_bytes())),
-                });
-            }
-        }
-        // Publication is confirmed from origin only.
-        if let Some((_, d)) = cats.origin.1.get(&name) {
-            if serde_json::to_string(d).ok().as_deref() == Some(a.receipt_json.as_str()) {
+            None => false,
+        };
+        if a.action == crate::models::decision_action::ACCEPT {
+            let path = format!("docs/sdh_skills/{}.md", a.rule);
+            let Ok(Some(canon)) =
+                db.get_template_file("_global", &format!("skill.{}.md.tmpl", a.rule))
+            else {
+                continue;
+            };
+            if canon.content != a.proposal_text {
                 let _ = db.set_rule_acceptance_pub_state(
                     pass.repo.id,
                     &a.rule,
                     &a.proposer_login,
                     &a.decided_rev,
-                    ps::PUBLISHED,
+                    ps::OVERTAKEN,
                 );
+                continue;
+            }
+            if pass.root.join(format!("{path}.approved")).exists() {
+                continue;
+            }
+            if !writes.iter().any(|c| c.rel_path == Path::new(&path)) {
+                match rule_decision_clock(git, &pass.root, dev_branch, &path, &canon.content) {
+                    Ok(clock) => writes.extend(clock),
+                    Err(error) => {
+                        pass.issue(
+                            repo_issue(Code::RuleFailed, &pass.repo)
+                                .target(&path)
+                                .detail(error),
+                        );
+                        continue;
+                    }
+                }
+                writes.push(FileChange {
+                    rel_path: PathBuf::from(&path),
+                    content: Some(FileContent::Bytes(canon.content.into_bytes())),
+                });
             }
         }
+        if !already_local {
+            writes.push(FileChange {
+                rel_path: PathBuf::from(format!("{}/{}", rp::RULE_DECISIONS_REL_DIR, name)),
+                content: Some(FileContent::Bytes(a.receipt_json.into_bytes())),
+            });
+        }
     }
-    commit_to_dev(git, pass, dev_branch, &writes, DECISION_SUBJECT);
+    if !writes.is_empty()
+        && !matches!(
+            dev_write_tip(git, &pass.root, dev_branch),
+            Ok(DevWriteTip::Blocked)
+        )
+    {
+        pass.force_push_slot = true;
+        commit_to_dev(git, pass, dev_branch, &writes, DECISION_SUBJECT);
+    }
     // A receipt whose decided revision is no longer the open version on
     // dev was overtaken by a re-proposal: it stops chasing publication.
     // The check covers every decided row, published included — `overtaken`
@@ -8484,6 +8733,74 @@ fn publish_pending_receipts(
             );
         }
     }
+}
+
+/// The rule is owner-authored, but its copy still needs a journal in a
+/// clocked repository. Stamp the actual stored bytes in the receipt commit.
+fn rule_decision_clock(
+    git: &GitBinary,
+    root: &Path,
+    dev: &str,
+    path: &str,
+    text: &str,
+) -> Result<Option<FileChange>, String> {
+    use crate::sync::edit_clocks::{self, ClockLedger};
+
+    let tip = match dev_write_tip(git, root, dev)? {
+        DevWriteTip::Local => git_sync::rev_parse(git, root, &local_ref(dev))?
+            .ok_or("the rule branch moved before stamping")?,
+        DevWriteTip::CreateAtOrigin(tip) => tip,
+        DevWriteTip::Blocked => return Ok(None),
+    };
+    let Some((_, protocol)) = protocol_at(git, root, &tip)? else {
+        return Ok(None);
+    };
+    let (old, parent) = pinned_mirror_file(git, root, &tip, path)?;
+    let new = git_sync::hash_object_write(git, root, path, text.as_bytes())?;
+    if old.as_deref() == Some(&new) {
+        return Ok(None);
+    }
+    let before = old
+        .as_deref()
+        .map(|sha| cat_blob(git, root, sha))
+        .transpose()?;
+    let after = cat_blob(git, root, &new)?;
+    let mut ledger = parent.clone().unwrap_or_else(|| ClockLedger::new(path));
+    let location = if protocol.compact() {
+        ledger.format = edit_clocks::COMPACT_FORMAT_VERSION;
+        edit_clocks::compact_ledger_path(path)?
+    } else {
+        edit_clocks::ledger_path(path)
+    };
+    let mut src = stamp_src_marker(&tip, path);
+    if protocol.chronology >= edit_clocks::RECOVERED_CHRONOLOGY_VERSION {
+        src.insert(1, '2');
+    }
+    let now = unix_now();
+    let mut edits = ClockLedger::new(path);
+    crate::sync::clock_stamp::stamp_whole_file_change(
+        before.as_deref(),
+        Some(&after),
+        &mut edits,
+        now,
+        &src,
+    );
+    crate::sync::clock_stamp::apply_worktree_edits(&mut ledger, parent.as_ref(), edits, now)?;
+    Ok(Some(FileChange {
+        rel_path: location.into(),
+        content: Some(FileContent::Bytes(ledger.serialize()?.into_bytes())),
+    }))
+}
+
+fn decision_rule_matches(
+    git: &GitBinary,
+    root: &Path,
+    tip: &str,
+    row: &crate::models::RuleAcceptance,
+) -> Result<bool, String> {
+    let path = format!("docs/sdh_skills/{}.md", row.rule);
+    let expected = git_sync::hash_object_compute(git, root, &path, row.proposal_text.as_bytes())?;
+    Ok(git_sync::blob_sha_at(git, root, tip, &path)?.as_deref() == Some(&expected))
 }
 
 /// T-000241: the publication sweep outside a sync pass (startup + list) —
@@ -9560,6 +9877,10 @@ impl SharedSync {
                 );
             }
             let issues = std::mem::take(&mut pass.issues);
+            // A presentation filter must not settle the delivery queue. An
+            // incomplete replay or a newly published repair needs a new pass.
+            let mut retry =
+                pass.halt && pass.committed || issues.iter().any(is_rule_delivery_retry);
             out.issues
                 .extend(fresh_issues(pass.repo.id, &pass.root, issues));
             if pass.committed {
@@ -9574,8 +9895,11 @@ impl SharedSync {
             // T-000248: a halted pass (unrestored merge) settles none either —
             // its issue already carries the reason.
             if !pass.cancelled && !pass.halt && !stale {
+                let from = out.issues.len();
                 settle_status(db, &pass, &mut out);
+                retry |= out.issues[from..].iter().any(is_rule_delivery_retry);
             }
+            out.retry_rule_delivery |= !stale && !pass.cancelled && retry;
             drop(_guard);
             if let (Some(git), Some((generation, dev, tip))) = (git, activation) {
                 let result = activate_chronology_checked(
@@ -9614,6 +9938,16 @@ impl SharedSync {
         }
         out
     }
+}
+
+fn is_rule_delivery_retry(issue: &SyncIssue) -> bool {
+    matches!(
+        issue.code,
+        Code::SharedChronologyDeferred
+            | Code::SharedFetchFailed
+            | Code::SharedMergeDeferred
+            | Code::SharedPushFailed
+    )
 }
 
 fn settle_status(db: &AppDb, pass: &RepoPass, out: &mut SharedOutcome) {
@@ -11068,6 +11402,23 @@ fn push_recipients(
     if onto_remote.is_empty() {
         return;
     }
+    let account = super::topology::remote_req::rule_proposal_account(db);
+    onto_remote.retain_mut(|(branch, tip)| {
+        match project_new_rule_receipts(db, git, pass, fetched_tips[branch].as_deref(), tip) {
+            Ok(Some(projected)) => {
+                *tip = projected;
+                true
+            }
+            Ok(None) => false,
+            Err(error) => {
+                eprintln!("[rule-proposals] {}: {error}", pass.repo.id);
+                false
+            }
+        }
+    });
+    if onto_remote.is_empty() {
+        return;
+    }
     if !net_slot(NetKind::Push, pass.repo.id, &root, min_net_interval()) && !pass.force_push_slot {
         return;
     }
@@ -11076,8 +11427,20 @@ fn push_recipients(
             .iter()
             .map(|(b, s)| (s.as_str(), b.as_str(), fetched_tips[b].as_deref()))
             .collect();
-        match git_sync::push_refs_checked(git, &root, REMOTE, &refs) {
-            Err(e) => pass.note(SharedStatus::PushFailed, e.to_string()),
+        let pushed = if pass.role == Some(Role::Main) {
+            push_owner_tips(db, git, &root, &refs, &account)
+        } else {
+            git_sync::push_refs_checked(git, &root, REMOTE, &refs)
+        };
+        match pushed {
+            Err(e) => {
+                if e.kind == git_sync::NetErrorKind::Auth {
+                    if let Some(dev) = pass.structure.as_ref().map(|s| s.main.dev_branch.as_str()) {
+                        mark_receipts_blocked(db, pass, dev);
+                    }
+                }
+                pass.note(SharedStatus::PushFailed, e.to_string());
+            }
             Ok(results) => {
                 for (branch, outcome) in results {
                     match outcome {
@@ -11102,6 +11465,186 @@ fn push_recipients(
             }
         }
     }
+}
+
+fn push_owner_tips(
+    db: &AppDb,
+    git: &GitBinary,
+    root: &Path,
+    refs: &[(&str, &str, Option<&str>)],
+    account: &Option<(String, String)>,
+) -> Result<Vec<(String, PushOutcome)>, git_sync::NetError> {
+    git_sync::push_refs_checked_at_spawn(git, root, REMOTE, refs, &mut |cmd| {
+        let conn = db.conn.lock().unwrap();
+        if &super::topology::remote_req::rule_proposal_account_on(&conn) != account {
+            return Err("GitHub account changed before publication".into());
+        }
+        cmd.spawn().map_err(|e| e.to_string())
+    })
+    .map_err(|(_, err)| err)
+}
+
+/// A legacy receipt can already be in the unpublished branch history; check
+/// the final tree, not just the newly planned paths or the SQLite status.
+fn project_new_rule_receipts(
+    db: &AppDb,
+    git: &GitBinary,
+    pass: &RepoPass,
+    before: Option<&str>,
+    candidate: &str,
+) -> Result<Option<String>, String> {
+    if pass.role != Some(Role::Main) {
+        return Ok(Some(candidate.into()));
+    }
+    let Some(before) = before else {
+        return if ls_tree(
+            git,
+            &pass.root,
+            candidate,
+            &[rp::RULE_DECISIONS_REL_DIR.into()],
+        )?
+        .is_empty()
+        {
+            Ok(Some(candidate.into()))
+        } else {
+            Err("cannot project decisions without a fetched destination".into())
+        };
+    };
+    let changed = git_bytes(
+        git,
+        &pass.root,
+        &[
+            "diff",
+            "--name-only",
+            "--diff-filter=AM",
+            "--no-renames",
+            "-z",
+            before,
+            candidate,
+            "--",
+            rp::RULE_DECISIONS_REL_DIR,
+        ],
+        &[],
+    )?;
+    if changed.is_empty() {
+        return Ok(Some(candidate.into()));
+    }
+    let scope = pass
+        .structure
+        .as_ref()
+        .ok_or("no owner binding for decision publication")?;
+    let origin = git_sync::rev_parse(git, &pass.root, &remote_ref(&scope.main.dev_branch))?;
+    let owner = verified_rule_owner(
+        db,
+        git,
+        &pass.repo,
+        &pass.root,
+        &scope.main.dev_branch,
+        origin.as_deref(),
+    )
+    .ok_or("owner not confirmed for decision publication")?;
+    let mut withheld = HashSet::new();
+    for path in split_nul(&changed) {
+        let raw = git_sync::show_file_capped(git, &pass.root, candidate, &path, 64 * 1024)?
+            .ok_or("candidate receipt missing")?;
+        if let Some(origin) = origin.as_deref() {
+            if git_sync::show_file_capped(git, &pass.root, origin, &path, 64 * 1024)?.as_ref()
+                == Some(&raw)
+            {
+                continue;
+            }
+        }
+        let ready = (|| -> Result<bool, String> {
+            let receipt: crate::models::RuleDecisionFile =
+                serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+            if !ss::logins_equal(&receipt.decided_by, &owner) {
+                return Ok(false);
+            }
+            let Some(row) = db
+                .get_rule_acceptance(
+                    pass.repo.id,
+                    &receipt.rule,
+                    &receipt.login,
+                    &receipt.decided_rev,
+                )
+                .map_err(|e| e.to_string())?
+            else {
+                return Ok(false);
+            };
+            if !matches!(row.status.as_str(), "applied" | "rendered")
+                || row.receipt_json.as_bytes() != raw
+                || !db
+                    .rule_acceptance_matches_binding(
+                        &row,
+                        &pass.root.to_string_lossy(),
+                        pass.repo.github_name.as_deref().unwrap_or_default(),
+                        &scope.main.dev_branch,
+                    )
+                    .map_err(|e| e.to_string())?
+            {
+                return Ok(false);
+            }
+            if receipt.action == crate::models::decision_action::REJECT {
+                return Ok(true);
+            }
+            let current = db
+                .get_template_file("_global", &format!("skill.{}.md.tmpl", row.rule))
+                .map_err(|e| e.to_string())?;
+            Ok(current.is_some_and(|t| t.content == row.proposal_text)
+                && decision_rule_matches(git, &pass.root, candidate, &row)?)
+        })()?;
+        if !ready {
+            withheld.insert(path);
+        }
+    }
+    if withheld.is_empty() {
+        return Ok(Some(candidate.into()));
+    }
+    // Rebuild the tip on the fetched base without the legacy artifacts.
+    // Neither the unsafe ancestor nor its worktree paths are published.
+    let diff = git_bytes(
+        git,
+        &pass.root,
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            before,
+            candidate,
+        ],
+        &[],
+    )?;
+    let paths: Vec<_> = split_nul(&diff)
+        .into_iter()
+        .filter(|p| !withheld.contains(p))
+        .collect();
+    let tree = ls_tree_with_modes(git, &pass.root, candidate, &paths)?;
+    let mut writes = Vec::new();
+    for path in paths {
+        let content = tree.get(&path).map(|(mode, sha)| FileContent::Blob {
+            sha: sha.clone(),
+            mode: mode.clone(),
+        });
+        if content.is_none() && git_sync::blob_sha_at(git, &pass.root, candidate, &path)?.is_some()
+        {
+            return Err("cannot safely project a non-file tree entry".into());
+        }
+        writes.push(FileChange {
+            rel_path: path.into(),
+            content,
+        });
+    }
+    let (subject, body) = commit_message(&owner);
+    git_sync::commit_files_onto_rev(
+        git,
+        &pass.root,
+        before,
+        &writes,
+        &format!("{subject}\n\n{body}"),
+        SDH_COMMIT_NAME,
+        SDH_COMMIT_EMAIL,
+    )
 }
 
 /// A legacy/unified copy can exist only on another branch. Absence in
@@ -12729,8 +13272,16 @@ pub fn approve_join_request(
             }
         }
     }
-    let (published, note) =
-        publish_approval(git, &root, &base.main.dev_branch, &next, &req.login, &me);
+    let (published, note) = publish_approval(
+        db,
+        git,
+        &repo,
+        &root,
+        &base.main.dev_branch,
+        &next,
+        &req.login,
+        &me,
+    );
     if !published {
         let _ = db.set_shared_status(repo_id, Some(SharedStatus::PushFailed.as_str()));
     }
@@ -12751,7 +13302,9 @@ pub fn approve_join_request(
 /// tracked on dev. Returns `(published, note)` — every refusal keeps the
 /// work-tree state, so the next sync finishes the job exactly as before.
 fn publish_approval(
+    db: &AppDb,
     git: Option<&GitBinary>,
+    repo: &Repository,
     root: &Path,
     dev: &str,
     next: &ProjectStructure,
@@ -12884,7 +13437,27 @@ fn publish_approval(
             Err(e) => return (false, Some(e)),
         }
     }
-    match git_sync::push_branches(git, root, REMOTE, &[dev]) {
+    let candidate = match git_sync::rev_parse(git, root, &local_ref(dev)) {
+        Ok(Some(tip)) => tip,
+        Ok(None) => return (false, Some("no owner branch for approval".into())),
+        Err(error) => return (false, Some(error)),
+    };
+    let mut pass = new_pass(repo, root, me);
+    pass.role = Some(Role::Main);
+    pass.structure = Some(next.clone());
+    let account = super::topology::remote_req::rule_proposal_account(db);
+    let tip = match project_new_rule_receipts(db, git, &pass, remote_tip.as_deref(), &candidate) {
+        Ok(Some(tip)) => tip,
+        Ok(None) => return (false, Some("no approval change to publish".into())),
+        Err(error) => return (false, Some(error)),
+    };
+    match push_owner_tips(
+        db,
+        git,
+        root,
+        &[(&tip, dev, remote_tip.as_deref())],
+        &account,
+    ) {
         Ok(results)
             if results
                 .iter()
@@ -13223,6 +13796,42 @@ fn fetched_activation_owner(
         return Err("the current login is not the fetched shared owner".into());
     }
     Ok(trusted)
+}
+
+pub(crate) fn verified_rule_owner(
+    db: &AppDb,
+    git: &GitBinary,
+    repo: &Repository,
+    root: &Path,
+    branch: &str,
+    origin_tip: Option<&str>,
+) -> Option<String> {
+    verified_rule_role(db, git, repo, root, branch, origin_tip, "main")
+}
+
+pub(crate) fn verified_rule_role(
+    db: &AppDb,
+    git: &GitBinary,
+    repo: &Repository,
+    root: &Path,
+    branch: &str,
+    origin_tip: Option<&str>,
+    role: &str,
+) -> Option<String> {
+    let login = super::topology::remote_req::rule_proposal_account(db)?.0;
+    let state = db.get_shared_state(repo.id).ok()?;
+    if (role == "main" && !state.shared_mode) || state.shared_role.as_deref() != Some(role) {
+        return None;
+    }
+    maintenance::verify_bound_origin(git, root, repo.github_name.as_deref()?).ok()?;
+    let structure = trusted_owner_structure(db, git, repo, root, origin_tip?).ok()?;
+    let actual = ss::derive_role(Some(&structure), Some(&login));
+    let expected = if role == "main" {
+        Role::Main
+    } else {
+        Role::Contributor
+    };
+    (same_branch(&structure.main.dev_branch, branch) && actual == Some(expected)).then_some(login)
 }
 
 fn trusted_owner_structure(
@@ -18544,6 +19153,37 @@ mod tests {
         assert_eq!(fresh_issues(7, dir.path(), vec![issue("other")]).len(), 1);
     }
 
+    #[test]
+    fn rule_delivery_retries_history_progress_independently_of_report_deduplication() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = AppDb::new(":memory:".into()).unwrap();
+        let repo = db
+            .upsert_repository("owner/history", None, None, None, None, None)
+            .unwrap();
+        let repo = db.get_repository(db.bump_repo_id(repo.id)).unwrap();
+        let finish = |reason: Option<&str>, committed| {
+            let mut pass = new_pass(&repo, dir.path(), "owner");
+            pass.halt = true;
+            pass.committed = committed;
+            if let Some(reason) = reason {
+                report_clock_diags(&mut pass, vec![reason.into()]);
+            }
+            let mut sync = SharedSync::empty();
+            sync.passes.push(pass);
+            sync.finish(&db, None)
+        };
+
+        let pending = "docs/todo.md: shared edit history pending; checked 200 of 526 commits";
+        let first = finish(Some(pending), false);
+        assert!(first.retry_rule_delivery);
+        assert_eq!(first.issues[0].code, Code::SharedChronologyDeferred);
+        let repeated = finish(Some(pending), false);
+        assert!(repeated.issues.is_empty());
+        assert!(repeated.retry_rule_delivery);
+        assert!(finish(None, true).retry_rule_delivery);
+        assert!(!finish(Some("docs/todo.md: invalid journal"), false).retry_rule_delivery);
+    }
+
     #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
     #[test]
     fn head_history_lookups_for_plumbing() {
@@ -22699,6 +23339,147 @@ mod tests {
 
     #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
     #[test]
+    fn rule_delivery_resumes_when_origin_has_chronology_but_local_dev_does_not() {
+        use crate::commands::rule_proposals::{queue_rule_decision, refresh_catalogs};
+
+        let fx = two_installs();
+        let git = gb();
+        fx.make_participant();
+        seed_rule(&fx.main_db);
+        seed_rule(&fx.helper_db);
+        fx.main_db
+            .set_setting("auto_sync_enabled", "false")
+            .unwrap();
+        if dev_text(&fx.main_dir, ".gitattributes").is_none() {
+            write(&fx.main_dir, ".gitattributes", "# original attributes\n");
+            g(&fx.main_dir, &["add", ".gitattributes"]);
+            g(&fx.main_dir, &["commit", "-qm", "track attributes"]);
+            g(&fx.main_dir, &["push", "-q", "origin", "dev"]);
+        }
+        propose(&fx, "PROPOSED");
+        fx.sync_helper();
+        fx.sync_main();
+        let rev = proposal_dev_sha(&fx.main_dir);
+        refresh_catalogs(&fx.main_db);
+        queue_rule_decision(
+            &fx.main_db,
+            fx.main_repo,
+            "sdh-alpha",
+            "helper",
+            &rev,
+            "accept",
+        )
+        .unwrap();
+
+        let _version = maintenance::fixture_writer_version_guard(HISTORY_REPAIR_MIN_VERSION);
+        maintain_chronology(&fx.helper_db, &git, fx.helper_repo);
+        maintain_chronology(&fx.main_db, &git, fx.main_repo);
+        assert!(
+            fx.remote_file("dev", PROTOCOL_PATH).is_some(),
+            "{:?}",
+            maintenance_status(&fx.main_db, fx.main_repo)
+        );
+        assert!(dev_text(&fx.main_dir, PROTOCOL_PATH).is_none());
+        let repo = fx.main_db.get_repository(fx.main_repo).unwrap();
+        let receipt = receipt_path(&rev);
+        assert!(fx.remote_file("dev", &receipt).is_none());
+
+        let old = g(&fx.main_dir, &["rev-parse", "HEAD"]);
+        let marker = edit_clocks::render_protocol("2026-01-01T00:00:00Z", &old);
+        write(&fx.main_dir, PROTOCOL_PATH, &marker);
+        let dev = fx.remote_rev("dev").unwrap();
+        let attrs = format!(
+            "{}\n# incoming attributes\n",
+            fx.remote_file("dev", ".gitattributes").unwrap()
+        );
+        let incoming = git_sync::commit_files_onto_rev(
+            &git,
+            &fx.main_dir,
+            &dev,
+            &[FileChange {
+                rel_path: ".gitattributes".into(),
+                content: Some(FileContent::Bytes(attrs.as_bytes().to_vec())),
+            }],
+            "update attributes",
+            "Test",
+            "t@example.com",
+        )
+        .unwrap()
+        .unwrap();
+        g(
+            &fx.main_dir,
+            &[
+                "push",
+                "-q",
+                "origin",
+                &format!("{incoming}:refs/heads/dev"),
+            ],
+        );
+        let other_attrs = "# unrelated local attribute edits\n";
+        write(&fx.main_dir, ".gitattributes", other_attrs);
+        write(&fx.main_dir, "README.md", "unsaved project edit\n");
+        let deliver =
+            || deliver_rule_proposals(&fx.main_db, &git, &repo, &fx.main_dir, "dev", true).unwrap();
+        assert!(
+            deliver(),
+            "a chronology hold must keep the prepared intent retryable"
+        );
+        assert_eq!(
+            fs::read_to_string(fx.main_dir.join(PROTOCOL_PATH)).unwrap(),
+            marker
+        );
+        assert_eq!(
+            fs::read(fx.main_dir.join(".gitattributes")).unwrap(),
+            other_attrs.as_bytes()
+        );
+        assert_eq!(g(&fx.main_dir, &["rev-parse", "HEAD"]), old);
+        assert!(fx.remote_file("dev", &receipt).is_none());
+        write(&fx.main_dir, ".gitattributes", &attrs);
+
+        // The same worker that retries the queue must adopt the verified
+        // target and deliver, even with the stale marker and the equivalent
+        // incoming attributes present; no project sync or second decision.
+        for _ in 0..3 {
+            if !deliver() {
+                break;
+            }
+        }
+        assert!(dev_text(&fx.main_dir, PROTOCOL_PATH).is_some());
+        assert_eq!(
+            fs::read(fx.main_dir.join("README.md")).unwrap(),
+            b"unsaved project edit\n"
+        );
+        let common = git_sync::transport::git_path(&git, &fx.main_dir, "--git-common-dir").unwrap();
+        assert!(fs::read_dir(common)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|item| {
+                item.file_name()
+                    .to_string_lossy()
+                    .starts_with("sdh-activation-retry-")
+                    && fs::read(item.path().join(PROTOCOL_PATH))
+                        .is_ok_and(|bytes| bytes == marker.as_bytes())
+                    && fs::read(item.path().join(".gitattributes"))
+                        .is_ok_and(|bytes| bytes == attrs.as_bytes())
+            }));
+        assert!(fx.remote_file("dev", &receipt).is_some());
+        assert_eq!(
+            fx.remote_file("dev", "docs/sdh_skills/sdh-alpha.md")
+                .as_deref(),
+            Some("PROPOSED")
+        );
+        let published = fx.remote_rev("dev").unwrap();
+        let (_, ledger) =
+            pinned_mirror_file(&git, &fx.origin, &published, "docs/sdh_skills/sdh-alpha.md")
+                .unwrap();
+        assert!(
+            ledger.is_some(),
+            "the published rule must carry its edit clock"
+        );
+    }
+
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
+    #[test]
     fn a_contributor_proposal_reaches_dev_and_the_owner_lists_it() {
         let fx = two_installs();
         fx.make_participant();
@@ -22857,6 +23638,137 @@ mod tests {
             .unwrap();
         assert_eq!(p.resolved_action.as_deref(), Some("accept"));
         assert_eq!(p.resolved_by.as_deref(), Some("owner"));
+    }
+
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
+    #[test]
+    fn rule_proposals_manual_acceptance_survives_behind_dev_and_publishes_in_one_project_sync() {
+        use crate::commands::rule_proposals::{queue_rule_decision, refresh_catalogs};
+        let fx = two_installs();
+        fx.make_participant();
+        seed_rule(&fx.main_db);
+        seed_rule(&fx.helper_db);
+        let other = fx._tmp.path().join("reader");
+        g(
+            fx._tmp.path(),
+            &[
+                "clone",
+                "-q",
+                "--config",
+                "core.autocrlf=false",
+                "-b",
+                "dev",
+                fx.origin.to_str().unwrap(),
+                other.to_str().unwrap(),
+            ],
+        );
+        configure(&other);
+        g(&other, &["checkout", "-q", "-b", "reader-dev"]);
+        let other_db = AppDb::new(fx._tmp.path().join("reader.db")).unwrap();
+        other_db.set_setting("github_login", "reader").unwrap();
+        seed_rule(&other_db);
+        let other_repo = other_db
+            .upsert_repository("Owner/api", None, None, None, None, None)
+            .map(|r| other_db.bump_repo_id(r.id))
+            .unwrap();
+        other_db
+            .set_repo_local_path(other_repo, Some(other.to_str().unwrap()))
+            .unwrap();
+        other_db
+            .set_autocommit_branch(other_repo, Some("reader-dev"))
+            .unwrap();
+        write(
+            &fx.main_dir,
+            ".sdh/requests/reader.json",
+            "{\"login\":\"reader\",\"branch\":\"reader-dev\"}",
+        );
+        approve_join_request(&fx.main_db, Some(&gb()), fx.main_repo, "reader").unwrap();
+        sync_once(&other_db);
+        fx.catch_up_main();
+        fx.main_db
+            .set_repo_rule_proposals_mode(fx.main_repo, "manual")
+            .unwrap();
+        fx.main_db
+            .set_setting("auto_sync_enabled", "false")
+            .unwrap();
+        propose(&fx, "PROPOSED");
+        fx.sync_helper();
+        fx.sync_main();
+        push_onto_remote_dev(&fx, "note.txt", "fetched but not merged\n", "helper-dev");
+        g(&fx.main_dir, &["fetch", "-q", "origin"]);
+        refresh_catalogs(&fx.main_db);
+        let rev = proposal_dev_sha(&fx.main_dir);
+        let local = g(&fx.main_dir, &["rev-parse", "dev"]);
+        assert!(matches!(
+            dev_write_tip(&gb(), &fx.main_dir, "dev").unwrap(),
+            DevWriteTip::Blocked
+        ));
+        let guard = specs_policy_guard(fx.main_repo);
+        let held = guard.lock().unwrap();
+        let a = std::thread::scope(|scope| {
+            let (send, receive) = std::sync::mpsc::channel();
+            let fx = &fx;
+            let rev = &rev;
+            let queue = scope.spawn(move || {
+                let _ = send.send(queue_rule_decision(
+                    &fx.main_db,
+                    fx.main_repo,
+                    "sdh-alpha",
+                    "helper",
+                    rev,
+                    "accept",
+                ));
+            });
+            let result = receive.recv_timeout(Duration::from_millis(500));
+            drop(held);
+            queue.join().unwrap();
+            result
+                .expect("recording the decision must not wait for the Git lock")
+                .unwrap()
+        });
+        assert_eq!(a.status, "prepared");
+        assert_eq!(g(&fx.main_dir, &["rev-parse", "dev"]), local);
+        assert!(fx.remote_file("dev", &receipt_path(&rev)).is_none());
+        let home = tempfile::tempdir().unwrap();
+        let outcome = super::super::project_sync::run_project_sync_in(
+            &fx.main_db,
+            fx.project_id,
+            Some(home.path().into()),
+        )
+        .unwrap();
+        assert!(
+            outcome
+                .errors
+                .iter()
+                .all(|e| !format!("{e:?}").contains("shared_blocked")),
+            "{outcome:?}"
+        );
+        assert!(
+            fx.remote_file("dev", &receipt_path(&rev)).is_some(),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            fx.remote_file("dev", "docs/sdh_skills/sdh-alpha.md")
+                .as_deref(),
+            Some("PROPOSED")
+        );
+        fx.sync_helper();
+        let received = fx
+            .helper_db
+            .get_rule_proposal(fx.helper_repo, "sdh-alpha.helper.json")
+            .unwrap()
+            .unwrap();
+        assert_eq!(received.resolved_action.as_deref(), Some("accept"));
+        sync_once(&other_db);
+        let text = other_db
+            .get_template_file("_global", "skill.sdh-alpha.md.tmpl")
+            .unwrap()
+            .unwrap()
+            .content;
+        assert_eq!(
+            text, "PROPOSED",
+            "another contributor must adopt the new canon on their own sync"
+        );
     }
 
     /// T-000264 S6: the auto-mode round trip — the machine, not a click.

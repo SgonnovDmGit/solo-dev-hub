@@ -4,6 +4,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 
 ## [Unreleased]
 
+## [1.26.1] — 2026-12-13
+
+### Fixed
+- Browse rule proposals and save decisions without waiting for Git. Background delivery resumes once the checkout can safely adopt the published chronology; acceptance receipts travel with the accepted rule text (T-000307).
+- Back up stale, untracked chronology markers automatically so they no longer block adoption of verified shared history (T-000307).
+- Start pending rule deliveries before portfolio-wide checkout maintenance and keep them running across batches of shared history verification (T-000307).
+- Read shared history and clock journals in size-bounded Git batches to reduce rule delivery time on Windows (T-000307).
+
+### Added
+- A global Auto-accept rules setting overrides repository modes while enabled and preserves them when turned off.
+
 ## [1.26.0] — 2026-12-12
 
 ### Added

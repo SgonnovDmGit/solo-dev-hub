@@ -73,9 +73,9 @@ export async function removeUnknownSkillMarker(repoId: number, fileName: string)
 
 // ── Rule proposals (T-000241, contributor mode) ─────────────────────────────
 
-/** Proposals of one shared repo. Badge drill-down reads without running sweeps. */
-export async function listRuleProposals(repoId: number, readOnly = false): Promise<RuleProposalView[]> {
-  return invoke<RuleProposalView[]>('list_rule_proposals', { repoId, readOnly });
+/** Proposals of one shared repo from the last indexed snapshot. */
+export async function listRuleProposals(repoId: number): Promise<RuleProposalView[]> {
+  return invoke<RuleProposalView[]>('list_rule_proposals', { repoId });
 }
 
 /** Titlebar proposal index: pending versions, recent/flagged decisions and scan errors. */
@@ -83,9 +83,13 @@ export async function ruleProposalsSummary(): Promise<RuleProposalsSummary> {
   return invoke<RuleProposalsSummary>('rule_proposals_summary');
 }
 
+export async function refreshRuleProposalIndex(): Promise<void> {
+  return invoke<void>('refresh_rule_proposal_index');
+}
+
 /** Owner: the decision pipeline rows for the repo. */
-export async function listRuleAcceptances(repoId: number, readOnly = false): Promise<RuleAcceptance[]> {
-  return invoke<RuleAcceptance[]>('list_rule_acceptances', { repoId, readOnly });
+export async function listRuleAcceptances(repoId: number): Promise<RuleAcceptance[]> {
+  return invoke<RuleAcceptance[]>('list_rule_acceptances', { repoId });
 }
 
 /** Owner decision on an open proposal version. `expectedRev` is the blob sha

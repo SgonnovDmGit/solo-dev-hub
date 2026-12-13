@@ -96,14 +96,18 @@ impl Startup {
     }
 
     pub fn start(app: &AppHandle, sender: watch::Sender<Completion>) {
+        commands::rule_proposals::schedule_index_refresh(app);
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
             let result = tauri::async_runtime::spawn_blocking(move || {
                 let db = app.state::<AppDb>();
                 let home = dirs::home_dir().map(|h| h.join(".claude"));
-                let mut report =
-                    sync::deliver_rules_at_startup(&db, home.as_deref()).unwrap_or_default();
-                commands::rule_proposals::sweep_rule_channels_at_startup(&db, &mut report);
+                let report = sync::deliver_rules_at_startup(&db, home.as_deref(), |report| {
+                    commands::rule_proposals::sweep_rule_channels_at_startup(&db, report);
+                    commands::rule_proposals::schedule_pending_rule_deliveries(&app);
+                    commands::rule_proposals::schedule_auto_decisions(&app);
+                })
+                .unwrap_or_default();
                 for issue in &report.errors {
                     eprintln!("Warning: rule delivery at startup: {}", issue);
                 }
@@ -238,12 +242,8 @@ pub fn ordered<R: Runtime>(
                 | "get_rule_conflict"
                 | "resolve_rule_conflict"
                 | "remove_unknown_skill_marker"
-                | "list_rule_proposals"
-                | "list_rule_acceptances"
-                | "decide_rule_proposal"
                 | "resolve_rule_acceptance_conflict"
                 | "withdraw_rule_proposal"
-                | "rule_proposals_summary"
                 | "enable_shared_mode"
                 | "disable_shared_mode"
                 | "set_repo_rule_proposals_mode"

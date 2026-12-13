@@ -2,7 +2,7 @@ import { get } from 'svelte/store';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { RuleProposalsSummary } from '$lib/types';
 import { ruleProposalsSummary } from '$lib/api/tauri-commands/templates';
-import { proposalsSummary, proposalsSummaryError, refreshProposalsSummary } from './proposals';
+import { invalidateProposalScope, proposalsSummary, proposalsSummaryError, refreshProposalsSummary } from './proposals';
 
 vi.mock('$lib/api/tauri-commands/templates', () => ({ ruleProposalsSummary: vi.fn() }));
 
@@ -39,5 +39,17 @@ describe('proposal badge summary refresh', () => {
     await poll;
     expect(get(proposalsSummary)).toEqual(some);
     expect(get(proposalsSummaryError)).toBeNull();
+  });
+
+  it('clears cached counts and ignores responses from an invalidated account', async () => {
+    let resolve!: (value: RuleProposalsSummary) => void;
+    proposalsSummary.set(some);
+    read.mockImplementationOnce(() => new Promise((done) => { resolve = done; }));
+    const beforeSwitch = refreshProposalsSummary();
+    invalidateProposalScope();
+    expect(get(proposalsSummary)).toEqual(empty);
+    resolve(some);
+    await beforeSwitch;
+    expect(get(proposalsSummary)).toEqual(empty);
   });
 });

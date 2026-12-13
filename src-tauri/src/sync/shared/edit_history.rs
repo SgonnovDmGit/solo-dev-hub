@@ -1705,14 +1705,9 @@ fn recovery_plan(
             }
         }
     }
-    let mut journals = BTreeMap::new();
     let journal_ids: Vec<_> = journal_ids.into_iter().collect();
-    for batch in journal_ids.chunks(16) {
-        for (oid, size) in blob_sizes(git, root, batch)? {
-            check_journal_size(oid, size)?;
-        }
-        journals.extend(load_blobs(git, root, batch.to_vec())?);
-    }
+    let journal_sizes = checked_journal_sizes(git, root, &journal_ids)?;
+    let journals = load_sized_blobs(git, root, &journal_ids, &journal_sizes)?;
     let mut plan = HistoryPlan::default();
     if compact_output && write_objects {
         // A conversion covers the live namespace, including absent documents
@@ -1720,12 +1715,11 @@ fn recovery_plan(
         let all_shared = super::shared_pathspec(super::Role::Main, "", true);
         let mut local_ledgers: BTreeMap<String, ClockLedger> = BTreeMap::new();
         for (index, tree) in inventories.iter().enumerate() {
-            for (location, (_, oid)) in tree {
+            let mut inspect = |location: &str, oid: &str, bytes: &[u8]| {
+                let ledger = ClockLedger::parse_at(bytes, location)?;
                 if !known_ledgers.contains(location) {
-                    let bytes = super::git_sync::blob_capped(git, root, oid, MAX_BYTES as u64)?;
-                    let ledger = ClockLedger::parse_at(&bytes, location)?;
                     if compact && super::req_lanes::historical_delta(&ledger.file, [location]) {
-                        continue;
+                        return Ok(());
                     }
                     // The owner also stamped managed root files and private-to-owner
                     // rule files. Convert their metadata on the branch that already
@@ -1749,13 +1743,14 @@ fn recovery_plan(
                                 content: None,
                             });
                         }
-                        continue;
+                        return Ok(());
                     }
                 }
-                let bytes = journals.get(oid).ok_or_else(|| {
-                    format!("{location}: no proven document history for this journal")
-                })?;
-                let ledger = ClockLedger::parse_at(bytes, location)?;
+                if !journals.contains_key(oid) {
+                    return Err(format!(
+                        "{location}: no proven document history for this journal"
+                    ));
+                }
                 if !paths.contains_key(&ledger.file) {
                     return Err(format!(
                         "{location}: no proven document history for {}",
@@ -1765,7 +1760,22 @@ fn recovery_plan(
                 if !compact && ledger.format == COMPACT_FORMAT_VERSION {
                     return Err(format!("{location}: compact journal before chronology 3"));
                 }
+                Ok(())
+            };
+            let mut extra = BTreeMap::<_, Vec<_>>::new();
+            for (location, (_, oid)) in tree {
+                if let Some(bytes) = journals.get(oid) {
+                    inspect(location, oid, bytes)?;
+                } else {
+                    extra
+                        .entry(oid.as_str())
+                        .or_default()
+                        .push(location.as_str());
+                }
             }
+            visit_journal_blobs(git, root, &extra, |location, oid, bytes| {
+                inspect(location, oid, bytes)
+            })?;
         }
         for (path, mut ledger) in local_ledgers {
             ledger.format = COMPACT_FORMAT_VERSION;
@@ -2221,10 +2231,7 @@ fn recovery_plan(
     let mut oversized = Vec::new();
     let mut flush = |window: &mut Vec<&String>, objects: &mut BTreeSet<&str>| {
         let oids: Vec<_> = std::mem::take(objects).into_iter().collect();
-        let mut contents = BTreeMap::new();
-        for batch in oids.chunks(16) {
-            contents.extend(load_blobs(git, root, batch.to_vec())?);
-        }
+        let contents = load_sized_blobs(git, root, &oids, &sizes)?;
         for path in window.drain(..) {
             match project(path, Some(&contents)) {
                 Ok(changes) => plan.changes.extend(changes),
@@ -2873,6 +2880,40 @@ fn load_blobs(
         .collect()
 }
 
+// Git process startup is expensive on Windows. Use verified byte counts to
+// batch tiny objects together without enlarging the resident replay window.
+const MAX_BLOB_READ_BYTES: usize = 2 * MAX_BYTES;
+const MAX_BLOB_READ_OBJECTS: usize = 1024;
+
+fn blob_read_batch_len(oids: &[&str], sizes: &BTreeMap<&str, usize>) -> usize {
+    let mut bytes = 0usize;
+    let mut count = 0;
+    for oid in oids.iter().take(MAX_BLOB_READ_OBJECTS) {
+        let next = bytes.saturating_add(sizes[oid]);
+        if count > 0 && next > MAX_BLOB_READ_BYTES {
+            break;
+        }
+        bytes = next;
+        count += 1;
+    }
+    count
+}
+
+fn load_sized_blobs(
+    git: &GitBinary,
+    root: &Path,
+    mut oids: &[&str],
+    sizes: &BTreeMap<&str, usize>,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut blobs = BTreeMap::new();
+    while !oids.is_empty() {
+        let (batch, remaining) = oids.split_at(blob_read_batch_len(oids, sizes));
+        blobs.extend(load_blobs(git, root, batch.to_vec())?);
+        oids = remaining;
+    }
+    Ok(blobs)
+}
+
 const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
 
 fn blob_sizes<'a>(
@@ -2924,10 +2965,108 @@ fn check_journal_size(oid: &str, size: usize) -> Result<(), String> {
     Ok(())
 }
 
+fn checked_journal_sizes<'a>(
+    git: &GitBinary,
+    root: &Path,
+    oids: &[&'a str],
+) -> Result<BTreeMap<&'a str, usize>, String> {
+    let mut sizes = BTreeMap::new();
+    for group in oids.chunks(MAX_BLOB_READ_OBJECTS) {
+        for (oid, size) in blob_sizes(git, root, group)? {
+            check_journal_size(oid, size)?;
+            sizes.insert(oid, size);
+        }
+    }
+    Ok(sizes)
+}
+
+pub(super) fn visit_journal_blobs(
+    git: &GitBinary,
+    root: &Path,
+    paths_by_oid: &BTreeMap<&str, Vec<&str>>,
+    mut visit: impl FnMut(&str, &str, &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let ids: Vec<_> = paths_by_oid.keys().copied().collect();
+    let sizes = checked_journal_sizes(git, root, &ids)?;
+    let mut remaining = ids.as_slice();
+    while !remaining.is_empty() {
+        let (batch, rest) = remaining.split_at(blob_read_batch_len(remaining, &sizes));
+        let blobs = load_blobs(git, root, batch.to_vec())?;
+        for oid in batch {
+            for path in &paths_by_oid[oid] {
+                visit(path, oid, &blobs[*oid])?;
+            }
+        }
+        remaining = rest;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sync::shared::test_support::{configure, g, gb, write};
+
+    #[test]
+    fn blob_reads_batch_small_objects_and_isolate_large_objects() {
+        let sizes = BTreeMap::from([
+            ("small", 300),
+            ("half", MAX_BYTES),
+            ("big", MAX_BLOB_READ_BYTES + 1),
+        ]);
+        assert_eq!(blob_read_batch_len(&["small"; 50], &sizes), 50);
+        assert_eq!(
+            blob_read_batch_len(&["small"; MAX_BLOB_READ_OBJECTS + 1], &sizes),
+            MAX_BLOB_READ_OBJECTS
+        );
+        assert_eq!(blob_read_batch_len(&["half", "half", "small"], &sizes), 2);
+        assert_eq!(blob_read_batch_len(&["small", "big"], &sizes), 1);
+        assert_eq!(blob_read_batch_len(&["big", "small"], &sizes), 1);
+    }
+
+    #[test]
+    fn batched_journal_reads_validate_each_address_and_reject_oversized_objects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let git = gb();
+        g(root, &["init", "-q"]);
+        let file = "docs/server-api/contract.md";
+        let address = compact_ledger_path(file).unwrap();
+        let other = compact_ledger_path("docs/server-api/other.md").unwrap();
+        let mut ledger = ClockLedger::new(file);
+        ledger.format = COMPACT_FORMAT_VERSION;
+        let put = |bytes: Vec<u8>| {
+            let output =
+                super::super::run_with_stdin(&git, root, &["hash-object", "-w", "--stdin"], bytes)
+                    .unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        let oid = put(ledger.serialize().unwrap().into_bytes());
+        let verify = |paths: &[&str]| {
+            visit_journal_blobs(
+                &git,
+                root,
+                &BTreeMap::from([(oid.as_str(), paths.to_vec())]),
+                |path, _, bytes| {
+                    assert_eq!(ClockLedger::parse_at(bytes, path)?.file, file);
+                    Ok(())
+                },
+            )
+        };
+        verify(&[&address]).unwrap();
+        assert!(verify(&[&address, &other]).is_err());
+
+        let oversized = put(vec![b'x'; MAX_BYTES + 1]);
+        let error = visit_journal_blobs(
+            &git,
+            root,
+            &BTreeMap::from([(oversized.as_str(), vec![address.as_str()])]),
+            |_, _, _| panic!("oversized journal reached the visitor"),
+        )
+        .unwrap_err();
+        assert!(error.contains("bytes (limit"), "{error}");
+    }
 
     #[test]
     fn initial_windows_binding_requires_exact_eol_evidence() {

@@ -42,7 +42,20 @@ pub fn get_setting(db: State<AppDb>, key: String) -> Result<Option<String>, Stri
 }
 
 #[tauri::command(async)]
-pub fn set_setting(db: State<AppDb>, key: String, value: String) -> Result<(), String> {
+pub fn set_setting(
+    app: tauri::AppHandle,
+    db: State<AppDb>,
+    key: String,
+    value: String,
+) -> Result<(), String> {
+    if key == crate::commands::rule_proposals::AUTO_ACCEPT_ALL {
+        if !matches!(value.as_str(), "0" | "1") {
+            return Err("invalid rule proposal policy".into());
+        }
+        db.set_setting(&key, &value).map_err(|e| e.to_string())?;
+        crate::commands::rule_proposals::schedule_auto_decisions(&app);
+        return Ok(());
+    }
     if crate::sync::topology::remote_req::is_internal_setting(&key) {
         return Err("remote REQ settings are managed by verified route operations".into());
     }
@@ -50,7 +63,9 @@ pub fn set_setting(db: State<AppDb>, key: String, value: String) -> Result<(), S
         return Err("private topology consent is managed by the verified topology review".into());
     }
     if key == "github_login" {
-        return crate::sync::topology::remote_req::on_login_change(&db, &value);
+        crate::sync::topology::remote_req::on_login_change(&db, &value)?;
+        crate::commands::rule_proposals::schedule_index_refresh(&app);
+        return Ok(());
     }
     db.set_setting(&key, &value).map_err(|e| e.to_string())
 }

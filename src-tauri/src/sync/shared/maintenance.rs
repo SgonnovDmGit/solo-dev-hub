@@ -38,7 +38,7 @@ pub(crate) struct ChronologyAttempt {
 }
 
 impl ChronologyAttempt {
-    fn for_repo(repo: &Repository, known: bool) -> Option<Self> {
+    pub(super) fn for_repo(repo: &Repository, known: bool) -> Option<Self> {
         let root = PathBuf::from(
             repo.local_path
                 .as_deref()
@@ -836,13 +836,16 @@ fn run(
                 )));
             };
             require_current_v2_pins(&pinned)?;
-            let installed = if cfg!(windows) && old_tree {
-                git_sync::transport::install_current_old_tree(git, root, &branch, &head, &install)
-                    .map_err(checkout)?
-            } else {
-                git_sync::transport::install_current(git, root, &branch, &head, &install)
-                    .map_err(checkout)?
-            };
+            let installed = activation_retry::adopt_published(git, root, &head, &install, || {
+                if cfg!(windows) && old_tree {
+                    git_sync::transport::install_current_old_tree(
+                        git, root, &branch, &head, &install,
+                    )
+                } else {
+                    git_sync::transport::install_current(git, root, &branch, &head, &install)
+                }
+            })
+            .map_err(checkout)?;
             if !installed {
                 return Err(checkout(format!(
                     "{branch}: checkout cannot fast-forward without disturbing local work"

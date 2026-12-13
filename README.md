@@ -155,6 +155,7 @@ Start with [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — the layer map, the l
 
 **Shipped**
 
+- **v1.26.1** *(2026-12-13)* — browse rule proposals and save decisions without waiting for Git. Delivery continues in the background, and a global auto-accept setting can override repository modes.
 - **v1.26.0** *(2026-12-12)* — a Center holds one repository and can open a two-way peer channel with any other repository. Setup is covered in the in-app Help.
 - **v1.25.4** *(2026-12-11)* — quieter startup, Rules open without waiting for Git, and unfinished bug imports can be retried from the Bugs tab.
 - **v1.25.3** *(2026-12-10)* — contributors can see the owner's project structure without cloning every repository. Connected projects can exchange approved requirements. Shared sync checks UTC chronology in the background and supports large documents.
