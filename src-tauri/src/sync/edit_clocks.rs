@@ -15,7 +15,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
 
@@ -393,6 +393,14 @@ pub struct ProtocolFile {
     pub chronology: u32,
     pub activated_at: String,
     pub baseline_commit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) disputed_reqs: Option<DisputedReqs>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DisputedReqs {
+    pub heads: BTreeMap<String, String>,
+    pub bodies: BTreeSet<String>,
 }
 
 impl ProtocolFile {
@@ -419,6 +427,7 @@ pub fn render_protocol(activated_at: &str, baseline_commit: &str) -> String {
         chronology: CHRONOLOGY_VERSION,
         activated_at: activated_at.to_string(),
         baseline_commit: baseline_commit.to_string(),
+        disputed_reqs: None,
     })
     .unwrap_or_else(|_| "{}".to_string())
 }

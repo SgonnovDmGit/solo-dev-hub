@@ -155,6 +155,7 @@ Start with [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — the layer map, the l
 
 **Shipped**
 
+- **v1.26.2** *(2026-12-17)* — send a join request from the repository card before joining a project. Owners see requests as soon as the branch is fetched. Unrelated requirements can sync while older copies remain disputed.
 - **v1.26.1** *(2026-12-13)* — browse rule proposals and save decisions without waiting for Git. Delivery continues in the background, and a global auto-accept setting can override repository modes.
 - **v1.26.0** *(2026-12-12)* — a Center holds one repository and can open a two-way peer channel with any other repository. Setup is covered in the in-app Help.
 - **v1.25.4** *(2026-12-11)* — quieter startup, Rules open without waiting for Git, and unfinished bug imports can be retried from the Bugs tab.

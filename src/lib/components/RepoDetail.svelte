@@ -2,6 +2,8 @@
   import { formatSyncIssues, toastSyncIssues } from '$lib/utils/sync-issues';
   import SharedTopology from './SharedTopology.svelte';
   import { open } from '@tauri-apps/plugin-dialog';
+  import { listen } from '@tauri-apps/api/event';
+  import { onMount } from 'svelte';
   import { allRepos, assignRepo, loadAllRepos, isSyncing, adminRepos } from '$lib/stores/repos';
   import { projects, loadProjects } from '$lib/stores/projects';
   import { currentScreen, selectedRepoId, deployDrillTarget } from '$lib/stores/ui';
@@ -185,6 +187,20 @@
     void $selectedRepoId;
     void sharedState;
     void loadSharedDetails();
+  });
+
+  onMount(() => {
+    const listeners = [
+      listen<number>('shared-owner-fetched', ({ payload }) => {
+        if (payload === repo?.id && isOwnerInstall) void loadSharedDetails();
+      }),
+      listen<[number, ProjectSyncStage]>('repo-sync-stage', ({ payload: [id, stage] }) => {
+        if (id === syncingRepo) syncStage = stage;
+      }),
+    ].map(listener => listener.catch(() => undefined));
+    return () => {
+      for (const stop of listeners) void stop.then(unlisten => unlisten?.());
+    };
   });
 
   // Reload the last-push column when the tab is shown, the repo changes, or the
@@ -491,7 +507,19 @@
   // T-000235: the repo's own Sync button. A repo in a project syncs that project;
   // a repo without one (a contributor's, not linked yet) is probed for the
   // owner's structure, which links it to a project.
-  let syncingProject = $state(false);
+  type ProjectSyncStage = 'waiting_for_repo' | 'shared_refs' | 'docs' | 'exchange' | 'publish' | 'other_repos';
+  let syncingRepo = $state<number | null>(null);
+  let syncStage = $state<ProjectSyncStage>('shared_refs');
+
+  async function syncProjectFromCard(projectId: number, repoId: number) {
+    syncStage = 'shared_refs';
+    syncingRepo = repoId;
+    try {
+      await runProjectSync(projectId, repoId);
+    } finally {
+      syncingRepo = null;
+    }
+  }
 
   // F-000045: the clone offer for a GitHub repo without a local folder. One
   // object holds the whole run — confirm dialog, folder picker, `clone_repo_to`,
@@ -500,7 +528,7 @@
   // as soon as the user answers while the rest keeps the button busy.
   let cloneFlow = $state<{ id: number; name: string; projectId: number | null; dialog: boolean } | null>(null);
   const cloneBusy = $derived(cloneFlow !== null);
-  const syncBusy = $derived(syncingProject || $isSyncing || cloneBusy);
+  const syncBusy = $derived(syncingRepo !== null || $isSyncing || cloneBusy);
   // While a clone runs, the button names what it is doing instead of «Синк».
   const syncButtonLabel = $derived(
     cloneFlow
@@ -533,16 +561,11 @@
       cloneFlow = { id: repo.id, name: getDisplayName(repo), projectId: repo.project_id, dialog: true };
       return;
     }
-    const action = chooseSyncAction(repo.project_id);
+    const action = chooseSyncAction(repo.project_id, sharedState?.shared_role === 'pending');
     if (action.kind === 'project') {
-      syncingProject = true;
-      try {
-        await runProjectSync(action.projectId);
-      } finally {
-        syncingProject = false;
-      }
+      await syncProjectFromCard(action.projectId, repo.id);
     } else {
-      await runSharedProbe();
+      await runSharedProbe(repo.id);
     }
   }
 
@@ -571,14 +594,9 @@
       );
       const action = chooseSyncAction(target.projectId);
       if (action.kind === 'project') {
-        syncingProject = true;
-        try {
-          await runProjectSync(action.projectId);
-        } finally {
-          syncingProject = false;
-        }
+        await syncProjectFromCard(action.projectId, target.id);
       } else {
-        await runSharedProbe();
+        await runSharedProbe(target.id);
       }
     } catch (err) {
       if (isSyncIssueLike(err)) {
@@ -729,6 +747,9 @@
           <span class="btn-icon">🔄</span>
           <span class="btn-label">{syncButtonLabel}</span>
         </button>
+        {#if syncingRepo === repo.id}
+          <span class="meta-text" role="status">{$tStore(`sync.stage.${syncStage}`)}</span>
+        {/if}
         <button class="init-docs-btn row-action" onclick={handleInitDocs} type="button" title={$tStore('repo.initDocsButton' as any)}>
           <span class="btn-icon">📚</span>
           <span class="btn-label">{$tStore('repo.initDocsButton' as any)}</span>

@@ -35,8 +35,8 @@ pub(super) use maintenance::{
     fixture_writer_version_guard,
 };
 pub(crate) use maintenance::{
-    maintenance_candidates, maintenance_status, run_chronology_attempt, ChronologyAttempt,
-    ChronologyStatus,
+    maintenance_candidates, maintenance_status, resume_verified_projects, run_chronology_attempt,
+    ChronologyAttempt, ChronologyStatus,
 };
 mod edit_history;
 mod shortcuts;
@@ -892,25 +892,35 @@ fn ls_tree_entries(
     rev: &str,
     paths: &[String],
 ) -> Result<Vec<u8>, String> {
-    const MAX_ARGS: usize = 24_000;
     let args = ["ls-tree", "-r", "-z", rev];
     if paths.iter().any(|path| path.starts_with(':')) {
         // Do not separate non-literal pathspecs from the ones they qualify.
         return git_bytes(git, root, &args, paths);
     }
+    git_bytes_batched(git, root, &args, paths)
+}
+
+/// Only for NUL-delimited listings whose path selections form a union.
+fn git_bytes_batched(
+    git: &GitBinary,
+    root: &Path,
+    args: &[&str],
+    paths: &[String],
+) -> Result<Vec<u8>, String> {
+    const MAX_ARGS: usize = 24_000;
     let mut out = Vec::new();
     let mut start = 0;
     let mut size = 0;
     for (i, path) in paths.iter().enumerate() {
         let cost = 2 * path.encode_utf16().count() + 3;
         if size + cost > MAX_ARGS && start < i {
-            out.extend(git_bytes(git, root, &args, &paths[start..i])?);
+            out.extend(git_bytes(git, root, args, &paths[start..i])?);
             start = i;
             size = 0;
         }
         size += cost;
     }
-    out.extend(git_bytes(git, root, &args, &paths[start..])?);
+    out.extend(git_bytes(git, root, args, &paths[start..])?);
     Ok(out)
 }
 
@@ -1613,6 +1623,14 @@ fn stamp_worktree_with_layout(
                 read_pair(&rel, use_encoded, read)
             }?;
             if active && parent.is_none() && old.is_some() {
+                // plumb_pathspec excludes branch-local managed files from
+                // recovery. Do not manufacture a missing shared baseline.
+                if recovered_marker.is_some()
+                    && MANAGED_ROOT_FILES.contains(&rel.as_str())
+                    && wt_clock.is_none()
+                {
+                    return Ok(());
+                }
                 return Err(format!("missing edit clocks on HEAD for {rel}"));
             }
             let read = |path: &str| {
@@ -2965,7 +2983,7 @@ const MIRROR_WAIT: &str = "chronology_wait:";
 const MIRROR_PROOF: &str = "chronology_unverified:";
 const MIRROR_BRANCH: &str = "chronology_branch:";
 
-fn chronology_wait(reason: impl std::fmt::Display) -> String {
+pub(super) fn chronology_wait(reason: impl std::fmt::Display) -> String {
     format!("{MIRROR_WAIT}{reason}")
 }
 
@@ -2977,10 +2995,14 @@ fn chronology_proof(reason: String) -> String {
     }
 }
 
+pub(super) fn is_chronology_wait(reason: &str) -> bool {
+    reason.starts_with(MIRROR_WAIT) || reason.contains(edit_history::REPLAY_PENDING)
+}
+
 pub(crate) fn mirror_issue(repo: &Repository, reason: &str) -> Option<SyncIssue> {
     if let Some(branch) = reason.strip_prefix(MIRROR_BRANCH) {
         Some(repo_issue(Code::SharedCheckoutBranch, repo).target(branch))
-    } else if reason.starts_with(MIRROR_WAIT) || reason.contains(edit_history::REPLAY_PENDING) {
+    } else if is_chronology_wait(reason) {
         Some(repo_issue(Code::SharedChronologyDeferred, repo).detail(reason))
     } else if reason.starts_with(MIRROR_PROOF) {
         Some(repo_issue(Code::SharedClockDegraded, repo).detail(reason))
@@ -3129,6 +3151,46 @@ impl ReqClosureSnapshot {
     }
 }
 
+/// A mirror may run while the checkout is behind the published epoch. A
+/// marker here is only a veto; it cannot authorize any write or deletion.
+pub(super) fn disputed_req_paths(
+    db: &AppDb,
+    repo: &Repository,
+    root: &Path,
+) -> Result<BTreeSet<String>, String> {
+    let mut held = BTreeSet::new();
+    if !is_git_repo(root) {
+        return Ok(held);
+    }
+    let git = crate::git_ops::cached_git().ok_or("Git unavailable for REQ history")?;
+    let branch = ss::read_shared_import(db, repo.id)
+        .pinned_dev_branch
+        .or_else(|| own_branch_of(db, repo.id));
+    let mut markers = BTreeSet::new();
+    for rev in branch
+        .as_deref()
+        .map(remote_ref)
+        .into_iter()
+        .chain(["HEAD".into()])
+    {
+        if let Some(tip) = git_sync::rev_parse(&git, root, &rev)? {
+            if let Some((marker, protocol)) = protocol_at(&git, root, &tip)? {
+                if markers.insert(marker) {
+                    if let Some(disputes) = protocol.disputed_reqs {
+                        held.extend(edit_history::req_hold_paths(&disputes.bodies)?);
+                    }
+                }
+            }
+        }
+    }
+    if markers.is_empty() && shared_pass_requires_chronology() {
+        return Err(chronology_wait(
+            "awaiting initial REQ history before mirroring",
+        ));
+    }
+    Ok(held)
+}
+
 pub(super) fn req_closure_snapshot(
     db: &AppDb,
     repo: &Repository,
@@ -3141,6 +3203,14 @@ pub(super) fn req_closure_snapshot(
     }
     let head = git_sync::rev_parse(&git, root, "HEAD")?.ok_or("missing HEAD")?;
     let published = maintenance::require_published_at(db, &git, repo, root, &head)?;
+    if files
+        .iter()
+        .any(|path| published.origin.held.contains(path))
+    {
+        return Err(chronology_wait(
+            "disputed initial REQ is held on its enrolled branch",
+        ));
+    }
     let tips = maintenance::pin_enrolled(&git, root, &published.structure)?;
     if !tips.values().eq(published.heads.iter()) {
         return Err("enrolled refs moved during REQ closure proof".into());
@@ -3622,6 +3692,7 @@ fn shared_plan_changes(
             verify_recovered_input(git, root, &tip, &marker, scope.clone(), &structure, &origin)?;
         }
         compact = origin.compact();
+        all.retain(|path| !origin.held.contains(path));
     }
     // Spec D1a: the chronology flag rides the refs — once `.sdh/protocol.json`
     // is in either input tree, resolution is clocked and the positional
@@ -5090,6 +5161,7 @@ impl RepoPass {
 /// The result of phase A, consumed by `finish`.
 pub struct SharedSync {
     passes: Vec<RepoPass>,
+    requested_project: Option<i64>,
     /// Repos the shared path took over: the ordinary auto-commit skips them.
     pub handled: HashSet<i64>,
     /// Rules whose canon changed because an owner's committed copy differs
@@ -5106,6 +5178,7 @@ impl SharedSync {
     pub fn empty() -> Self {
         SharedSync {
             passes: Vec::new(),
+            requested_project: None,
             handled: HashSet::new(),
             canon_changed: Vec::new(),
             admin_checks: Vec::new(),
@@ -5197,14 +5270,29 @@ enum NetKind {
     Push,
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_NET_INTERVAL: std::cell::Cell<Duration> = const {
+        std::cell::Cell::new(Duration::ZERO)
+    };
+}
+
+#[cfg(test)]
+pub(super) fn with_recent_fetch<R>(repo_id: i64, root: &Path, run: impl FnOnce() -> R) -> R {
+    assert!(net_slot(NetKind::Fetch, repo_id, root, Duration::ZERO));
+    let prior = TEST_NET_INTERVAL.replace(Duration::from_secs(3600));
+    let result = run();
+    TEST_NET_INTERVAL.set(prior);
+    result
+}
+
 /// Minimum time between two fetches (and between two pushes) of one repo, so
 /// two project syncs in the same tick do not redo the network work.
 fn min_net_interval() -> Duration {
-    if cfg!(test) {
-        Duration::ZERO
-    } else {
-        Duration::from_secs(30)
-    }
+    #[cfg(test)]
+    return TEST_NET_INTERVAL.get();
+    #[cfg(not(test))]
+    Duration::from_secs(30)
 }
 
 /// True (and the slot is taken) when `interval` has passed since the last slot
@@ -5297,18 +5385,23 @@ fn repo_issue(code: Code, repo: &Repository) -> SyncIssue {
 /// a string without the prefix still surfaces, with the file left unnamed.
 fn report_clock_diags(pass: &mut RepoPass, diags: Vec<String>) {
     for d in diags {
-        if let Some(issue) = mirror_issue(&pass.repo, &d) {
-            pass.issue(issue);
-            continue;
-        }
-        let (file, text) = match d.split_once(": ") {
+        let reason = d
+            .strip_prefix(MIRROR_WAIT)
+            .or_else(|| d.strip_prefix(MIRROR_PROOF))
+            .unwrap_or(&d);
+        let (file, text) = match reason.split_once(": ") {
             Some((f, t)) if f.starts_with("docs/") || f.contains(".sdh/") => {
-                (Some(f.to_string()), t.to_string())
+                (Some(f.to_string()), t)
             }
-            _ => (None, d.clone()),
+            _ => (None, d.as_str()),
         };
-        let mut issue = repo_issue(Code::SharedClockDegraded, &pass.repo).detail(text);
-        issue.target = file;
+        // Retry consumers need the original reason prefix; diagnostics also
+        // need the affected path, even for a quiet wait.
+        let mut issue = mirror_issue(&pass.repo, &d)
+            .unwrap_or_else(|| repo_issue(Code::SharedClockDegraded, &pass.repo).detail(text));
+        if issue.target.is_none() {
+            issue.target = file;
+        }
         pass.issue(issue);
     }
 }
@@ -5630,17 +5723,41 @@ enum FetchMode {
     Always,
     /// Not known to be shared: a failed fetch is silent.
     Probe,
+    /// The repository's own Sync button needs a fresh owner ref.
+    Explicit,
 }
 
-/// Phase A for the shared repos of `project_id` and a throttled probe of the
-/// role-less foreign repos of the portfolio. `git` `None` (no git on this
-/// machine) yields an empty pass.
-pub fn run_phase_a(db: &AppDb, git: Option<&GitBinary>, project_id: Option<i64>) -> SharedSync {
+/// Phase A for the project and its local server/microservice REQ counterparts,
+/// plus a throttled probe of role-less foreign repos.
+fn shared_pass_requires_chronology() -> bool {
     #[cfg(test)]
-    let require_chronology = maintenance::FIXTURE_WRITER_VERSION.with(|v| v.borrow().is_some());
+    return maintenance::FIXTURE_WRITER_VERSION.with(|v| v.borrow().is_some());
     #[cfg(not(test))]
-    let require_chronology = true;
-    run_phase_a_with(db, git, project_id, false, require_chronology)
+    true
+}
+
+#[cfg(test)]
+pub fn run_phase_a(db: &AppDb, git: Option<&GitBinary>, project_id: Option<i64>) -> SharedSync {
+    run_phase_a_observed(db, git, project_id, None, &|_| {})
+}
+
+pub(super) fn run_phase_a_observed(
+    db: &AppDb,
+    git: Option<&GitBinary>,
+    project_id: Option<i64>,
+    focus_repo: Option<i64>,
+    observe: &dyn Fn(super::ProjectSyncObservation),
+) -> SharedSync {
+    run_phase_a_with(
+        db,
+        git,
+        project_id,
+        false,
+        None,
+        focus_repo,
+        shared_pass_requires_chronology(),
+        observe,
+    )
 }
 
 #[cfg(test)]
@@ -5649,15 +5766,41 @@ pub(super) fn run_phase_a_with_chronology(
     git: &GitBinary,
     project_id: i64,
 ) -> SharedSync {
-    run_phase_a_with(db, Some(git), Some(project_id), false, true)
+    run_phase_a_with(
+        db,
+        Some(git),
+        Some(project_id),
+        false,
+        None,
+        None,
+        true,
+        &|_| {},
+    )
 }
 
-/// Phase A for the role-less foreign repos only (no project in scope), the probe
+/// Phase A for undiscovered foreign repos and unassigned pending helpers, the probe
 /// of the sidebar "Sync" button. The user pressed the button on purpose, so the
 /// 10-minute probe throttle is bypassed (the slot is still taken, so the
 /// automatic probe of a project sync does not repeat it right away).
 pub fn probe_role_less(db: &AppDb, git: Option<&GitBinary>) -> SharedSync {
-    run_phase_a_with(db, git, None, true, !cfg!(test))
+    probe_shared_candidates(db, git, None)
+}
+
+pub(super) fn probe_shared_candidates(
+    db: &AppDb,
+    git: Option<&GitBinary>,
+    repo_id: Option<i64>,
+) -> SharedSync {
+    run_phase_a_with(
+        db,
+        git,
+        None,
+        true,
+        repo_id,
+        None,
+        shared_pass_requires_chronology(),
+        &|_| {},
+    )
 }
 
 fn run_phase_a_with(
@@ -5665,19 +5808,35 @@ fn run_phase_a_with(
     git: Option<&GitBinary>,
     project_id: Option<i64>,
     force_probe: bool,
+    probe_repo: Option<i64>,
+    focus_repo: Option<i64>,
     require_chronology: bool,
+    observe: &dyn Fn(super::ProjectSyncObservation),
 ) -> SharedSync {
+    use super::{ProjectSyncObservation, ProjectSyncStage};
     let mut sync = SharedSync::empty();
+    sync.requested_project = project_id;
     let Some(git) = git else {
         return sync;
     };
-    let repos = match db.list_all_repos() {
+    let mut repos = match db.list_all_repos() {
         Ok(r) => r,
         Err(_) => return sync,
     };
+    if let Some(id) = focus_repo {
+        if let Some(index) = repos.iter().position(|repo| repo.id == id) {
+            repos[..=index].rotate_right(1);
+        }
+    }
+    let req_neighbors = project_id
+        .map(|id| super::project_sync::local_req_git_neighbors(db, id))
+        .unwrap_or_default();
     let login = db.github_login();
     let now = unix_now();
     for mut repo in repos {
+        if probe_repo.is_some_and(|id| id != repo.id) {
+            continue;
+        }
         let Some(gh) = repo.github_name.clone() else {
             continue;
         };
@@ -5699,7 +5858,18 @@ fn run_phase_a_with(
         // for a pre-repath path (or the reverse).
         let guard = specs_policy_guard(repo.id);
         let mut lifecycle_gen = {
-            let _g = guard.lock().unwrap();
+            let _g = match guard.try_lock() {
+                Ok(lock) => lock,
+                Err(_) if focus_repo == Some(repo.id) => {
+                    observe(ProjectSyncObservation::Stage(
+                        ProjectSyncStage::WaitingForRepo,
+                    ));
+                    let lock = guard.lock().unwrap();
+                    observe(ProjectSyncObservation::Stage(ProjectSyncStage::SharedRefs));
+                    lock
+                }
+                Err(_) => guard.lock().unwrap(),
+            };
             match db.get_repository(repo.id).ok().and_then(|r| r.local_path) {
                 // Unconditional: `Path` equality normalizes separators and
                 // `.` components while the generation key is the LITERAL
@@ -5723,11 +5893,12 @@ fn run_phase_a_with(
         let Ok(state) = db.get_shared_state(repo.id) else {
             continue;
         };
-        let in_project = project_id.is_some() && repo.project_id == project_id;
+        let in_scope = project_id.is_some()
+            && (repo.project_id == project_id || req_neighbors.contains(&repo.id));
         let owned_by_me = login.as_deref().is_some_and(|l| ss::repo_owner_is(&gh, l));
 
         if state.shared_mode {
-            if !in_project {
+            if !in_scope {
                 continue;
             }
             let Some(login) = login.as_deref() else {
@@ -5747,8 +5918,13 @@ fn run_phase_a_with(
                 &root,
                 login,
                 lifecycle_gen,
-                false,
+                Some(if focus_repo == Some(repo.id) {
+                    FetchMode::Explicit
+                } else {
+                    FetchMode::Always
+                }),
                 require_chronology,
+                &|id| observe(ProjectSyncObservation::OwnerFetched(id)),
             );
             pass.seal_lifecycle_gen(lifecycle_gen);
             sync.passes.push(pass);
@@ -5776,14 +5952,17 @@ fn run_phase_a_with(
             continue;
         }
         let known = state.shared_role.is_some();
-        if known && !in_project {
+        let pending_probe = force_probe
+            && (probe_repo.is_some() || repo.project_id.is_none())
+            && state.shared_role.as_deref() == Some("pending");
+        if known && !in_scope && !pending_probe {
             continue;
         }
         // A repo that was shared and is not any more may still have a clean-up to
         // finish (the contributor's own branch still tracks `.sdh/`): that is read
         // from facts and retried on every sync, not on the probe's schedule.
         if !known
-            && in_project
+            && in_scope
             && ss::read_shared_import(db, repo.id)
                 .pinned_dev_branch
                 .is_some()
@@ -5805,7 +5984,9 @@ fn run_phase_a_with(
                 continue;
             }
         }
-        let mode = if known {
+        let mode = if probe_repo.is_some() || focus_repo == Some(repo.id) {
+            FetchMode::Explicit
+        } else if known {
             FetchMode::Always
         } else {
             FetchMode::Probe
@@ -5881,16 +6062,24 @@ fn new_pass(repo: &Repository, root: &Path, login: &str) -> RepoPass {
 
 /// `git fetch origin`, unless this repo was fetched less than 30 s ago.
 fn fetch_into(git: &GitBinary, pass: &mut RepoPass, mode: FetchMode) {
-    if !net_slot(NetKind::Fetch, pass.repo.id, &pass.root, min_net_interval()) {
+    let interval = if mode == FetchMode::Explicit {
+        Duration::ZERO
+    } else {
+        min_net_interval()
+    };
+    if !net_slot(NetKind::Fetch, pass.repo.id, &pass.root, interval) {
         return;
     }
     let guard = specs_policy_guard(pass.repo.id);
     let _hold = guard.lock().unwrap();
     match git_sync::fetch_shared_heads(git, &pass.root) {
-        Ok(()) => pass.fetched = true,
+        Ok(()) => {
+            pass.fetched = true;
+            pass.force_push_slot |= mode == FetchMode::Explicit;
+        }
         Err(e) => {
             pass.net_ok = false;
-            if mode == FetchMode::Always {
+            if mode != FetchMode::Probe {
                 pass.note(SharedStatus::FetchFailed, e.to_string());
             }
         }
@@ -5960,8 +6149,9 @@ pub(crate) fn deliver_rule_proposals(
         root,
         &login,
         generation,
-        true,
+        None,
         require_chronology,
+        &|_| {},
     );
     let still_pending = || {
         db.list_rule_acceptances(repo.id)
@@ -6037,8 +6227,9 @@ fn phase_a_main(
     root: &Path,
     login: &str,
     gen0: u64,
-    prefetched: bool,
+    fetch_mode: Option<FetchMode>,
     require_chronology: bool,
+    owner_fetched: &dyn Fn(i64),
 ) -> RepoPass {
     let mut pass = new_pass(repo, root, login);
     pass.require_chronology = require_chronology;
@@ -6046,7 +6237,6 @@ fn phase_a_main(
     pass.role = Some(Role::Main);
     pass_role_transition(&mut pass, db, Some("main"), gen0);
     let expected = gen0 + u64::from(pass.own_bumps);
-    register_driver(git, &mut pass, expected);
     let owner_branch = own_branch_of(db, repo.id);
     if let Some(branch) = &owner_branch {
         if let Err(e) = remember_published_owner_branch(db, git, repo.id, root, branch, expected) {
@@ -6054,12 +6244,16 @@ fn phase_a_main(
             return pass;
         }
     }
-    if prefetched {
+    if let Some(mode) = fetch_mode {
+        fetch_into(git, &mut pass, mode);
+        if pass.fetched && owner_branch.is_some() && lifecycle_is_current(repo.id, root, expected) {
+            owner_fetched(repo.id);
+        }
+    } else {
         pass.fetched = true;
         pass.force_push_slot = true;
-    } else {
-        fetch_into(git, &mut pass, FetchMode::Always);
     }
+    register_driver(git, &mut pass, expected);
     let admins = ss::AdminVerified::load(db);
     // The main's own trust may rest on an administrator verification (an
     // organization's repo): ask the frontend to (re)verify this login on every
@@ -6100,11 +6294,13 @@ fn phase_a_main(
                     result.map(|_| ())
                 })();
                 if let Err(e) = topology {
-                    pass.issue(
-                        repo_issue(Code::ManagedFileFailed, repo)
-                            .target(super::topology::PATH)
-                            .detail(e),
-                    );
+                    if e != super::topology::PublicationStatus::Checking.message() {
+                        pass.issue(
+                            repo_issue(Code::ManagedFileFailed, repo)
+                                .target(super::topology::PATH)
+                                .detail(e),
+                        );
+                    }
                 }
             }
         }
@@ -6221,7 +6417,7 @@ fn phase_a_foreign(
         Ok(f) => f,
         Err(e) => {
             topology_unavailable("source owner structure is unavailable");
-            if mode == FetchMode::Always {
+            if mode != FetchMode::Probe {
                 pass.issue(
                     repo_issue(Code::ManagedFileFailed, repo)
                         .target(STRUCTURE_REL_PATH)
@@ -6327,7 +6523,9 @@ fn phase_a_foreign(
                 if !observation_current {
                     return None;
                 }
-                if s.topology.is_some() || super::topology::has_source(db, repo.id).unwrap_or(false)
+                if s.topology.is_some()
+                    && ss::derive_role(Some(&s), Some(login)) == Some(Role::Contributor)
+                    || super::topology::has_source(db, repo.id).unwrap_or(false)
                 {
                     let result = if pass.fetched {
                         (|| {
@@ -6397,7 +6595,7 @@ fn phase_a_foreign(
                     pass.recipients = clean_recipients(vec![main_dev]);
                 }
             }
-            if role == Role::Pending {
+            if role == Role::Pending && !pass.require_chronology {
                 pass.note(SharedStatus::PendingApproval, "");
             }
             if role == Role::Contributor {
@@ -7288,6 +7486,7 @@ fn repair_published_history(
     };
     let mut holds = BTreeSet::new();
     for (branch, tip) in &pinned {
+        origin.check_held_tip(git, root, Some(branch), tip)?;
         let branch_marker = protocol_blob(git, root, tip)?;
         if marker_to_install.is_none()
             && !same_branch(branch, dev_branch)
@@ -7394,6 +7593,19 @@ fn after_fetch(db: &AppDb, git: &GitBinary, pass: &mut RepoPass, gen0: u64) {
         // branch resets AND the import/canon tail. The pass seals stale at
         // `finish` regardless (T-000243 review, fourteenth pass).
         if lifecycle_is_current(pass.repo.id, &pass.root, gen0 + u64::from(pass.own_bumps)) {
+            if pass.require_chronology && role == Role::Pending {
+                // A request is committed on the fetched owner ref, not the checkout.
+                match maintenance::publish_pending_request(db, git, pass) {
+                    Ok(true) => pass.note(SharedStatus::PendingApproval, ""),
+                    Ok(false) => {}
+                    Err(e) => pass.issue(
+                        repo_issue(Code::ManagedFileFailed, &pass.repo)
+                            .target(REQUESTS_REL_DIR)
+                            .detail(e),
+                    ),
+                }
+                return;
+            }
             // T-000248: the current branch, the tree readiness and the policy
             // pathspec are read under the same hold that mutates — a repath
             // or a foreign checkout between the fetch and the merge must not
@@ -7405,19 +7617,6 @@ fn after_fetch(db: &AppDb, git: &GitBinary, pass: &mut RepoPass, gen0: u64) {
                 return;
             }
             if pass.require_chronology {
-                // Keep the existing explicit join action, but do not make
-                // its announcement a carrier for clocked files.
-                if pass.role == Some(Role::Pending) {
-                    if let Err(e) = maintenance::publish_pending_request(db, git, pass) {
-                        pass.issue(
-                            repo_issue(Code::ManagedFileFailed, &pass.repo)
-                                .target(REQUESTS_REL_DIR)
-                                .detail(e),
-                        );
-                        pass.halt = true;
-                    }
-                    return;
-                }
                 if let Err(reason) = maintenance::require_published(db, git, &pass.repo, &pass.root)
                 {
                     report_clock_diags(pass, vec![chronology_proof(reason)]);
@@ -9877,6 +10076,24 @@ impl SharedSync {
                 );
             }
             let issues = std::mem::take(&mut pass.issues);
+            if let Some(project) = self.requested_project {
+                if pass.require_chronology
+                    && !stale
+                    && !pass.cancelled
+                    && pass.net_ok
+                    && matches!(pass.role, Some(Role::Main | Role::Contributor))
+                {
+                    if issues
+                        .iter()
+                        .any(|i| i.code == Code::SharedChronologyDeferred)
+                        || pass.halt && pass.committed
+                    {
+                        maintenance::defer_project(&pass, project);
+                    } else if !pass.halt && pass.fetched {
+                        maintenance::forget_project(pass.repo.id, project);
+                    }
+                }
+            }
             // A presentation filter must not settle the delivery queue. An
             // incomplete replay or a newly published repair needs a new pass.
             let mut retry =
@@ -10364,6 +10581,10 @@ fn revalidate_pass_under_guard(db: &AppDb, git: &GitBinary, pass: &mut RepoPass)
 
 fn phase_b_repo(db: &AppDb, git: &GitBinary, pass: &mut RepoPass) {
     let Some(role) = pass.role else { return };
+    if pass.require_chronology && role == Role::Pending {
+        revalidate_pass_under_guard(db, git, pass);
+        return;
+    }
     // T-000243 review: one coherent policy snapshot for the whole
     // policy-sensitive half of the pass. The CALLER (`SharedSync::finish`)
     // holds the per-repo guard from here to the status settlement — the
@@ -10394,11 +10615,6 @@ fn phase_b_repo(db: &AppDb, git: &GitBinary, pass: &mut RepoPass) {
         return;
     }
     if pass.require_chronology {
-        // The pending helper already published its request in phase A.
-        // It has no document authority, but its pending status can settle.
-        if role == Role::Pending {
-            return;
-        }
         if let Err(reason) = maintenance::require_published(db, git, &pass.repo, &pass.root) {
             report_clock_diags(pass, vec![chronology_proof(reason)]);
             return;
@@ -10591,6 +10807,9 @@ fn phase_b_repo(db: &AppDb, git: &GitBinary, pass: &mut RepoPass) {
     // Inert pre-activation; from the first v1.25.0 pass the honest times
     // accumulate for the activation baseline to inherit.
     let mut held_clocks = BTreeSet::new();
+    if let Some((_, _, origin)) = &history_context {
+        held_clocks.extend(origin.held.iter().cloned());
+    }
     if let Some(residue) = pass.activation_residue.as_ref() {
         if let Err(e) = residue.verify(git) {
             pass.issue(
@@ -10827,6 +11046,7 @@ fn phase_b_repo(db: &AppDb, git: &GitBinary, pass: &mut RepoPass) {
             &approved,
             &catalogs,
             &held_clocks,
+            history_context.as_ref().map(|(_, _, origin)| origin),
             migrate_clocks,
         );
     }
@@ -11097,6 +11317,7 @@ fn push_recipients(
     approved: &[String],
     catalogs: &Option<ProposalSnapshot>,
     held_clocks: &BTreeSet<String>,
+    origin: Option<&edit_history::ActivationOrigin>,
     migrate_clocks: bool,
 ) {
     let root = pass.root.clone();
@@ -11418,6 +11639,26 @@ fn push_recipients(
     });
     if onto_remote.is_empty() {
         return;
+    }
+    if let Some(origin) = origin.filter(|o| !o.held.is_empty()) {
+        for (branch, candidate) in &onto_remote {
+            let result = fetched_tips[branch]
+                .as_deref()
+                .ok_or_else(|| format!("origin/{branch}: missing destination for disputed REQs"))
+                .and_then(|before| {
+                    edit_history::require_held_unchanged(
+                        git,
+                        &root,
+                        before,
+                        candidate,
+                        &origin.held,
+                    )
+                });
+            if let Err(error) = result {
+                report_clock_diags(pass, vec![error]);
+                return;
+            }
+        }
     }
     if !net_slot(NetKind::Push, pass.repo.id, &root, min_net_interval()) && !pass.force_push_slot {
         return;
@@ -13757,7 +13998,17 @@ pub(super) fn fixture_activate_chronology(
             ));
         }
     }
-    let mut pass = phase_a_main(db, git, &repo, &root, &login, generation, true, false);
+    let mut pass = phase_a_main(
+        db,
+        git,
+        &repo,
+        &root,
+        &login,
+        generation,
+        None,
+        false,
+        &|_| {},
+    );
     pass.seal_lifecycle_gen(generation);
     let mut sync = SharedSync::empty();
     sync.passes.push(pass);
@@ -14465,8 +14716,8 @@ fn app_versions_at(git: &GitBinary, root: &Path, rev: &str) -> HashMap<String, S
 
 /// Owner's view (T-000237): per participant, the time of the newest commit with
 /// their `SDH-Participant` trailer on their own branch or on the owner's dev
-/// branch, plus (T-000190) the app version their install last published on the
-/// dev branch. Does not fetch: the sync does.
+/// branch, plus the app version on their own enrolled branch (owner and
+/// pending participants use dev). Does not fetch: the sync does.
 pub fn participants_activity(
     db: &AppDb,
     git: &GitBinary,
@@ -14504,7 +14755,9 @@ pub fn participants_activity(
             .max();
         seen.insert(p.login.to_ascii_lowercase());
         rows.push(ParticipantActivity {
-            app_version: version_of(&p.login),
+            app_version: history_version(git, root, &remote_ref(&p.branch), &p.login)
+                .ok()
+                .flatten(),
             last_at: last.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
             login: p.login.clone(),
         });
@@ -14936,6 +15189,7 @@ mod tests {
             &[],
             &None,
             &BTreeSet::new(),
+            None,
             false,
         );
         assert_eq!(
@@ -14961,6 +15215,7 @@ mod tests {
             &[],
             &None,
             &BTreeSet::new(),
+            None,
             false,
         );
         assert_eq!(fx.remote_file(branch, path).as_deref(), Some("accepted\n"));
@@ -17448,6 +17703,34 @@ mod tests {
         let want = Some(env!("CARGO_PKG_VERSION").to_string());
         assert_eq!(by_login.get("owner"), Some(&want));
         assert_eq!(by_login.get("helper"), Some(&want));
+
+        let tip = git_sync::commit_files_onto_rev(
+            &gb(),
+            &fx.main_dir,
+            &g(&fx.main_dir, &["rev-parse", "origin/helper-dev"]),
+            &[FileChange {
+                rel_path: app_version_rel_path("helper").into(),
+                content: Some(FileContent::Bytes(
+                    b"{\"app_version\":\"9.1.0\"}\n".to_vec(),
+                )),
+            }],
+            "publish participant update",
+            SDH_COMMIT_NAME,
+            SDH_COMMIT_EMAIL,
+        )
+        .unwrap()
+        .unwrap();
+        g(
+            &fx.main_dir,
+            &["update-ref", "refs/remotes/origin/helper-dev", &tip],
+        );
+        let rows = participants_activity(&fx.main_db, &gb(), fx.main_repo).unwrap();
+        let helper = rows.iter().find(|row| row.login == "helper").unwrap();
+        assert_eq!(helper.app_version.as_deref(), Some("9.1.0"));
+        assert_eq!(
+            app_versions_at(&gb(), &fx.main_dir, "origin/dev").get("helper"),
+            want.as_ref()
+        );
     }
 
     // ----- owner side ---------------------------------------------------------

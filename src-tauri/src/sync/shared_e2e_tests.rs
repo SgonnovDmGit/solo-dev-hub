@@ -47,6 +47,330 @@ use tempfile::TempDir;
 
 const ZERO: &str = "0000000000000000000000000000000000000000";
 
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn discovered_pending_helper_retries_without_a_local_project() {
+    let mut w = World::new();
+    w.auto_activate = false;
+    let fx = &w.fx;
+    let git = gb();
+    fx.main_db
+        .update_project_type(fx.project_id, "microservice")
+        .unwrap();
+    w.owner_shares();
+    let mut structure: ss::ProjectStructure =
+        serde_json::from_str(&fx.remote_file("dev", ss::STRUCTURE_REL_PATH).unwrap()).unwrap();
+    structure.topology = Some(super::topology::Pointer {
+        format: 1,
+        project_uuid: uuid::Uuid::new_v4(),
+        anchor: "owner/api".into(),
+        dev_ref: "dev".into(),
+    });
+    write(
+        &fx.main_dir,
+        ss::STRUCTURE_REL_PATH,
+        &ss::serialize_structure(&structure),
+    );
+    g(&fx.main_dir, &["add", "--", ss::STRUCTURE_REL_PATH]);
+    g(&fx.main_dir, &["commit", "-qm", "publish topology pointer"]);
+    g(&fx.main_dir, &["push", "-q", "origin", "dev"]);
+
+    let _writer = fixture_writer_version_guard(env!("CARGO_PKG_VERSION"));
+    maintain_chronology(&fx.helper_db, &git, fx.helper_repo);
+    assert_eq!(
+        shared_role(&fx.helper_db, fx.helper_repo).as_deref(),
+        Some("pending")
+    );
+    assert!(fx
+        .helper_db
+        .get_repository(fx.helper_repo)
+        .unwrap()
+        .project_id
+        .is_none());
+    write(&fx.helper_dir, "README.md", "staged private work\n");
+    g(&fx.helper_dir, &["add", "--", "README.md"]);
+    write(&fx.helper_dir, "README.md", "unstaged private work\n");
+    let path = ".sdh/requests/helper.json";
+    assert!(fx.remote_file("dev", path).is_none());
+
+    let hook = fx.origin.join("hooks/pre-receive");
+    fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let probe = || {
+        crate::sync::project_sync::probe_shared_repos_scope(
+            &fx.helper_db,
+            Some(w.helper_home.path().to_path_buf()),
+            Some(fx.helper_repo),
+        )
+        .unwrap()
+    };
+    let refused = probe();
+    assert!(
+        refused
+            .errors
+            .iter()
+            .any(|issue| issue.target.as_deref() == Some(".sdh/requests")),
+        "the explicit probe must retry an already discovered helper: {refused:?}"
+    );
+    assert!(fx.remote_file("dev", path).is_none());
+    assert_ne!(fx.helper_status().as_deref(), Some("pending_approval"));
+
+    fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+    let before = fx.remote_rev("dev").unwrap();
+    maintain_chronology(&fx.helper_db, &git, fx.helper_repo);
+    assert_eq!(fx.remote_rev("dev").as_deref(), Some(before.as_str()));
+    assert!(probe()
+        .errors
+        .iter()
+        .all(|issue| issue.code == crate::models::SyncIssueCode::SharedPendingApproval));
+    assert_eq!(fx.helper_status().as_deref(), Some("pending_approval"));
+    let tip = fx.remote_rev("dev").unwrap();
+    assert_eq!(g(&fx.origin, &["diff", "--name-only", &before, &tip]), path);
+    assert!(probe().errors.is_empty());
+    assert_eq!(fx.remote_rev("dev").as_deref(), Some(tip.as_str()));
+    assert_eq!(
+        g(&fx.helper_dir, &["show", ":README.md"]),
+        "staged private work"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.helper_dir.join("README.md")).unwrap(),
+        "unstaged private work\n"
+    );
+
+    assert!(list_join_requests(&fx.main_db, Some(&git), fx.main_repo)
+        .unwrap()
+        .is_empty());
+    let notifications = std::cell::Cell::new(0);
+    let guard = specs_policy_guard(fx.main_repo);
+    let busy = RefCell::new(Some(guard.lock().unwrap()));
+    let resumed = std::cell::Cell::new(false);
+    let started = std::time::Instant::now();
+    with_recent_fetch(fx.main_repo, &fx.main_dir, || {
+        crate::sync::project_sync::run_project_sync_pipeline(
+            &fx.main_db,
+            fx.project_id,
+            Some(w.owner_home.path().to_path_buf()),
+            false,
+            Some(fx.main_repo),
+            &|observation| match observation {
+                super::ProjectSyncObservation::Stage(stage) => {
+                    match stage {
+                        super::ProjectSyncStage::WaitingForRepo => {
+                            drop(busy.borrow_mut().take().expect("release the busy checkout"));
+                        }
+                        super::ProjectSyncStage::SharedRefs if busy.borrow().is_none() => {
+                            resumed.set(true)
+                        }
+                        _ => {}
+                    }
+                    if matches!(stage, super::ProjectSyncStage::Docs) {
+                        assert_eq!(notifications.get(), 1, "document sync has not started yet");
+                    }
+                    eprintln!("owner sync at {:?}: {:?}", stage, started.elapsed());
+                }
+                super::ProjectSyncObservation::OwnerFetched(id) => {
+                    assert!(
+                        resumed.get(),
+                        "fetch follows a visible wait for the repository"
+                    );
+                    assert_eq!(id, fx.main_repo);
+                    let seen = list_join_requests(&fx.main_db, Some(&git), id).unwrap();
+                    assert_eq!(seen.len(), 1);
+                    assert_eq!(seen[0].branch, "helper-dev");
+                    notifications.set(notifications.get() + 1);
+                    eprintln!("owner sees request after fetch: {:?}", started.elapsed());
+                }
+            },
+        )
+    })
+    .unwrap();
+    assert_eq!(notifications.get(), 1);
+    eprintln!("full owner sync: {:?}", started.elapsed());
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn pending_helper_publishes_from_a_detached_checkout_without_touching_it() {
+    let mut w = World::new();
+    w.auto_activate = false;
+    let fx = &w.fx;
+    fx.main_db
+        .update_project_type(fx.project_id, "microservice")
+        .unwrap();
+    w.owner_shares();
+    g(&fx.helper_dir, &["checkout", "-q", "--detach"]);
+    let head = g(&fx.helper_dir, &["rev-parse", "HEAD"]);
+    let request = ".sdh/requests/helper.json";
+    assert!(fx.remote_file("dev", request).is_none());
+
+    let hook = fx.origin.join("hooks/pre-receive");
+    fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // The previous release could persist this status before a request landed.
+    fx.helper_db
+        .set_shared_status_with_detail(fx.helper_repo, Some("pending_approval"), None)
+        .unwrap();
+    let writer = fixture_writer_version_guard(env!("CARGO_PKG_VERSION"));
+    let refused = w.sync_helper();
+    assert!(fx.remote_file("dev", request).is_none());
+    assert_ne!(
+        fx.helper_status().as_deref(),
+        Some("pending_approval"),
+        "{refused:?}"
+    );
+    assert!(refused
+        .errors
+        .iter()
+        .any(|issue| issue.target.as_deref() == Some(".sdh/requests")));
+
+    fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+    let result = w.sync_helper();
+    let published = fx.remote_file("dev", request);
+    assert_eq!(
+        published.is_some(),
+        fx.helper_status().as_deref() == Some("pending_approval"),
+        "the sender must not report a sent request before publication: {result:?}"
+    );
+    let request: ss::JoinRequest =
+        serde_json::from_str(&published.expect("published request")).unwrap();
+    assert_eq!(request.branch, "helper-dev");
+    assert_eq!(g(&fx.helper_dir, &["rev-parse", "HEAD"]), head);
+    assert_eq!(fx.remote_rev("helper-dev"), None);
+    drop(writer);
+
+    w.sync_owner();
+    let seen = list_join_requests(&fx.main_db, Some(&gb()), fx.main_repo).unwrap();
+    assert_eq!(seen, vec![request]);
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn parent_sync_publishes_local_req_to_the_connected_shared_microservice() {
+    let mut w = World::new();
+    // This regression isolates cross-project selection from activation.
+    w.auto_activate = false;
+    let fx = &w.fx;
+    let db = &fx.main_db;
+    db.update_project_type(fx.project_id, "microservice")
+        .unwrap();
+    let parent = db.create_project("Parent", None, "standard").unwrap();
+    db.connect_microservice(parent.id, fx.project_id).unwrap();
+    let parent_root = fx._tmp.path().join("parent");
+    fs::create_dir(&parent_root).unwrap();
+    let repo = db
+        .upsert_repository("Owner/parent", None, None, None, None, None)
+        .unwrap();
+    let repo = db.bump_repo_id(repo.id);
+    db.assign_repository(repo, Some(parent.id), Some("server"))
+        .unwrap();
+    db.set_repo_local_path(repo, parent_root.to_str()).unwrap();
+    w.owner_shares();
+
+    let name = "REQ-247_parent-to-microservice.md";
+    let inbox = format!("docs/InOutBox/inbox/parent/{name}");
+    let body = "Exact parent REQ\n";
+    write(
+        &parent_root,
+        &format!("docs/InOutBox/outbox/api/{name}"),
+        body,
+    );
+    assert!(fx.remote_file("dev", &inbox).is_none());
+    let result = run_project_sync_with_activation(
+        db,
+        parent.id,
+        Some(w.owner_home.path().to_path_buf()),
+        false,
+    )
+    .unwrap();
+    assert_eq!(fs::read_to_string(fx.main_dir.join(&inbox)).unwrap(), body);
+    assert_eq!(
+        fx.remote_file("dev", &inbox).as_deref(),
+        Some(body),
+        "{result:?}; status={}, local={}, remote={}, last commit={}",
+        g(
+            &fx.main_dir,
+            &["status", "--short", "--ignored", "--", &inbox]
+        ),
+        g(&fx.main_dir, &["rev-parse", "HEAD"]),
+        fx.remote_rev("dev").unwrap(),
+        g(&fx.main_dir, &["log", "-1", "--format=%s", "--name-status"]),
+    );
+    w.check_origin();
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn contributor_parent_sync_updates_a_stale_service_checkout_and_delivers_once() {
+    let w = World::new();
+    let fx = &w.fx;
+    fx.main_db
+        .update_project_type(fx.project_id, "microservice")
+        .unwrap();
+    w.join();
+    let git = gb();
+    let sender = fx._tmp.path().join("parent");
+    let reader = fx._tmp.path().join("parent-reader");
+    fs::create_dir(&sender).unwrap();
+    g(&sender, &["init", "-qb", "dev"]);
+    configure(&sender);
+    g(&sender, &["commit", "--allow-empty", "-qm", "parent"]);
+    g(fx._tmp.path(), &["clone", "-q", "parent", "parent-reader"]);
+    let connect = |db: &AppDb, service: i64, root: &Path| {
+        let parent = db.create_project("Parent", None, "standard").unwrap();
+        let repo = db
+            .upsert_repository("Owner/parent", None, None, None, None, None)
+            .unwrap();
+        let id = db.bump_repo_id(repo.id);
+        db.assign_repository(id, Some(parent.id), Some("server"))
+            .unwrap();
+        db.set_repo_local_path(id, root.to_str()).unwrap();
+        db.connect_microservice(parent.id, service).unwrap();
+        parent.id
+    };
+    let service = fx.helper_db.get_repository(fx.helper_repo).unwrap();
+    let project = connect(&fx.helper_db, service.project_id.unwrap(), &sender);
+
+    let prior = "docs/InOutBox/inbox/other/REQ-001_existing.md";
+    write(&fx.main_dir, prior, "published while the helper was away\n");
+    w.sync_owner();
+    assert!(fx.remote_file("helper-dev", prior).is_some());
+    assert!(!fx.helper_dir.join(prior).exists());
+    connect(&fx.main_db, fx.project_id, &reader);
+
+    let body = "One click, exact bytes\n";
+    let inbox = "docs/InOutBox/inbox/parent/REQ-284_cross-project.md";
+    write(
+        &sender,
+        "docs/InOutBox/outbox/api/REQ-284_cross-project.md",
+        body,
+    );
+    let result = run_project_sync_in(
+        &fx.helper_db,
+        project,
+        Some(w.helper_home.path().to_owned()),
+    )
+    .unwrap();
+    assert!(fx.helper_dir.join(prior).exists(), "{result:?}");
+    for branch in ["helper-dev", "dev"] {
+        assert_eq!(
+            fx.remote_file(branch, inbox).as_deref(),
+            Some(body),
+            "{branch}: {result:?}"
+        );
+    }
+    maintain_chronology(&fx.main_db, &git, fx.main_repo);
+    assert_eq!(fs::read_to_string(fx.main_dir.join(inbox)).unwrap(), body);
+    w.check_origin();
+}
+
 // ---------------------------------------------------------------------------
 // The merge-driver shim
 // ---------------------------------------------------------------------------
@@ -1457,6 +1781,246 @@ fn automatic_activation_retries_verified_residue_without_publishing_it() {
 
 #[test]
 #[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn disputed_initial_req_keeps_both_branches_while_a_new_req_reaches_the_other_checkout() {
+    use crate::sync::autocommit::{SDH_COMMIT_EMAIL, SDH_COMMIT_NAME};
+    use crate::sync::edit_clocks::PROTOCOL_PATH;
+    let mut w = World::new();
+    w.auto_activate = false;
+    let fx = &w.fx;
+    let git = gb();
+    let a = &fx.main_dir;
+    let b = &fx.helper_dir;
+    let old = "docs/InOutBox/inbox/client/REQ-018_old.md";
+    let reply = "docs/InOutBox/inbox/client/REQ-018_old.response.md";
+    let new = "docs/InOutBox/inbox/client/REQ-191_new.md";
+    let independent = "docs/InOutBox/outbox/second/REQ-018_old.md";
+    let old_delivery = "docs/InOutBox/inbox/client/REQ-190_carried.md";
+    let api = "docs/microservice-api/router/admin.md";
+    let commit = |dir: &Path, subject: &str, login: Option<&str>| {
+        g(dir, &["add", "-f", "--", "docs"]);
+        let msg = login.map_or_else(
+            || subject.to_string(),
+            |l| format!("{subject}\n\nSDH-Participant: {l}"),
+        );
+        g(
+            dir,
+            &[
+                "-c",
+                &format!("user.name={SDH_COMMIT_NAME}"),
+                "-c",
+                &format!("user.email={SDH_COMMIT_EMAIL}"),
+                "commit",
+                "-qm",
+                &msg,
+            ],
+        );
+    };
+    write(a, api, "legacy mirror\n");
+    write(a, "docs/my_api/client.md", "not a mirror\n");
+    commit(a, "chore(sdh-sync): sync cross-repo files", None);
+    configure_shared_mode(&fx.main_db, &git, fx.main_repo, true, true).unwrap();
+    write(
+        a,
+        ".sdh/requests/helper.json",
+        r#"{"login":"helper","branch":"helper-dev"}"#,
+    );
+    approve_join_request(&fx.main_db, Some(&git), fx.main_repo, "helper").unwrap();
+    let transport = "chore(sdh-sync): sync shared files";
+    write(a, old, "old\n");
+    commit(a, transport, Some("owner"));
+    g(a, &["push", "-q", "origin", "dev"]);
+    g(b, &["fetch", "-q", "origin"]);
+    g(b, &["merge", "-q", "--ff-only", "origin/dev"]);
+    fs::remove_file(b.join(old)).unwrap();
+    commit(b, transport, Some("helper"));
+    write(a, reply, "answer\n");
+    commit(a, transport, Some("owner"));
+    for (dir, branch) in [(a, "dev"), (b, "helper-dev")] {
+        write(dir, old_delivery, "already delivered\n");
+        commit(
+            dir,
+            "chore(sdh-sync): deliver pending requirements",
+            Some("owner"),
+        );
+        g(dir, &["push", "-q", "origin", branch]);
+    }
+    let _writer = fixture_writer_version_guard("1.26.2");
+    let owner = || maintain_chronology(&fx.main_db, &git, fx.main_repo);
+    let helper = || maintain_chronology(&fx.helper_db, &git, fx.helper_repo);
+    let client_root = fx._tmp.path().join("client");
+    fs::create_dir(&client_root).unwrap();
+    let client = fx
+        .main_db
+        .insert_local_repository(
+            client_root.to_str().unwrap(),
+            "client",
+            Some(fx.project_id),
+            Some("client"),
+        )
+        .unwrap();
+    fx.main_db.bump_repo_id(client.id);
+    write(
+        &client_root,
+        "docs/InOutBox/outbox/api/REQ-018_old.md",
+        "not authoritative\n",
+    );
+    write(
+        &client_root,
+        "docs/InOutBox/outbox/api/REQ-018_old.impl.md",
+        "",
+    );
+    write(
+        &client_root,
+        "docs/InOutBox/outbox/api/REQ-191_new.md",
+        "independent\n",
+    );
+    let resume = || {
+        resume_verified_projects(
+            &fx.main_db,
+            fx.main_repo,
+            Some(w.owner_home.path().to_path_buf()),
+        )
+    };
+    let result = w.sync_owner();
+    assert_eq!(fs::read_to_string(a.join(old)).unwrap(), "old\n");
+    assert!(!resume());
+    assert!(fx.remote_file("dev", new).is_none());
+    owner();
+    helper();
+    helper();
+    owner();
+    assert!(
+        fx.remote_file("dev", PROTOCOL_PATH).is_some(),
+        "{:?}",
+        maintenance_status(&fx.main_db, fx.main_repo)
+    );
+    owner();
+    owner();
+    helper();
+    let check = || {
+        assert_eq!(fx.remote_file("dev", old).as_deref(), Some("old\n"));
+        assert_eq!(fx.remote_file("dev", reply).as_deref(), Some("answer\n"));
+        assert!(fx.remote_file("helper-dev", old).is_none());
+        assert!(fx.remote_file("helper-dev", reply).is_none());
+        assert!(!b.join(old).exists() && !b.join(reply).exists());
+        for branch in ["dev", "helper-dev"] {
+            let files = g(
+                &fx.origin,
+                &[
+                    "ls-tree",
+                    "-r",
+                    "--name-only",
+                    branch,
+                    "--",
+                    ".sdh/edit-clocks",
+                ],
+            );
+            for path in [old, reply, "docs/InOutBox/inbox/client/REQ-018_old.impl.md"] {
+                for journal in crate::sync::edit_clocks::ledger_locations(path) {
+                    assert!(!files.lines().any(|p| p == journal), "{branch}: {journal}");
+                }
+            }
+            assert_eq!(
+                fx.remote_file(branch, old_delivery).as_deref(),
+                Some("already delivered\n")
+            );
+            assert_eq!(
+                fx.remote_file(branch, api).as_deref(),
+                Some("legacy mirror\n")
+            );
+        }
+    };
+    check();
+    assert!(
+        resume(),
+        "{result:?}; {:?}",
+        maintenance_status(&fx.main_db, fx.main_repo)
+    );
+    assert!(!resume(), "the project continuation is consumed once");
+    assert_eq!(fs::read_to_string(a.join(old)).unwrap(), "old\n");
+    assert!(client_root
+        .join("docs/InOutBox/outbox/api/REQ-018_old.impl.md")
+        .exists());
+    for branch in ["dev", "helper-dev"] {
+        assert_eq!(
+            fx.remote_file(branch, new).as_deref(),
+            Some("independent\n"),
+            "{result:?}; {:?}",
+            maintenance_status(&fx.main_db, fx.main_repo)
+        );
+    }
+    helper();
+    assert_eq!(fs::read_to_string(b.join(new)).unwrap(), "independent\n");
+    check();
+    write(b, independent, "a different peer and direction\n");
+    let result = w.sync_helper();
+    assert!(result.errors.is_empty(), "{result:?}");
+    for branch in ["helper-dev", "dev"] {
+        assert_eq!(
+            fx.remote_file(branch, independent).as_deref(),
+            Some("a different peer and direction\n"),
+            "{branch}: {result:?}"
+        );
+    }
+    check();
+    w.sync_owner();
+    check();
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn queued_req_confirmation_closes_only_after_recipient_verification() {
+    use super::local_req_closure::{confirm, ConfirmOutcome};
+
+    let mut w = World::new();
+    w.auto_activate = false;
+    let fx = &w.fx;
+    let db = &fx.main_db;
+    let root = fx._tmp.path().join("client");
+    fs::create_dir(&root).unwrap();
+    let client = db
+        .insert_local_repository(
+            root.to_str().unwrap(),
+            "client",
+            Some(fx.project_id),
+            Some("client"),
+        )
+        .unwrap();
+    let client_id = db.bump_repo_id(client.id);
+    w.owner_shares();
+    let client = db.get_repository(client_id).unwrap();
+    let recipient = db.get_repository(fx.main_repo).unwrap();
+    let name = "REQ-141_exact.md";
+    let inbox = "docs/InOutBox/inbox/client/REQ-141_exact.md";
+    let outbox = "docs/InOutBox/outbox/api/REQ-141_exact.md";
+    write(&root, outbox, "confirmed revision\n");
+    write(&fx.main_dir, inbox, "confirmed revision\n");
+    g(&fx.main_dir, &["add", "-f", inbox]);
+    g(&fx.main_dir, &["commit", "-qm", "publish exact REQ"]);
+    g(&fx.main_dir, &["push", "-q", "origin", "dev"]);
+    assert_eq!(
+        confirm(db, &client, &recipient, name),
+        Ok(ConfirmOutcome::Queued)
+    );
+    assert_eq!(
+        fx.remote_file("dev", inbox).as_deref(),
+        Some("confirmed revision\n")
+    );
+    assert!(root.join(outbox).exists());
+
+    assert!(
+        fixture_activate_chronology(db, &gb(), fx.main_repo)
+            .unwrap()
+            .pushed
+    );
+    settle_fixture_history_recovery(&w);
+    w.sync_owner();
+    assert_eq!(fx.remote_file("dev", inbox), None);
+    assert!(!root.join(outbox).exists());
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
 fn req_close_survives_a_rejected_shared_publication_and_keeps_other_lanes() {
     use crate::sync::edit_clocks::{ledger_locations, ClockEntry, ClockLedger, FILE_KEY};
 
@@ -2324,11 +2888,36 @@ fn check_parked_todo_transport(dirty_private: bool) {
     let winning_todo = remote_todo();
     let before_upgrade = g(owner, &["rev-parse", "HEAD"]);
     g(writer, &["pull", "-q", "--ff-only", "origin", "helper-dev"]);
-    write(writer, version, "{\"app_version\":\"1.25.3\"}\n");
+    let upgraded = "{\"app_version\":\"1.25.3\"}\n";
+    write(writer, version, upgraded);
     g(writer, &["add", "-f", version]);
     g(writer, &["commit", "-qm", "upgrade the historical helper"]);
     g(writer, &["push", "-q", "origin", "helper-dev"]);
     let git = gb();
+    // Model the completed version rollout, including the legacy dev mirror.
+    // Maintenance updates only the enrolled ref; otherwise the first normal
+    // sync legitimately publishes this file and is not a steady-state pass.
+    g(writer, &["fetch", "-q", "origin"]);
+    let dev = fx.remote_rev("dev").unwrap();
+    let mirror = commit_files_onto_rev(
+        &git,
+        writer,
+        &dev,
+        &[FileChange {
+            rel_path: version.into(),
+            content: Some(FileContent::Bytes(upgraded.as_bytes().to_vec())),
+        }],
+        "chore(sdh-sync): sync shared files\n\nSDH-Participant: helper",
+        SDH_COMMIT_NAME,
+        SDH_COMMIT_EMAIL,
+    )
+    .unwrap()
+    .unwrap();
+    g(
+        writer,
+        &["push", "-q", "origin", &format!("{mirror}:refs/heads/dev")],
+    );
+    assert_eq!(fx.remote_file("dev", version).as_deref(), Some(upgraded));
     let chronology = || {
         parse_protocol(fx.remote_file("dev", PROTOCOL_PATH).unwrap().as_bytes())
             .unwrap()
@@ -4343,12 +4932,28 @@ fn chronology_activates_and_recovers_large_shared_html_revisions() {
     let historical_hash = value_hash(html.as_bytes());
     write(owner, PATH, &html);
     g(owner, &["add", "-f", "--", PATH]);
-    g(owner, &["commit", "-qm", "initial mockup", "--date=2026-01-01T00:00:00Z"]);
+    g(
+        owner,
+        &[
+            "commit",
+            "-qm",
+            "initial mockup",
+            "--date=2026-01-01T00:00:00Z",
+        ],
+    );
 
     html.replace_range(PREFIX.len()..PREFIX.len() + 1, "b");
     let current_hash = value_hash(html.as_bytes());
     write(owner, PATH, &html);
-    g(owner, &["commit", "-qam", "revise mockup", "--date=2026-01-02T00:00:00Z"]);
+    g(
+        owner,
+        &[
+            "commit",
+            "-qam",
+            "revise mockup",
+            "--date=2026-01-02T00:00:00Z",
+        ],
+    );
     let edit_time: i64 = g(owner, &["show", "-s", "--format=%at", "HEAD"])
         .parse()
         .unwrap();

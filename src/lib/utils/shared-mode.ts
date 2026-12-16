@@ -156,11 +156,15 @@ export interface StatusLine {
  * is the owner's login for the pending-approval line (from the structure).
  */
 export function describeSharedStatus(
-  state: Pick<RepoSharedState, 'shared_status' | 'shared_status_detail'> | null | undefined,
+  state: Pick<RepoSharedState, 'shared_status' | 'shared_status_detail' | 'shared_role'> | null | undefined,
   ownerLogin: string | null | undefined = null,
 ): StatusLine | null {
   const code = state?.shared_status ?? null;
-  if (!code) return null;
+  if (!code || code === 'fetch_failed' || code === 'push_failed') {
+    return state?.shared_role === 'pending'
+      ? line('pending_publication', 'info', '⏳', 'shared.status.pendingPublication', [], null)
+      : null;
+  }
   const detail = state?.shared_status_detail ?? null;
   switch (code) {
     case 'needs_manual_merge': {
@@ -196,9 +200,6 @@ export function describeSharedStatus(
         ? line(code, 'info', '⏳', 'shared.status.remoteFileStale', [s.branch, s.paths.join(', ')], null)
         : line(code, 'info', '⏳', 'shared.status.remoteFileStaleUnknown', [], null);
     }
-    case 'fetch_failed':
-    case 'push_failed':
-      return null;
     case 'no_own_branch':
       return line(code, 'warn', '⚠', 'shared.status.noOwnBranch', [], null);
     case 'pending_approval':

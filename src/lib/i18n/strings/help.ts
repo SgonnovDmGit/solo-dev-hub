@@ -104,7 +104,7 @@ export const ru = {
     'Репозитории портфеля обмениваются между собой файлами, а разносит эти файлы приложение. Ни GitHub Issues, ни переписки: всё, что один репозиторий сказал другому, лежит текстом в обоих и доступно ИИ-агенту с обеих сторон.',
   'help.cr.what.h': 'Как это работает',
   'help.cr.what.p':
-    'Отправитель пишет файл только у себя. На ближайшей синхронизации приложение копирует его в нужную папку репозитория-получателя — локально, без push и pull. Получатель отвечает тоже у себя, и ответ приезжает обратно тем же способом.',
+    'Отправитель пишет файл только у себя, а получатель отвечает в своём репозитории. На локальной линии SDH копирует файлы между рабочими папками. Чтобы изменения дошли до другой установки, общий репозиторий публикует их через Git. Для настроенной удалённой линии REQ локальные копии обеих сторон на одной машине не нужны.',
   'help.cr.what.callout':
     'Правило одно и оно жёсткое: писать можно только в своём репозитории. Всё, что появилось в чужом, положило туда приложение.',
   'help.cr.req.h': 'Требования по вертикали',
@@ -113,7 +113,7 @@ export const ru = {
   'help.cr.req.pair':
     'Обмен состоит из пары: сообщение от отправителя и квитанция от получателя рядом с ним. Пока квитанции нет, требование видно в экране синхронизации как ожидающее.',
   'help.cr.req.close':
-    'Закрывается требование либо кнопкой ✓ в приложении — тогда пара удаляется с обеих сторон, — либо маркером от отправителя, если он подтвердил внедрение сам.',
+    'Отправитель закрывает требование кнопкой ✓ или маркером .impl.md в своём outbox. Если одна из сторон общая, SDH связывает подтверждение с конкретной редакцией REQ. Не удаляйте пару вручную, пока синхронизация ждёт проверки или публикации.',
   'help.cr.peers.h': 'Каналы равных',
   'help.cr.peers.p':
     'Два репозитория одного уровня — клиент с клиентом, сервер с сервером, серверы двух разных продуктов — обмениваются через папку InOutBox: исходящая, которую пишете вы, входящая, которую наполняет приложение, и общая для двусторонних договорённостей.',
@@ -125,12 +125,12 @@ export const ru = {
     'Обычно роли и типы проектов должны совпадать. Лендинг считается клиентом, а утилиту можно связать с репозиторием любой роли, кроме «Другое». Если один из репозиториев — Центр, таких ограничений нет.',
   'help.cr.broadcast.h': 'Анонсы и своды',
   'help.cr.broadcast.announce':
-    'Анонс — односторонний толчок вниз по иерархии, когда вы хотите что-то сообщить, а ответа не ждёте. Получатель удаляет файл после того, как учёл его у себя; квитанции здесь нет.',
+    'Анонс — одностороннее сообщение, на которое не нужен текстовый ответ. Каждый читатель подтверждает текущую редакцию своим пустым маркером .ack/<ключ>. Не удаляйте сам анонс: SDH удалит его и маркеры после всех подтверждений.',
   'help.cr.broadcast.codex':
     'Свод практик рассылает проект-кодекс: его папка практик зеркалится в репозитории потребителей по совпадающим ролям. Входящий свод — только для чтения, правки в нём затираются следующей синхронизацией; предложить изменение можно требованием к кодексу.',
   'help.cr.registry.h': 'Реестр номеров',
   'help.cr.registry.p':
-    'В каждом исходящем канале лежит registry.md — список номеров обменов, который только пополняется. Ведёт его агент, приложение туда не пишет и оттуда не удаляет.',
+    'Для каждой пары репозиториев агент ведёт отдельный добавляемый реестр docs/InOutBox/registry/<сосед>.md. Номера общие для всех каналов репозитория. Приложение не меняет реестр.',
   'help.cr.registry.callout':
     'Зачем: номер обмена живёт в имени файла, поэтому закрытие пары его стирает. Без реестра «максимум плюс один» рано или поздно выдаст номер, который у второй стороны уже был.',
 
@@ -292,7 +292,7 @@ export const en: Record<keyof typeof ru, string> = {
     'Repositories in your portfolio exchange files, and the app is what carries those files. No GitHub Issues, no email threads: everything one repository said to another sits as text in both, readable by an AI agent from either side.',
   'help.cr.what.h': 'How it works',
   'help.cr.what.p':
-    'The sender writes a file only in its own repository. On the next sync the app copies it into the right folder of the recipient — locally, with no push or pull. The recipient answers in its own repository too, and the answer travels back the same way.',
+    'The sender writes in its own repository, and the recipient replies in theirs. On a local lane, SDH copies files between checkouts. Shared repositories publish them through Git so they reach other installations. A configured remote REQ lane does not need both checkouts on one machine.',
   'help.cr.what.callout':
     'There is one rule and it is strict: you only ever write inside your own repository. Anything that appeared in someone else’s was put there by the app.',
   'help.cr.req.h': 'Requirements down the hierarchy',
@@ -301,7 +301,7 @@ export const en: Record<keyof typeof ru, string> = {
   'help.cr.req.pair':
     'An exchange is a pair: the sender’s message and the recipient’s receipt beside it. Until the receipt exists, the requirement shows as pending on the sync screen.',
   'help.cr.req.close':
-    'A requirement closes either through the ✓ button in the app — which deletes the pair on both sides — or through a marker from the sender, if they confirmed the implementation themselves.',
+    'The sender closes a requirement with the ✓ button or a .impl.md marker in their own outbox. If either side is shared, SDH binds the confirmation to a specific REQ revision. Do not delete the pair by hand while sync waits for verification or publication.',
   'help.cr.peers.h': 'Channels between equals',
   'help.cr.peers.p':
     'Two repositories on the same level — client with client, server with server, servers of two different products — exchange through the InOutBox folder: an outgoing one you write, an incoming one the app fills, and a shared one for two-sided agreements.',
@@ -313,12 +313,12 @@ export const en: Record<keyof typeof ru, string> = {
     'Usually the roles and project types must match. A landing counts as a client, and a utility can link to any role except Other. These restrictions do not apply when one of the repositories is a Center.',
   'help.cr.broadcast.h': 'Announcements and svods',
   'help.cr.broadcast.announce':
-    'An announcement is a one-way push down the hierarchy, for when you want to tell someone something and expect no answer. The recipient deletes the file once they have taken it into account; there is no receipt here.',
+    'An announcement is a one-way message that does not need a written reply. Each reader acknowledges the current revision with an empty .ack/<key> marker. Leave the announcement itself in place: SDH removes it and its markers after all acknowledgements arrive.',
   'help.cr.broadcast.codex':
     'A svod of practices is broadcast by a codex project: its practices folder is mirrored into consumers’ repositories along matching roles. An incoming svod is read-only — edits in it are overwritten on the next sync; to propose a change, file a requirement to the codex.',
   'help.cr.registry.h': 'The number registry',
   'help.cr.registry.p':
-    'Every outgoing channel holds a registry.md — an append-only list of exchange numbers. The agent maintains it; the app neither writes to it nor deletes from it.',
+    'The agent keeps an append-only docs/InOutBox/registry/<peer>.md for each repository pair. Exchange numbers are shared across the repository’s channels. The app does not change the registry.',
   'help.cr.registry.callout':
     'Why: an exchange number lives in the file name, so closing a pair erases it. Without the registry, "the maximum plus one" would eventually hand out a number the other side has already seen.',
 

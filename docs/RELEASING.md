@@ -4,47 +4,14 @@
 
 ## Ветки
 
-- **`master`** — стабильная. HEAD всегда соответствует последнему опубликованному тегу (или равен ему). Прямые коммиты — только hotfix'ы.
+- **`master`** — стабильная. Владелец публикует только релизные слияния через `scripts/release.ps1`. Тег ставится на отдельный merge-коммит.
 - **`dev`** — активная разработка. Все коммиты текущего релизного цикла идут сюда.
-
-### Закрытие релизного цикла → fast-forward в master
-
-После всех закрепляющих шагов на `dev` (см. **Обычный релиз** ниже + global Release closure checklist):
-
-```bash
-git checkout master
-git merge --ff-only dev          # подтягиваем накопленное
-git tag vX.Y.Z
-git push origin master vX.Y.Z    # тег триггерит CI release
-```
-
-Если `--ff-only` не проходит (master ушёл вперёд из-за hotfix'а) → сначала `git checkout dev && git rebase master`, потом снова fast-forward.
-
-### Hotfix во время цикла
-
-Hotfix кладётся напрямую на `master`, тег patch-версии:
-
-```bash
-git checkout master
-# правки + commit
-git tag vX.Y.{Z+1} && git push origin master vX.Y.{Z+1}
-git checkout dev && git rebase master   # подтягиваем хотфикс обратно в dev
-```
-
-### Полезные aliases (`~/.gitconfig` → секция `[alias]`)
-
-```ini
-[alias]
-    release-ff  = !git checkout master && git merge --ff-only dev
-    hotfix-back = !git checkout dev && git rebase master
-    push-all    = push origin master dev
-```
 
 ## Обычный релиз
 
 Все шаги 1-5 выполняются на ветке `dev`. Шаг 6 переводит готовое в `master` и тегирует.
 
-1. Убедиться что `dev` в чистом состоянии, тесты зелёные (`cargo test --lib` — быстрый набор; полный с `--include-ignored` гоняет CI на push в `dev`, см. README «Tests»; `npm test`, `npm run check`). На `master` нет коммитов после последнего тега, иначе сначала `git rebase master` на `dev`.
+1. Убедиться, что тесты зелёные (`cargo test --lib`, `npm test`, `npm run check`). При изменении общего Git-транспорта до push запустить в `src-tauri` также `cargo test --lib sync:: -- --include-ignored`. Полный набор с `--include-ignored` выполняет CI на push в `dev`.
 2. **Bump версии** в 3 файлах:
    - `package.json` (`"version": "..."`)
    - `src-tauri/Cargo.toml` (`version = "..."`)
@@ -52,15 +19,11 @@ git checkout dev && git rebase master   # подтягиваем хотфикс 
 3. **Обновить `Changelog.md` (EN primary) + `Changelog.ru.md`** — переместить накопленное из `## [Unreleased]` в новую секцию `## [X.Y.Z] — YYYY-MM-DD` в **обоих** файлах. `Changelog.md` — основной (читается release-pipeline'ом и публичной аудиторией); `Changelog.ru.md` — русский mirror. Не оставлять пустых заголовков.
 4. **Пересобрать `Cargo.lock`**: `cd src-tauri && cargo check` (пересинхронизирует с новой версией пакета). И `npm install --package-lock-only` для `package-lock.json`.
 5. **Closure-коммит на `dev`**: `git commit -m "chore: vX.Y.Z release closure"` (или `release: vX.Y.Z`).
-6. **Fast-forward → master → тег → пуш**:
-   ```bash
-   git checkout master
-   git merge --ff-only dev
-   git tag -a vX.Y.Z -m "vX.Y.Z"
-   git push origin master vX.Y.Z
-   git checkout dev   # вернуться на dev для следующего цикла
+6. **Публикация владельцем** после push `dev`, проверки CI и ручной приёмки. На чистом дереве из корня проекта (PowerShell):
+   ```powershell
+   & ".\scripts\release.ps1" -Version X.Y.Z -Description "<короткое описание>"
    ```
-   Сокращённый вариант с alias'ами: `git release-ff && git tag -a vX.Y.Z -m "vX.Y.Z" && git push-all && git push origin vX.Y.Z`.
+   Скрипт проверяет ветки и отсутствие тега, выполняет `merge --no-ff`, ставит тег на слияние, публикует ветку и тег и возвращается в `dev`.
 7. GitHub Actions подхватит тег → собёрет → подпишет → опубликует Release.
 8. Проверить на GitHub: Release создан, артефакты на месте (`*-setup.exe`, `*-setup.exe.sig`, `latest.json`), body соответствует Changelog секции.
 9. (Опционально) на установленном приложении → About → "Проверить обновления" → убедиться что новая версия доступна → установить через in-app updater.
@@ -164,4 +127,3 @@ npm run tauri signer generate -- -w .tauri/signing-key.pem
    - **Rust compile error** — воспроизвести локально `cd src-tauri && cargo build --release`.
    - **npm ci fail** — обновить `package-lock.json` и закоммитить.
 3. Удалить failed Release (если был создан) и tag (`git push --delete origin vX.Y.Z` + `git tag -d vX.Y.Z`), исправить проблему, перетегнуть.
-

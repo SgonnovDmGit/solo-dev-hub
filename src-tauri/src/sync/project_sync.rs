@@ -12,6 +12,7 @@
 // - `sync_client_to_server` / `sync_server_to_microservice` /
 //   `sync_microservice_to_parents` — the three directional copy blocks.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::db::AppDb;
@@ -1715,8 +1716,51 @@ fn run_codex_req_channels(db: &AppDb, project_id: i64, project_type: &str, c: &m
     }
 }
 
-/// Phase B of the shared repos: commit, push, settle statuses; its issues and
-/// committed repos join the pass result.
+/// Other project checkouts that the local server/microservice REQ pass writes.
+pub(super) fn local_req_git_neighbors(db: &AppDb, project_id: i64) -> BTreeSet<i64> {
+    let Ok(server) = db.server_repo_of_microservice(project_id) else {
+        return BTreeSet::new();
+    };
+    let has_checkout = |repo: &Repository| {
+        repo.local_path
+            .as_deref()
+            .is_some_and(|path| Path::new(path).is_dir())
+    };
+    if !has_checkout(&server) {
+        return BTreeSet::new();
+    }
+    let mut neighbors = BTreeSet::new();
+    for id in db
+        .list_project_microservices(project_id)
+        .unwrap_or_default()
+    {
+        if let Ok(child) = db.server_repo_of_microservice(id) {
+            if has_checkout(&child) && !sync::topology::remote_req::assigned(db, &server, &child) {
+                neighbors.insert(child.id);
+            }
+        }
+    }
+    if db
+        .get_project(project_id)
+        .is_ok_and(|p| p.project_type == "microservice")
+    {
+        for project in db
+            .list_parents_of_microservice(project_id)
+            .unwrap_or_default()
+        {
+            if let Ok(parent) = db.server_repo_of_microservice(project.id) {
+                if has_checkout(&parent)
+                    && !sync::topology::remote_req::assigned(db, &parent, &server)
+                {
+                    neighbors.insert(parent.id);
+                }
+            }
+        }
+    }
+    neighbors
+}
+
+/// Commit, push and settle the shared passes selected before mirroring.
 fn finish_shared(
     db: &AppDb,
     git: Option<&crate::git_ops::GitBinary>,
@@ -1746,21 +1790,33 @@ fn finish_shared(
 /// into the owner's dev branch). A contributor who has no project yet has
 /// nothing else to press. The probe bypasses the 10-minute throttle (the user
 /// asked for it); repos owned by this install's login are never touched.
-pub fn probe_shared_repos(db: &AppDb) -> Result<SyncResult, String> {
-    probe_shared_repos_in(db, dirs::home_dir())
+pub fn probe_shared_repos(db: &AppDb, repo_id: Option<i64>) -> Result<SyncResult, String> {
+    probe_shared_repos_scope(db, dirs::home_dir(), repo_id)
 }
 
+#[cfg(test)]
 pub(crate) fn probe_shared_repos_in(
     db: &AppDb,
     home: Option<PathBuf>,
 ) -> Result<SyncResult, String> {
+    probe_shared_repos_scope(db, home, None)
+}
+
+pub(super) fn probe_shared_repos_scope(
+    db: &AppDb,
+    home: Option<PathBuf>,
+    repo_id: Option<i64>,
+) -> Result<SyncResult, String> {
     let git = crate::git_ops::check_git_available();
-    let shared = sync::shared::probe_role_less(db, git.as_ref());
+    let shared = match repo_id {
+        None => sync::shared::probe_role_less(db, git.as_ref()),
+        Some(_) => sync::shared::probe_shared_candidates(db, git.as_ref(), repo_id),
+    };
     // Projects of the repos the probe took over (a repo that was found shared
     // is in a project by now; one refused as untrusted is not).
     let mut projects: Vec<i64> = Vec::new();
-    for repo_id in &shared.handled {
-        if let Ok(repo) = db.get_repository(*repo_id) {
+    for handled in shared.handled.iter().filter(|_| repo_id.is_none()) {
+        if let Ok(repo) = db.get_repository(*handled) {
             if let Some(pid) = repo.project_id {
                 if !projects.contains(&pid) {
                     projects.push(pid);
@@ -1816,8 +1872,34 @@ pub(crate) fn probe_shared_repos_in(
 /// Orchestrator for a full project sync — the body of the former
 /// `sync_project` Tauri command. Writes Phase-0 skeletons to every repo, then
 /// runs the directional REQ / api / handlers copies based on project topology.
+#[cfg(test)]
 pub fn run_project_sync(db: &AppDb, project_id: i64) -> Result<SyncResult, String> {
     run_project_sync_in(db, project_id, dirs::home_dir())
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectSyncStage {
+    WaitingForRepo,
+    SharedRefs,
+    Docs,
+    Exchange,
+    Publish,
+    OtherRepos,
+}
+
+pub enum ProjectSyncObservation {
+    Stage(ProjectSyncStage),
+    OwnerFetched(i64),
+}
+
+pub fn run_project_sync_observed(
+    db: &AppDb,
+    project_id: i64,
+    focus_repo: Option<i64>,
+    observe: &dyn Fn(ProjectSyncObservation),
+) -> Result<SyncResult, String> {
+    run_project_sync_pipeline(db, project_id, dirs::home_dir(), true, focus_repo, observe)
 }
 
 /// The body of `run_project_sync`, with the home directory injected.
@@ -1840,12 +1922,26 @@ pub(super) fn run_project_sync_with_activation(
     home: Option<PathBuf>,
     auto_activate: bool,
 ) -> Result<SyncResult, String> {
+    run_project_sync_pipeline(db, project_id, home, auto_activate, None, &|_| {})
+}
+
+pub(super) fn run_project_sync_pipeline(
+    db: &AppDb,
+    project_id: i64,
+    home: Option<PathBuf>,
+    auto_activate: bool,
+    focus_repo: Option<i64>,
+    observe: &dyn Fn(ProjectSyncObservation),
+) -> Result<SyncResult, String> {
+    let phase = |stage| observe(ProjectSyncObservation::Stage(stage));
     // F-000044 / T-000220: phase A of the shared repos (portfolio-wide) runs
     // first: it settles each shared repo's role -- and so which project it
     // belongs to and how its managed blocks render -- before anything below
     // reads or writes. Phase B (commit + push) follows the other steps.
     let git = crate::git_ops::check_git_available();
-    let shared = sync::shared::run_phase_a(db, git.as_ref(), Some(project_id));
+    phase(ProjectSyncStage::SharedRefs);
+    let shared =
+        sync::shared::run_phase_a_observed(db, git.as_ref(), Some(project_id), focus_repo, observe);
 
     let all_repos = db
         .list_repos_by_project(Some(project_id))
@@ -1877,6 +1973,7 @@ pub(super) fn run_project_sync_with_activation(
     // `all_repos`, or run any later, destroys an edit at the exact moment it was
     // about to be collected. An uptake is rendered everywhere by `refresh_rules`
     // itself: a rule belongs to the whole portfolio.
+    phase(ProjectSyncStage::Docs);
     let claude_dir = home.as_ref().map(|h| h.join(".claude"));
     // T-000224: an owner's rule text taken as this install's canon in phase A
     // goes everywhere at once -- the contributor's other repos and ~/.claude.
@@ -1955,6 +2052,7 @@ pub(super) fn run_project_sync_with_activation(
     // for the same reason earlier. Real delivery failures (connected
     // microservice without a server repo, parent project without a server,
     // codex consumer without a matching role) still raise MissingCounterpart.
+    phase(ProjectSyncStage::Exchange);
     let project_type = db
         .get_project(project_id)
         .ok()
@@ -1971,6 +2069,7 @@ pub(super) fn run_project_sync_with_activation(
             // B-001: guard — do not silently recreate a moved/deleted server folder.
             if sync::ensure_root_exists(srv_base).is_err() {
                 c.push(root_missing(srv));
+                phase(ProjectSyncStage::Publish);
                 finish_shared(db, git.as_ref(), shared, &mut c, auto_activate);
                 return Ok(c.into_result());
             }
@@ -2014,6 +2113,7 @@ pub(super) fn run_project_sync_with_activation(
     // pathspec-scoped, so untouched repos and the dev's own WIP are no-ops).
     // F-000044: shared repos (phase A took them over) are committed and pushed
     // by `shared`, not by this block.
+    phase(ProjectSyncStage::Publish);
     let handled = shared.handled.clone();
     finish_shared(db, git.as_ref(), shared, &mut c, auto_activate);
     if let Some(git) = git {
@@ -2022,6 +2122,7 @@ pub(super) fn run_project_sync_with_activation(
         for detail in sync::topology::remote_req::run_project(db, &git, project_id) {
             c.push(SyncIssue::new(Code::PeerChannelFailed, "Remote REQ").detail(detail));
         }
+        phase(ProjectSyncStage::OtherRepos);
         autocommit_portfolio_repos(db, &git, &handled, &mut c);
     }
     // v0.20.0: record sync event. SyncResult fields per models.rs — copied + responses + migrated

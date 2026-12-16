@@ -1,8 +1,8 @@
 //! Local chronology obstructions are never inputs to publication.
 
 use super::{
-    current_branch, git_bytes, git_sync, ls_tree_with_modes, run_with_stdin, GitBinary,
-    ACTIVATION_SUBJECT, PROTOCOL_PATH, SDH_COMMIT_EMAIL, SDH_COMMIT_NAME,
+    current_branch, git_bytes, git_bytes_batched, git_sync, ls_tree_with_modes, run_with_stdin,
+    GitBinary, ACTIVATION_SUBJECT, PROTOCOL_PATH, SDH_COMMIT_EMAIL, SDH_COMMIT_NAME,
 };
 use crate::sync::edit_clocks::{
     check_clock_parents, parse_protocol, read_worktree_file, CLOCKS_DIR,
@@ -162,7 +162,7 @@ fn check_artifact_parents(root: &Path, path: &str) -> Result<(), String> {
 }
 
 fn index_entries(git: &GitBinary, checkout: &Path, paths: &[String]) -> Result<Vec<u8>, String> {
-    git_bytes(
+    git_bytes_batched(
         git,
         checkout,
         &["--literal-pathspecs", "ls-files", "-z", "--stage"],
@@ -444,6 +444,33 @@ mod tests {
     use crate::git_sync::{FileChange, FileContent};
     use crate::sync::edit_clocks::render_protocol;
     use crate::sync::shared::test_support::{configure, g, gb, write};
+
+    #[test]
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+    fn residue_index_probe_keeps_exact_entries_with_windows_sized_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        g(root, &["init", "-qb", "dev"]);
+        let paths: Vec<_> = (0..536)
+            .map(|n| format!(".sdh/edit-clocks/v2/{n:04}-{}.json", "clock".repeat(28)))
+            .collect();
+        let staged = [&paths[0], &paths[paths.len() - 1]];
+        for path in staged {
+            write(root, path, "staged clock\n");
+        }
+        write(root, "private.txt", "independent staged file\n");
+        g(root, &["add", "."]);
+        let git = gb();
+        let expected = git_bytes(
+            &git,
+            root,
+            &["--literal-pathspecs", "ls-files", "-z", "--stage"],
+            &[staged[0].clone(), staged[1].clone()],
+        )
+        .unwrap();
+        assert_eq!(expected.iter().filter(|b| **b == 0).count(), 2);
+        assert_eq!(index_entries(&git, root, &paths).unwrap(), expected);
+    }
 
     #[test]
     #[ignore = "spawns git: slow on Windows; run with --include-ignored"]

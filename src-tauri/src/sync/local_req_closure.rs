@@ -57,7 +57,7 @@ struct Receipt {
     recipient: Vec<CopyFence>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 enum Authority {
     SenderMarker {
         path: String,
@@ -79,7 +79,7 @@ impl Authority {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct CopyFence {
     rel: String,
     hashes: BTreeSet<String>,
@@ -92,6 +92,33 @@ struct CopyFence {
 struct Pending {
     route: LocalRoute,
     receipts: BTreeMap<ReqName, Receipt>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    waiting: BTreeMap<ReqName, WaitingConfirmation>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PreparedConfirmation {
+    t: i64,
+    authority: Authority,
+    sender: Vec<CopyFence>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct WaitingConfirmation {
+    prepared: PreparedConfirmation,
+    login: Option<String>,
+    sender_checkout: PathBuf,
+    recipient_checkout: PathBuf,
+    sender_shared: bool,
+    recipient_paths: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfirmOutcome {
+    Confirmed,
+    Queued,
+    WaitingForSource,
 }
 
 pub(crate) fn is_shared(db: Option<&AppDb>, repo: &Repository) -> bool {
@@ -176,6 +203,7 @@ impl<'a> Lane<'a> {
         Ok(Pending {
             route: self.route.clone(),
             receipts: BTreeMap::new(),
+            waiting: BTreeMap::new(),
         })
     }
 }
@@ -216,7 +244,7 @@ impl Side<'_> {
 }
 
 fn save(db: &AppDb, pending: &Pending) -> Result<(), String> {
-    let result = if pending.receipts.is_empty() {
+    let result = if pending.receipts.is_empty() && pending.waiting.is_empty() {
         db.delete_setting(&pending.route.key())
     } else {
         db.set_setting(
@@ -452,14 +480,13 @@ fn sender_confirmation_allowed(
     })
 }
 
-fn authorize(
+fn prepare_confirmation(
     db: &AppDb,
     lane: &Lane<'_>,
     name: &ReqName,
     explicit: bool,
-) -> Result<Option<Receipt>, String> {
+) -> Result<Option<PreparedConfirmation>, String> {
     let source_paths = lane.sender.paths(name);
-    let target_paths = lane.recipient.paths(name);
     let source = lane.sender.snapshot(db, &source_paths)?;
     let mut revision = None;
     let mut time = None;
@@ -570,7 +597,9 @@ fn authorize(
             {
                 source_clock = Some(source_clock.map_or(clock.t, |prior: i64| prior.max(clock.t)));
             } else {
-                return Err(format!("{body}: awaiting committed sender body revision"));
+                return Err(shared::chronology_wait(format!(
+                    "{body}: awaiting committed sender body revision"
+                )));
             }
         }
         revision = Some(hash);
@@ -591,7 +620,6 @@ fn authorize(
     if t > now.saturating_add(super::edit_clocks::MAX_FUTURE_SKEW_SECS) {
         return Err("REQ close intent is dated too far in the future".into());
     }
-    let target = lane.recipient.snapshot(db, &target_paths)?;
     let sender = capture(
         &lane.sender,
         &source_paths,
@@ -599,19 +627,33 @@ fn authorize(
         authority.body_hash(),
         t,
     )?;
-    let recipient = capture(
-        &lane.recipient,
-        &target_paths,
-        target.as_ref(),
-        authority.body_hash(),
-        t,
-    )?;
-    Ok(Some(Receipt {
+    Ok(Some(PreparedConfirmation {
         t,
         authority,
         sender,
-        recipient,
     }))
+}
+
+fn complete_confirmation(
+    db: &AppDb,
+    lane: &Lane<'_>,
+    target_paths: &[String],
+    prepared: &PreparedConfirmation,
+) -> Result<Receipt, String> {
+    let target = lane.recipient.snapshot(db, target_paths)?;
+    let recipient = capture(
+        &lane.recipient,
+        target_paths,
+        target.as_ref(),
+        prepared.authority.body_hash(),
+        prepared.t,
+    )?;
+    Ok(Receipt {
+        t: prepared.t,
+        authority: prepared.authority.clone(),
+        sender: prepared.sender.clone(),
+        recipient,
+    })
 }
 
 fn apply_side(
@@ -773,10 +815,12 @@ pub(crate) fn before_mirror(
         .flat_map(|dir| super::fs::scan_impl_files(dir))
         .filter_map(|marker| ReqName::from_marker(&marker))
         .collect();
-    let report = |out: &mut PeerChannelOutcome, e| {
-        out.errors.push(
-            SyncIssue::new(SyncIssueCode::ReqAutoCloseFailed, sender.display_name()).detail(e),
-        );
+    let report = |out: &mut PeerChannelOutcome, e: String| {
+        if !shared::is_chronology_wait(&e) {
+            out.errors.push(
+                SyncIssue::new(SyncIssueCode::ReqAutoCloseFailed, sender.display_name()).detail(e),
+            );
+        }
     };
     if !lane.shared() {
         for name in names {
@@ -813,6 +857,41 @@ pub(crate) fn before_mirror(
         return hold;
     }
     let Some(db) = db else { return hold };
+    for side in [&lane.sender, &lane.recipient] {
+        if !side.shared {
+            continue;
+        }
+        let directory = side.dirs[0]
+            .strip_prefix(side.root)
+            .expect("local REQ directory")
+            .to_string_lossy()
+            .replace('\\', "/");
+        match shared::disputed_req_paths(db, side.repo, side.root) {
+            Ok(paths) => {
+                for path in paths {
+                    if let Some((dir, file)) = path.rsplit_once('/') {
+                        if dir == directory {
+                            hold.insert(file.to_string());
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                report(out, error);
+                // With an unreadable marker, even a queued receipt must not
+                // remove the sender's copy before checking the destination.
+                for dir in lane.sender.dirs.iter().chain(&lane.recipient.dirs) {
+                    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                        let file = entry.file_name().to_string_lossy().into_owned();
+                        if file.starts_with("REQ-") {
+                            hold.insert(file);
+                        }
+                    }
+                }
+                return hold;
+            }
+        }
+    }
     if names.is_empty() && db.get_setting(&lane.route.key()).ok().flatten().is_none() {
         return hold;
     }
@@ -832,11 +911,123 @@ pub(crate) fn before_mirror(
             return hold;
         }
     };
-    for name in names {
-        if pending.receipts.contains_key(&name) {
+    let waiting_names: Vec<_> = pending.waiting.keys().cloned().collect();
+    for name in waiting_names {
+        if hold.contains(name.as_str()) {
             continue;
         }
-        match authorize(db, &lane, &name, false) {
+        let waiting = &pending.waiting[&name];
+        let Authority::SenderConfirmation { path, body_sha256 } = &waiting.prepared.authority
+        else {
+            hold.extend(name.files());
+            continue;
+        };
+        let sender_paths = lane.sender.paths(&name);
+        let recipient_paths = lane.recipient.paths(&name);
+        // The unified pass must not consume a receipt from the hierarchical pass.
+        if !lane.legacy && waiting.recipient_paths != recipient_paths {
+            hold.extend(name.files());
+            continue;
+        }
+        if waiting.login != db.github_login()
+            || !lane
+                .sender
+                .root
+                .canonicalize()
+                .is_ok_and(|p| p == waiting.sender_checkout)
+            || !lane
+                .recipient
+                .root
+                .canonicalize()
+                .is_ok_and(|p| p == waiting.recipient_checkout)
+            || lane.sender.shared != waiting.sender_shared
+            || !lane.recipient.shared
+            || waiting.recipient_paths != recipient_paths
+            || !sender_paths.iter().step_by(3).any(|p| p == path)
+            || !waiting
+                .prepared
+                .sender
+                .iter()
+                .all(|copy| sender_paths.contains(&copy.rel))
+        {
+            hold.extend(name.files());
+            continue;
+        }
+        match lane.sender.read(path) {
+            Ok(Some(bytes)) if value_hash(&bytes) == *body_sha256 => {}
+            Ok(_) => {
+                let waiting = pending.waiting.remove(&name).expect("pending confirmation");
+                if let Err(e) = save(db, &pending) {
+                    pending.waiting.insert(name.clone(), waiting);
+                    hold.extend(name.files());
+                    report(out, e);
+                }
+                continue;
+            }
+            Err(e) => {
+                hold.extend(name.files());
+                report(out, e);
+                continue;
+            }
+        }
+        let source = match lane.sender.snapshot(db, &sender_paths) {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                hold.extend(name.files());
+                report(out, e);
+                continue;
+            }
+        };
+        if !sender_confirmation_allowed(&lane.sender, source.as_ref(), db) {
+            hold.extend(name.files());
+            continue;
+        }
+        if let Some(source) = &source {
+            let proof = checked_file(source, path).map(|body| {
+                waiting
+                    .prepared
+                    .sender
+                    .iter()
+                    .any(|copy| copy.rel == *path && copy.binds(body.as_ref(), body.as_ref()))
+            });
+            if !matches!(proof, Ok(true)) {
+                hold.extend(name.files());
+                if let Err(e) = proof {
+                    report(out, e);
+                }
+                continue;
+            }
+        }
+        match complete_confirmation(db, &lane, &waiting.recipient_paths, &waiting.prepared) {
+            Ok(receipt) => {
+                let waiting = pending.waiting.remove(&name).expect("pending confirmation");
+                pending.receipts.insert(name.clone(), receipt);
+                if let Err(e) = save(db, &pending) {
+                    pending.receipts.remove(&name);
+                    pending.waiting.insert(name.clone(), waiting);
+                    hold.extend(name.files());
+                    report(out, e);
+                }
+            }
+            Err(e) => {
+                hold.extend(name.files());
+                report(out, e);
+            }
+        }
+    }
+    for name in names {
+        if hold.contains(name.as_str())
+            || pending.receipts.contains_key(&name)
+            || pending.waiting.contains_key(&name)
+        {
+            continue;
+        }
+        let receipt = prepare_confirmation(db, &lane, &name, false).and_then(|prepared| {
+            prepared
+                .map(|proof| complete_confirmation(db, &lane, &lane.recipient.paths(&name), &proof))
+                .transpose()
+        });
+        match receipt {
             Ok(Some(receipt)) => {
                 pending.receipts.insert(name.clone(), receipt);
                 if let Err(e) = save(db, &pending) {
@@ -854,6 +1045,9 @@ pub(crate) fn before_mirror(
     }
     let mut complete = Vec::new();
     for (name, receipt) in &pending.receipts {
+        if hold.contains(name.as_str()) {
+            continue;
+        }
         // The hierarchical pass resolves both layouts. A second, unified peer
         // pass in the same project must not consume that receipt with fewer paths.
         let layout_complete = lane.legacy
@@ -920,16 +1114,17 @@ pub(crate) fn confirm(
     sender: &Repository,
     recipient: &Repository,
     filename: &str,
-) -> Result<(), String> {
+) -> Result<ConfirmOutcome, String> {
     if super::topology::remote_req::assigned(db, sender, recipient) {
         return Err("confirm this REQ in its exact remote exchange lane".into());
     }
     let name = ReqName::parse(filename).ok_or("invalid REQ filename")?;
     let Some(lane) = Lane::new(Some(db), sender, recipient, true) else {
-        return Ok(());
+        return Err("no local REQ route for this confirmation".into());
     };
     if !lane.shared() {
-        return super::requirements::confirm_pair(sender, recipient, filename);
+        super::requirements::confirm_pair(sender, recipient, filename)?;
+        return Ok(ConfirmOutcome::Confirmed);
     }
     let _guard = LOCAL_CLOSE.lock().unwrap_or_else(|p| p.into_inner());
     let guards = repo_guards(&lane);
@@ -937,13 +1132,47 @@ pub(crate) fn confirm(
         .each_ref()
         .map(|g| g.lock().unwrap_or_else(|p| p.into_inner()));
     check_binding(db, &lane)?;
-    let receipt = authorize(db, &lane, &name, true)?.ok_or("no sender body to confirm")?;
+    let prepared = match prepare_confirmation(db, &lane, &name, true) {
+        Ok(proof) => proof.ok_or("no sender body to confirm")?,
+        Err(e) if shared::is_chronology_wait(&e) => return Ok(ConfirmOutcome::WaitingForSource),
+        Err(e) => return Err(e),
+    };
+    let paths = lane.recipient.paths(&name);
     let mut pending = lane.pending(db)?;
+    let receipt = match complete_confirmation(db, &lane, &paths, &prepared) {
+        Ok(receipt) => receipt,
+        Err(e) if shared::is_chronology_wait(&e) && lane.recipient.shared => {
+            // An older, already proved receipt may still be publishing. Do not
+            // replace it with a receipt that has not acquired recipient fences.
+            if pending.receipts.contains_key(&name) {
+                return Ok(ConfirmOutcome::Queued);
+            }
+            pending.waiting.insert(
+                name,
+                WaitingConfirmation {
+                    prepared,
+                    login: db.github_login(),
+                    sender_checkout: lane.sender.root.canonicalize().map_err(|e| e.to_string())?,
+                    recipient_checkout: lane
+                        .recipient
+                        .root
+                        .canonicalize()
+                        .map_err(|e| e.to_string())?,
+                    sender_shared: lane.sender.shared,
+                    recipient_paths: paths,
+                },
+            );
+            save(db, &pending)?;
+            return Ok(ConfirmOutcome::Queued);
+        }
+        Err(e) => return Err(e),
+    };
+    pending.waiting.remove(&name);
     pending.receipts.insert(name.clone(), receipt);
     save(db, &pending)?;
     let receipt = &pending.receipts[&name];
     let mut out = PeerChannelOutcome::default();
-    apply_side(
+    let sender_done = apply_side(
         db,
         &lane.sender,
         &name,
@@ -952,7 +1181,7 @@ pub(crate) fn confirm(
         receipt.t,
         &mut out,
     )?;
-    apply_side(
+    let recipient_done = apply_side(
         db,
         &lane.recipient,
         &name,
@@ -961,7 +1190,11 @@ pub(crate) fn confirm(
         receipt.t,
         &mut out,
     )?;
-    Ok(())
+    Ok(if sender_done && recipient_done {
+        ConfirmOutcome::Confirmed
+    } else {
+        ConfirmOutcome::Queued
+    })
 }
 
 #[derive(Default)]
@@ -1213,6 +1446,122 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "spawns git: slow on Windows"]
+    fn marker_waiting_for_chronology_is_retained_without_sync_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let origin = root.join("origin.git");
+        let sender_root = root.join("sender");
+        let recipient_root = root.join("recipient");
+        for path in [&origin, &sender_root, &recipient_root] {
+            std::fs::create_dir(path).unwrap();
+        }
+        g(&origin, &["init", "--bare", "-q"]);
+        g(&sender_root, &["init", "-qb", "dev"]);
+        configure(&sender_root);
+        g(
+            &sender_root,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        g(&sender_root, &["commit", "--allow-empty", "-qm", "base"]);
+
+        let db = AppDb::new(root.join("waiting.db")).unwrap();
+        let add = |slug, path: &Path| {
+            let repo = db
+                .upsert_repository(slug, None, None, None, None, None)
+                .unwrap();
+            let id = db.bump_repo_id(repo.id);
+            db.set_repo_local_path(id, path.to_str()).unwrap();
+            db.get_repository(id).unwrap()
+        };
+        let sender = add("Owner/source", &sender_root);
+        let recipient = add("Owner/peer", &recipient_root);
+        db.set_shared_mode(sender.id, true).unwrap();
+        let name = ReqName::parse("REQ-141_exact.md").unwrap();
+        let [body, _, marker] = name.files();
+        let outbox = outbox_dir(&sender_root, "peer");
+        write(&outbox, &body, "the sender's exact revision\n");
+        write(&outbox, &marker, "");
+        let mut result = PeerChannelOutcome::default();
+
+        let held = before_mirror(Some(&db), &sender, &recipient, &[], &mut result);
+        assert_eq!(held, BTreeSet::from(name.files()));
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert!(result.closed.is_empty());
+        assert!(outbox.join(body).is_file());
+        assert!(outbox.join(marker).is_file());
+    }
+
+    #[test]
+    #[ignore = "spawns git: slow on Windows"]
+    fn explicit_confirmation_survives_restart_without_authorizing_a_changed_body() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let origin = root.join("origin.git");
+        let sender_root = root.join("sender");
+        let recipient_root = root.join("recipient");
+        for path in [&origin, &sender_root, &recipient_root] {
+            std::fs::create_dir(path).unwrap();
+        }
+        g(&origin, &["init", "--bare", "-q"]);
+        g(&recipient_root, &["init", "-qb", "dev"]);
+        configure(&recipient_root);
+        g(
+            &recipient_root,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        g(&recipient_root, &["commit", "--allow-empty", "-qm", "base"]);
+
+        let db_path = root.join("waiting.db");
+        let db = AppDb::new(db_path.clone()).unwrap();
+        let sender = db
+            .insert_local_repository(sender_root.to_str().unwrap(), "sender", None, None)
+            .unwrap();
+        let sender = db.get_repository(db.bump_repo_id(sender.id)).unwrap();
+        let recipient = db
+            .upsert_repository("Owner/peer", None, None, None, None, None)
+            .unwrap();
+        let recipient_id = db.bump_repo_id(recipient.id);
+        db.set_repo_local_path(recipient_id, recipient_root.to_str())
+            .unwrap();
+        db.set_shared_mode(recipient_id, true).unwrap();
+        let recipient = db.get_repository(recipient_id).unwrap();
+        let name = ReqName::parse("REQ-141_exact.md").unwrap();
+        let body = name.as_str();
+        let outbox = outbox_dir(&sender_root, "peer");
+        let inbox = inbox_dir(&recipient_root, "sender");
+        write(&outbox, body, "reviewed version\n");
+        write(&inbox, body, "reviewed version\n");
+        assert_eq!(
+            confirm(&db, &sender, &recipient, body),
+            Ok(ConfirmOutcome::Queued)
+        );
+        drop(db);
+        let db = AppDb::new(db_path).unwrap();
+        let mut result = PeerChannelOutcome::default();
+        assert_eq!(
+            before_mirror(Some(&db), &sender, &recipient, &[], &mut result),
+            BTreeSet::from(name.files())
+        );
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert!(outbox.join(body).is_file() && inbox.join(body).is_file());
+        assert_eq!(deletion_fences(&db, &recipient).unwrap().paths().count(), 0);
+
+        write(&outbox, body, "new version\n");
+        let held = before_mirror(Some(&db), &sender, &recipient, &[], &mut result);
+        assert!(held.is_empty());
+        assert!(result.closed.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(outbox.join(body)).unwrap(),
+            "new version\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(inbox.join(body)).unwrap(),
+            "reviewed version\n"
+        );
+    }
+
+    #[test]
     fn persisted_fence_remains_bound_after_database_reopen() {
         let tmp = tempfile::tempdir().unwrap();
         let db_path = tmp.path().join("fixture.db");
@@ -1244,6 +1593,7 @@ mod tests {
         };
         let pending = Pending {
             route,
+            waiting: BTreeMap::new(),
             receipts: BTreeMap::from([(
                 name,
                 Receipt {

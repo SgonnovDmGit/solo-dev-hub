@@ -4,6 +4,21 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 
 ## [Unreleased]
 
+## [1.26.2] — 2026-12-17
+
+### Fixed
+- Resume delivery after shared history verification without another click. Keep disputed REQ copies on their respective branches without blocking unrelated requirements (T-000309, T-000311).
+- Recover task edits without restoring unclocked headings from old transport copies (T-000311).
+- Check large activation indexes in batches so Windows can accept verified shared history (T-000311).
+- Show enrolled participants' versions from their own fetched branches, not an older copy on the owner's branch (T-000311).
+- Include the connected server in the same Git sync for local server–microservice REQ delivery (T-000309).
+- Keep old or unverified announcement acknowledgements from triggering merge warnings or closing an announcement through its outbox copy (T-000312).
+- Keep REQ closure quiet while shared history is still being verified, and explain current REQ and announcement behavior in the help (T-000308, T-000310).
+- Save an explicit confirmation of the sender's REQ revision and resume closure when the shared recipient's history is verified (T-000310).
+- Publish join requests from the verified remote branch even when the helper's checkout is detached, and only report them as sent after publication (T-000313).
+- Let a helper send a join request from the repository's Sync button without waiting for project assignment, shared history verification, or the portfolio sync (T-000313).
+- Refresh the owner's join requests as soon as Git fetches them and show the current stage of a manual project sync (T-000313).
+
 ## [1.26.1] — 2026-12-13
 
 ### Fixed

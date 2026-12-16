@@ -18,12 +18,12 @@ export { syncProjectCore, probeSharedCore } from '$lib/sync-core';
  * Sync one project and report the outcome in toasts. Resolves to the result,
  * or null when the sync threw (the error is already toasted).
  */
-export async function runProjectSync(projectId: number): Promise<SyncResult | null> {
+export async function runProjectSync(projectId: number, focusRepo?: number): Promise<SyncResult | null> {
   // T-000136: reset the auto-sync elapsed clock so the next timed run waits a
   // full interval after this manual sync.
   noteManualSync();
   try {
-    const result = await syncProjectCore(projectId);
+    const result = await syncProjectCore(projectId, focusRepo);
     const msgKey = result.migrated > 0 ? 'sync.syncCompleteFull' : 'sync.syncComplete';
     const msg =
       result.migrated > 0
@@ -71,10 +71,10 @@ export async function runProjectSync(projectId: number): Promise<SyncResult | nu
  * owner's structure; the backend runs the sync of every project they land in,
  * which also sends the join request.
  */
-export async function runSharedProbe(): Promise<void> {
+export async function runSharedProbe(repoId?: number): Promise<void> {
   isSyncing.set(true);
   try {
-    const result = await probeSharedCore();
+    const result = await probeSharedCore(repoId);
     const issues = visibleSyncIssues(result.errors, true);
     if (issues.length > 0) {
       const header = tf('sync.errors', issues.length);
