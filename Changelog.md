@@ -4,6 +4,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 
 ## [Unreleased]
 
+### Fixed
+- Count ordinary announcement receipts for the current text without requiring a commit trailer. A stale marker or an undelivered branch cannot acknowledge a revision (T-000312).
+
 ## [1.26.2] — 2026-12-17
 
 ### Fixed
