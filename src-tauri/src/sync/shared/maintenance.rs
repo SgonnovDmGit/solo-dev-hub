@@ -201,12 +201,28 @@ pub(crate) fn run_chronology_attempt(
     git: &GitBinary,
     attempt: ChronologyAttempt,
 ) -> bool {
+    run_chronology_observed(db, git, attempt, &|_| {})
+}
+
+pub(crate) fn run_chronology_observed(
+    db: &AppDb,
+    git: &GitBinary,
+    attempt: ChronologyAttempt,
+    owner_fetched: &dyn Fn(i64),
+) -> bool {
+    let id = attempt.id;
     attempt_with_fetch(
         db,
         git,
         attempt,
         unix_now(),
-        &git_sync::fetch_shared_heads,
+        &|git, root| {
+            git_sync::fetch_shared_heads(git, root)?;
+            if db.get_shared_state(id).is_ok_and(|s| s.shared_mode) {
+                owner_fetched(id);
+            }
+            Ok(())
+        },
         &|_| {},
     )
 }
@@ -624,13 +640,28 @@ fn run(
         import.published_owner_branch = Some(dev.clone());
         ss::write_shared_import(db, id, &import).map_err(authority)?;
     }
+    if role == Role::Contributor
+        && state.shared_status.as_deref() == Some(SharedStatus::PendingApproval.as_str())
+    {
+        db.set_shared_status(id, None)
+            .map_err(|e| authority(e.to_string()))?;
+    }
     let mut pass = new_pass(repo, root, login);
     pass.role = Some(role);
     pass.structure = Some(structure.clone());
     pass.own_branch = own_branch_of(db, id);
     pass.fetched = true;
     if role == Role::Pending {
+        if import.pending_join.is_some()
+            && send_pending_join(db, git, &pass, false).map_err(network)?
+        {
+            db.set_shared_status(id, Some(SharedStatus::PendingApproval.as_str()))
+                .map_err(|e| authority(e.to_string()))?;
+        }
         return Err(ChronologyStatus::retry("enrollment", "awaiting enrollment"));
+    }
+    if import.pending_join.is_some() {
+        cancel_pending_join(db, id).map_err(authority)?;
     }
     pass.share_specs = effective_share_specs(db, repo, Some(&structure)).map_err(authority)?;
     if let Some(previous) = previous.filter(|p| {
@@ -1411,11 +1442,59 @@ pub(super) fn require_published_at(
     })
 }
 
-pub(super) fn publish_pending_request(
+pub(super) fn cancel_pending_join(db: &AppDb, id: i64) -> Result<(), String> {
+    let mut import = ss::read_shared_import_strict(db, id)?;
+    if import.pending_join.take().is_some() {
+        ss::write_shared_import(db, id, &import)?;
+    }
+    Ok(())
+}
+
+/// Under the checkout guard: persist the click before publication, not the
+/// discovery of a foreign checkout. Only the same enrollment can retry it.
+pub(super) fn send_pending_join(
     db: &AppDb,
     git: &GitBinary,
     pass: &RepoPass,
+    explicit: bool,
 ) -> Result<bool, String> {
+    let id = pass.repo.id;
+    let Some(s) = &pass.structure else {
+        return Ok(false);
+    };
+    let Some(branch) = &pass.own_branch else {
+        cancel_pending_join(db, id)?;
+        return Ok(false);
+    };
+    let intent = ss::PendingJoin {
+        github: pass.repo.github_name.clone().ok_or("missing repository")?,
+        owner: s.main.clone(),
+        request: JoinRequest {
+            login: pass.login.clone(),
+            branch: branch.clone(),
+        },
+    };
+    let mut import = ss::read_shared_import_strict(db, id)?;
+    if explicit && import.pending_join.as_ref() != Some(&intent) {
+        import.pending_join = Some(intent.clone());
+        ss::write_shared_import(db, id, &import)?;
+    }
+    if import
+        .pending_join
+        .as_ref()
+        .is_some_and(|saved| saved != &intent)
+    {
+        cancel_pending_join(db, id)?;
+        return Ok(false);
+    }
+    let sent = publish_pending_request(db, git, pass)?;
+    if sent && import.pending_join.is_some() {
+        cancel_pending_join(db, id)?;
+    }
+    Ok(sent)
+}
+
+fn publish_pending_request(db: &AppDb, git: &GitBinary, pass: &RepoPass) -> Result<bool, String> {
     let (Some(structure), Some(own)) = (&pass.structure, &pass.own_branch) else {
         return Ok(false);
     };

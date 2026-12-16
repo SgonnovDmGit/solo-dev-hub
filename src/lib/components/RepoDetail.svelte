@@ -378,16 +378,27 @@
     await loadAllRepos();
   }
 
-  // T-000137: save the auto-commit branch (empty → null disables auto-commit for this repo).
+  // Clicking Sync can itself fire the branch field's change event. Serialize
+  // saves for that repo and let the click wait for its own selection.
+  const branchWrites = new Map<number, Promise<boolean>>();
+
   async function handleAutocommitBranchChange(e: Event) {
     if (!repo) return;
+    const id = repo.id;
     const val = (e.target as HTMLInputElement).value.trim();
     autocommitBranch = val;
-    try {
-      await setAutocommitBranch(repo.id, val === '' ? null : val);
-    } catch (err) {
-      addToast(String(err), 'error');
-    }
+    const write = (branchWrites.get(id) ?? Promise.resolve(true))
+      .then(() => setAutocommitBranch(id, val || null))
+      .then(() => true, err => {
+        addToast(String(err), 'error');
+        return false;
+      });
+    branchWrites.set(id, write);
+    const saved = await write;
+    if (branchWrites.get(id) !== write) return;
+    branchWrites.delete(id);
+    if (!saved && repo?.id === id) await loadAutocommitBranch();
+    if (saved && repo?.id === id && isContributor) await refreshShared();
   }
 
   async function handleSetLocalPath() {
@@ -507,7 +518,7 @@
   // T-000235: the repo's own Sync button. A repo in a project syncs that project;
   // a repo without one (a contributor's, not linked yet) is probed for the
   // owner's structure, which links it to a project.
-  type ProjectSyncStage = 'waiting_for_repo' | 'shared_refs' | 'docs' | 'exchange' | 'publish' | 'other_repos';
+  type ProjectSyncStage = 'waiting_for_repo' | 'shared_refs' | 'related_repos' | 'docs' | 'exchange' | 'publish' | 'other_repos';
   let syncingRepo = $state<number | null>(null);
   let syncStage = $state<ProjectSyncStage>('shared_refs');
 
@@ -550,6 +561,9 @@
 
   async function handleSyncRepo() {
     if (!repo || syncBusy) return;
+    const id = repo.id;
+    const write = branchWrites.get(id);
+    if (write && (!(await write) || repo?.id !== id || syncBusy || branchWrites.has(id))) return;
     // F-000045: a repo without a local folder offers to clone itself first;
     // a local-only repo has nothing to clone from and keeps the existing
     // «Указать папку» affordance (handleSetLocalPath is unchanged).
@@ -743,13 +757,11 @@
           <span class="local-path warn">⚠ {$tStore('repo.localPathNotFound' as any)}</span>
           <button class="ghost mini" onclick={handleSetLocalPath} type="button">{$tStore('repo.localPathSet' as any)}</button>
         {/if}
-        <button class="sync-btn row-action" onclick={handleSyncRepo} type="button" disabled={syncBusy} title={syncButtonLabel}>
+        <button class="sync-btn row-action" onclick={handleSyncRepo} type="button" disabled={syncBusy}
+          title={syncingRepo === repo.id ? $tStore(`sync.stage.${syncStage}`) : syncButtonLabel}>
           <span class="btn-icon">🔄</span>
           <span class="btn-label">{syncButtonLabel}</span>
         </button>
-        {#if syncingRepo === repo.id}
-          <span class="meta-text" role="status">{$tStore(`sync.stage.${syncStage}`)}</span>
-        {/if}
         <button class="init-docs-btn row-action" onclick={handleInitDocs} type="button" title={$tStore('repo.initDocsButton' as any)}>
           <span class="btn-icon">📚</span>
           <span class="btn-label">{$tStore('repo.initDocsButton' as any)}</span>

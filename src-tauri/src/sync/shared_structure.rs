@@ -135,6 +135,14 @@ pub struct JoinRequest {
     pub branch: String,
 }
 
+/// Local retry of an explicit card action, never part of the Git request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingJoin {
+    pub github: String,
+    pub owner: StructMain,
+    pub request: JoinRequest,
+}
+
 /// T-000254: result of approving a helper's join request — the new structure,
 /// and whether it already reached the remote dev branch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1219,6 +1227,8 @@ pub struct SharedImport {
     /// canonical ref. A worktree copy is never an enrollment intent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chronology_approvals: Vec<JoinRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_join: Option<PendingJoin>,
     #[serde(default)]
     pub blobs: BTreeMap<String, String>,
     /// Unix seconds of the last probe of this repo for a shared structure

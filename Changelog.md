@@ -5,7 +5,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 ## [Unreleased]
 
 ### Fixed
+- Retry a requested join after a failed Git publication without a second click. Wait for the selected branch to save, show the fetched roster and keep Sync available to enrolled contributors without a local project (T-000314).
 - Count ordinary announcement receipts for the current text without requiring a commit trailer. A stale marker or an undelivered branch cannot acknowledge a revision (T-000312).
+- Keep repository actions in place while syncing. The Sync tooltip shows the current stage. A manual join check now reports Git access failures (T-000314).
+- Refresh join requests after background fetch, clear the pending notice upon enrollment and skip unrelated owner locks during branch checks (T-000314).
 
 ## [1.26.2] — 2026-12-17
 

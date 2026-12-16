@@ -1882,6 +1882,7 @@ pub fn run_project_sync(db: &AppDb, project_id: i64) -> Result<SyncResult, Strin
 pub enum ProjectSyncStage {
     WaitingForRepo,
     SharedRefs,
+    RelatedRepos,
     Docs,
     Exchange,
     Publish,

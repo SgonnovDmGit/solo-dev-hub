@@ -75,15 +75,14 @@ export async function runSharedProbe(repoId?: number): Promise<void> {
   isSyncing.set(true);
   try {
     const result = await probeSharedCore(repoId);
-    const issues = visibleSyncIssues(result.errors, true);
+    const issues = visibleSyncIssues(result.errors, repoId == null);
     if (issues.length > 0) {
       const header = tf('sync.errors', issues.length);
       toastSyncIssues(`${header}\n{0}`, issues, 'warning');
     }
   } catch (err) {
-    // The probe is a side job of the repo-list sync: a failure must not
-    // read as a failed sync.
     console.warn('Shared discovery:', err);
+    if (repoId != null) addToast(tf('sync.notCompleted'), 'info');
   } finally {
     isSyncing.set(false);
     await refreshAfterSync();
