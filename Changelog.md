@@ -4,6 +4,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 
 ## [Unreleased]
 
+## [1.26.2] — 2026-12-17
+
 ### Fixed
 - Resume delivery after shared history verification without another click. Keep disputed REQ copies on their respective branches without blocking unrelated requirements (T-000309, T-000311).
 - Recover task edits without restoring unclocked headings from old transport copies (T-000311).
