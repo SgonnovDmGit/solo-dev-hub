@@ -6320,13 +6320,11 @@ fn phase_a_main(
                     result.map(|_| ())
                 })();
                 if let Err(e) = topology {
-                    if e != super::topology::PublicationStatus::Checking.message() {
-                        pass.issue(
-                            repo_issue(Code::ManagedFileFailed, repo)
-                                .target(super::topology::PATH)
-                                .detail(e),
-                        );
-                    }
+                    pass.issue(
+                        repo_issue(Code::ManagedFileFailed, repo)
+                            .target(super::topology::PATH)
+                            .detail(e),
+                    );
                 }
             }
         }

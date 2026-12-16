@@ -234,10 +234,14 @@ fn exchange_fixture_with_visibility(visibility: Visibility) -> ExchangeFixture {
             },
         )
     };
-    assert_eq!(
-        maintain(&parent).unwrap_err(),
-        topology::PublicationStatus::Checking.message()
-    );
+    let waiting = |db: &AppDb, status| {
+        assert!(!maintain(db).unwrap());
+        assert_eq!(
+            topology::publication_status(db, Some(a_id), None),
+            Some(status)
+        );
+    };
+    waiting(&parent, topology::PublicationStatus::Checking);
     let [probe]: [topology::EvidenceRequest; 1] =
         topology::evidence_requests(&parent).try_into().unwrap();
     assert_eq!(
@@ -247,10 +251,7 @@ fn exchange_fixture_with_visibility(visibility: Visibility) -> ExchangeFixture {
     let parent = if public {
         parent
     } else {
-        assert_eq!(
-            maintain(&parent).unwrap_err(),
-            topology::PublicationStatus::ApprovalRequired.message()
-        );
+        waiting(&parent, topology::PublicationStatus::ApprovalRequired);
         assert_eq!(g(a.bare.path(), &["rev-parse", "dev"]), tip);
         let [review]: [topology::EvidenceRequest; 1] =
             topology::evidence_requests(&parent).try_into().unwrap();
@@ -265,10 +266,7 @@ fn exchange_fixture_with_visibility(visibility: Visibility) -> ExchangeFixture {
         // Restart before publication: durable consent still needs fresh evidence.
         drop(parent);
         let parent = AppDb::new(parent_file.clone()).unwrap();
-        assert_eq!(
-            maintain(&parent).unwrap_err(),
-            topology::PublicationStatus::Checking.message()
-        );
+        waiting(&parent, topology::PublicationStatus::Checking);
         fresh(&parent, visibility);
         parent
     };
