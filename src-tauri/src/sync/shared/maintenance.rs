@@ -66,6 +66,88 @@ struct VerifiedInput {
 type Observation = (ChronologyAttempt, ChronologyStatus, Option<VerifiedInput>);
 static STATUS: LazyLock<Mutex<HashMap<i64, Observation>>> = LazyLock::new(Default::default);
 
+// Continue only a requested project pass, never every project discovered by
+// the background timer. Different parent projects may share this checkout.
+struct DeferredProject {
+    root: PathBuf,
+    generation: u64,
+    login: String,
+    github: Option<String>,
+    assignment: Option<i64>,
+}
+
+static DEFERRED: LazyLock<Mutex<HashMap<(i64, i64), DeferredProject>>> =
+    LazyLock::new(Default::default);
+
+pub(super) fn defer_project(pass: &RepoPass, project: i64) {
+    let Some(generation) = pass.lifecycle_gen else {
+        return;
+    };
+    DEFERRED.lock().unwrap().insert(
+        (pass.repo.id, project),
+        DeferredProject {
+            root: pass.root.clone(),
+            generation,
+            login: pass.login.clone(),
+            github: pass.repo.github_name.clone(),
+            assignment: pass.repo.project_id,
+        },
+    );
+}
+
+pub(super) fn forget_project(repo: i64, project: i64) {
+    DEFERRED.lock().unwrap().remove(&(repo, project));
+}
+
+/// Called after releasing the repository guard. Claim each continuation once;
+/// the ordinary sync rechecks the binding, authority and current refs.
+pub(crate) fn resume_verified_projects(db: &AppDb, id: i64, home: Option<PathBuf>) -> bool {
+    if !DEFERRED.lock().unwrap().keys().any(|(repo, _)| *repo == id)
+        || maintenance_status(db, id).state != "verified"
+    {
+        return false;
+    }
+    let claimed = {
+        let mut queue = DEFERRED.lock().unwrap();
+        let keys: Vec<_> = queue
+            .keys()
+            .filter(|(repo, _)| *repo == id)
+            .copied()
+            .collect();
+        keys.into_iter()
+            .filter_map(|key| queue.remove(&key).map(|job| (key.1, job)))
+            .collect::<Vec<_>>()
+    };
+    let mut resumed = false;
+    for (project, job) in claimed {
+        let Ok(repo) = db.get_repository(id) else {
+            continue;
+        };
+        if !lifecycle_is_current(id, &job.root, job.generation)
+            || repo.local_path.as_deref().map(Path::new) != Some(&job.root)
+            || repo.github_name != job.github
+            || repo.project_id != job.assignment
+            || db.github_login().as_ref() != Some(&job.login)
+            || (repo.project_id != Some(project)
+                && !crate::sync::project_sync::local_req_git_neighbors(db, project).contains(&id))
+        {
+            continue;
+        }
+        match crate::sync::project_sync::run_project_sync_pipeline(
+            db,
+            project,
+            home.clone(),
+            true,
+            Some(id),
+            &|_| {},
+        ) {
+            Ok(_) => resumed = true,
+            Err(e) => eprintln!("[shared-sync] deferred project {project}: {e}"),
+        }
+    }
+    resumed
+}
+
 pub(crate) fn maintenance_status(db: &AppDb, id: i64) -> ChronologyStatus {
     let root = db
         .get_repository(id)
@@ -496,7 +578,7 @@ fn run(
                 }
             }
         }
-    } else if structure.topology.is_some()
+    } else if structure.topology.is_some() && role == Role::Contributor
         || super::super::topology::has_source(db, id).unwrap_or(false)
     {
         let _ = super::super::topology::observe(db, git, repo, root, &dev, &tip);
@@ -545,9 +627,12 @@ fn run(
     let mut pass = new_pass(repo, root, login);
     pass.role = Some(role);
     pass.structure = Some(structure.clone());
-    pass.share_specs = effective_share_specs(db, repo, Some(&structure)).map_err(authority)?;
     pass.own_branch = own_branch_of(db, id);
     pass.fetched = true;
+    if role == Role::Pending {
+        return Err(ChronologyStatus::retry("enrollment", "awaiting enrollment"));
+    }
+    pass.share_specs = effective_share_specs(db, repo, Some(&structure)).map_err(authority)?;
     if let Some(previous) = previous.filter(|p| {
         p.login == login
             && p.share_specs == pass.share_specs
@@ -756,6 +841,9 @@ fn run(
             .filter(|b| pinned.contains_key(b))
             .ok_or_else(|| checkout("checkout is not on an enrolled branch".into()))?;
         let target = &pinned[&branch];
+        origin
+            .check_held_tip(git, root, Some(&branch), target)
+            .map_err(proof)?;
         if origin.compact() {
             for revision in pinned.values() {
                 require_compact_addresses(git, root, revision).map_err(proof)?;
@@ -1297,6 +1385,7 @@ pub(super) fn require_published_at(
     .map_err(chronology_wait)?;
     require_committed_worktree_marker(git, root)?;
     for (branch, oid) in &pinned {
+        origin.check_held_tip(git, root, Some(branch), oid)?;
         if protocol_blob(git, root, oid)?.as_deref() != Some(&marker) {
             return Err(chronology_wait(format!(
                 "origin/{branch}: awaiting verified chronology delivery"
@@ -1326,22 +1415,33 @@ pub(super) fn publish_pending_request(
     db: &AppDb,
     git: &GitBinary,
     pass: &RepoPass,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let (Some(structure), Some(own)) = (&pass.structure, &pass.own_branch) else {
-        return Ok(());
+        return Ok(false);
     };
-    if !pass.fetched || !pass.net_ok || !ss::is_valid_request_login(&pass.login) {
-        return Ok(());
+    if !pass.net_ok || !ss::is_valid_request_login(&pass.login) {
+        return Ok(false);
     }
     verify_repo_origin(git, &pass.root, &pass.repo)?;
     let dev = &structure.main.dev_branch;
-    let tip = git_sync::rev_parse(git, &pass.root, &remote_ref(dev))?
-        .ok_or("missing fetched owner branch")?;
+    let Some(tip) = git_sync::rev_parse(git, &pass.root, &remote_ref(dev))? else {
+        return if pass.fetched {
+            Err("missing fetched owner branch".into())
+        } else {
+            Ok(false)
+        };
+    };
     let trusted = trusted_owner_structure(db, git, &pass.repo, &pass.root, &tip)?;
     if &trusted != structure
         || ss::derive_role(Some(&trusted), Some(&pass.login)) != Some(Role::Pending)
     {
-        return Err("shared enrollment moved; join request will retry".into());
+        return Ok(false);
+    }
+    if read_join_request(git, &pass.root, &tip, &pass.login).is_ok_and(|req| req.branch == *own) {
+        return Ok(true);
+    }
+    if !pass.fetched {
+        return Ok(false);
     }
     let req = JoinRequest {
         login: pass.login.clone(),
@@ -1355,7 +1455,8 @@ pub(super) fn publish_pending_request(
         dev,
         &tip,
         &[bytes(&request_rel_path(&pass.login), body)],
-    )
+    )?;
+    Ok(true)
 }
 
 fn publish_initial(
@@ -1374,7 +1475,6 @@ fn publish_initial(
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut protocol = parse_protocol(render_protocol(&at, canonical).as_bytes())?;
     protocol.chronology = RECOVERED_CHRONOLOGY_VERSION;
-    let protocol = serde_json::to_string_pretty(&protocol).map_err(|e| e.to_string())?;
     let scope = plumb_pathspec(Role::Contributor, &pass.login, pass.share_specs);
     let heads = pinned.values().cloned().collect::<BTreeSet<_>>();
     let editors = enrolled_editors(structure);
@@ -1386,7 +1486,7 @@ fn publish_initial(
                 "origin/{branch}: marker precedes verified owner activation"
             ));
         }
-        let mut changes = edit_history::recovery_changes(
+        let (mut changes, disputes) = edit_history::published_recovery_plan(
             git,
             root,
             tip,
@@ -1397,8 +1497,17 @@ fn publish_initial(
             now,
             None,
             false,
-        )?;
-        changes.push(bytes(PROTOCOL_PATH, protocol.clone()));
+            None,
+        )?
+        .into_initial(pinned)?;
+        if !updates.is_empty() && protocol.disputed_reqs != disputes {
+            return Err("activation plans disagree on disputed REQs".into());
+        }
+        protocol.disputed_reqs = disputes;
+        changes.push(bytes(
+            PROTOCOL_PATH,
+            serde_json::to_string_pretty(&protocol).map_err(|e| e.to_string())?,
+        ));
         if !same_branch(branch, &structure.main.dev_branch) {
             // The current owner structure may have arrived only on the
             // canonical ref. Do not copy a participant's worktree metadata.
@@ -1437,7 +1546,8 @@ fn publish_initial(
         .iter()
         .map(|(next, _, _)| next.clone())
         .collect::<Vec<_>>();
-    for next in &proof_heads {
+    for (next, branch, _) in &updates {
+        origin.check_held_tip(git, root, Some(branch), next)?;
         verify_recovered_input_with_proofs(
             git,
             root,

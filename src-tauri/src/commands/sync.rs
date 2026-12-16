@@ -3,7 +3,7 @@ use crate::models::*;
 use crate::sync;
 use chrono;
 use std::path::{Path, PathBuf};
-use tauri::State;
+use tauri::{Emitter, State};
 
 // ── Requirements sync commands ───────────────────────────────────────────────
 
@@ -226,8 +226,20 @@ pub fn sync_project(
     app: tauri::AppHandle,
     db: State<AppDb>,
     project_id: i64,
+    focus_repo: Option<i64>,
 ) -> Result<SyncResult, String> {
-    let result = sync::run_project_sync(&db, project_id);
+    let result = sync::run_project_sync_observed(&db, project_id, focus_repo, &|observation| {
+        match observation {
+            sync::ProjectSyncObservation::Stage(stage) => {
+                if let Some(repo_id) = focus_repo {
+                    let _ = app.emit("repo-sync-stage", (repo_id, stage));
+                }
+            }
+            sync::ProjectSyncObservation::OwnerFetched(repo_id) => {
+                let _ = app.emit("shared-owner-fetched", repo_id);
+            }
+        }
+    });
     crate::commands::rule_proposals::schedule_index_refresh(&app);
     crate::commands::rule_proposals::schedule_pending_rule_deliveries(&app);
     crate::commands::rule_proposals::schedule_auto_decisions(&app);
@@ -237,8 +249,12 @@ pub fn sync_project(
 /// Contributor mode: probe the role-less repos for a shared structure and run
 /// the sync of every project they land in. Git + network, so off the UI thread.
 #[tauri::command(async)]
-pub fn probe_shared_repos(app: tauri::AppHandle, db: State<AppDb>) -> Result<SyncResult, String> {
-    let result = sync::probe_shared_repos(&db);
+pub fn probe_shared_repos(
+    app: tauri::AppHandle,
+    db: State<AppDb>,
+    repo_id: Option<i64>,
+) -> Result<SyncResult, String> {
+    let result = sync::probe_shared_repos(&db, repo_id);
     crate::commands::rule_proposals::schedule_index_refresh(&app);
     crate::commands::rule_proposals::schedule_pending_rule_deliveries(&app);
     crate::commands::rule_proposals::schedule_auto_decisions(&app);
@@ -876,7 +892,7 @@ pub fn confirm_requirement(
     filename: String,
     source_repo_id: i64,
     target_repo_id: i64,
-) -> Result<(), String> {
+) -> Result<sync::local_req_closure::ConfirmOutcome, String> {
     // Both IDs are needed: a basename is not an endpoint. Either project's
     // screen may show the pair; the shared closure service separately checks
     // that this install is operating the sender's writer checkout.

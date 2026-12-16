@@ -70,6 +70,11 @@ fn maintain_checkout(app: &AppHandle, attempt: sync::shared::ChronologyAttempt) 
         if sync::shared::run_chronology_attempt(&db, &git, attempt) {
             let _ = app.emit("shared-data-imported", id);
         }
+        if sync::shared::resume_verified_projects(&db, id, dirs::home_dir()) {
+            let _ = app.emit("shared-data-imported", id);
+            commands::rule_proposals::schedule_index_refresh(app);
+            commands::rule_proposals::schedule_pending_rule_deliveries(app);
+        }
     }
     if before != db.get_shared_state(id).ok().and_then(|s| s.shared_role) {
         let _ = app.emit("shared-enrollment-changed", id);

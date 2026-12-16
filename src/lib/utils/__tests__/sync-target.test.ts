@@ -13,5 +13,6 @@ describe('chooseSyncAction', () => {
   it('probes a repo without a project', () => {
     expect(chooseSyncAction(null)).toEqual({ kind: 'probe' });
     expect(chooseSyncAction(undefined)).toEqual({ kind: 'probe' });
+    expect(chooseSyncAction(7, true)).toEqual({ kind: 'probe' });
   });
 });

@@ -67,11 +67,11 @@ async function withAdminChecks(run: () => Promise<SyncResult>): Promise<SyncResu
 }
 
 /** Sync one project, verifying administrator checks (at most one re-run). No toasts. */
-export function syncProjectCore(projectId: number): Promise<SyncResult> {
-  return withAdminChecks(() => syncProject(projectId));
+export function syncProjectCore(projectId: number, focusRepo?: number): Promise<SyncResult> {
+  return withAdminChecks(() => syncProject(projectId, focusRepo));
 }
 
 /** The probe of role-less repos, with the same verification step. No toasts. */
-export function probeSharedCore(): Promise<SyncResult> {
-  return withAdminChecks(() => probeSharedRepos());
+export function probeSharedCore(repoId?: number): Promise<SyncResult> {
+  return withAdminChecks(() => probeSharedRepos(repoId));
 }

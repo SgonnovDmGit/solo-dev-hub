@@ -4,11 +4,11 @@ use super::{git_sync, path_in_specs, uses_whole_file_clock, FileChange, FileCont
 use crate::sync::clock_stamp::committed_edit_delta;
 use crate::sync::edit_clocks::{
     compact_ledger_path, encoded_ledger_path, header_key, ledger_locations, ledger_path,
-    pick_winner, read_compact, value_hash, ClockEntry, ClockLedger, COMPACT_FORMAT_VERSION,
-    FILE_KEY, MAX_BYTES, STRUCTURE_KEY,
+    pick_winner, prose_key, read_compact, row_key, value_hash, ClockEntry, ClockLedger,
+    DisputedReqs, COMPACT_FORMAT_VERSION, FILE_KEY, MAX_BYTES, STRUCTURE_KEY,
 };
 use crate::sync::heading_occurrences::{self, Occurrence, OccurrenceEdit};
-use crate::sync::merge_by_id::{kind_for_path, merge_shared_file_projection, parse};
+use crate::sync::merge_by_id::{kind_for_path, merge_shared_file_projection, parse, Line};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -542,7 +542,11 @@ fn replaced_api_edits(
     history: &[HistoryCommit],
 ) -> Result<BTreeSet<(String, String)>, String> {
     let mut deliveries: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for commit in history.iter().rev().filter(|c| c.ordinary_transport()) {
+    for commit in history
+        .iter()
+        .rev()
+        .filter(|c| c.ordinary_transport() || c.legacy_api_import())
+    {
         for (path, change) in &commit.changes {
             if (path.starts_with("docs/server-api/") || path.starts_with("docs/microservice-api/"))
                 && change.before.as_ref().map(|b| &b.oid) != change.after.as_ref().map(|b| &b.oid)
@@ -551,6 +555,22 @@ fn replaced_api_edits(
             }
         }
     }
+    if deliveries.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    // The path-limited log has simplified parents. Read the actual DAG once
+    // rather than spawning merge-base for every import/edit/tip combination.
+    let mut args = vec!["--no-replace-objects", "rev-list", "--parents"];
+    args.extend(tips.iter().map(String::as_str));
+    let graph = git_sync::run_ok(git, root, &args)?;
+    let parents: HashMap<_, _> = text(&graph.stdout)?
+        .lines()
+        .map(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            let oid = fields.next().ok_or("empty commit in ancestry graph")?;
+            Ok::<_, String>((oid, fields.collect::<Vec<_>>()))
+        })
+        .collect::<Result<_, _>>()?;
     let mut edges = HashMap::new();
     let mut ancestor = |a: &str, b: &str| -> Result<bool, String> {
         if a == b {
@@ -560,7 +580,24 @@ fn replaced_api_edits(
         if let Some(result) = edges.get(&pair) {
             return Ok(*result);
         }
-        let result = git_sync::is_ancestor(git, root, a, b)?;
+        let mut pending = vec![b];
+        let mut seen = std::collections::HashSet::new();
+        let mut result = false;
+        while let Some(id) = pending.pop() {
+            if id == a {
+                result = true;
+                break;
+            }
+            if seen.insert(id) {
+                pending.extend(
+                    parents
+                        .get(id)
+                        .ok_or("incomplete shared ancestry graph")?
+                        .iter()
+                        .copied(),
+                );
+            }
+        }
         edges.insert(pair, result);
         Ok(result)
     };
@@ -589,24 +626,7 @@ fn replaced_api_edits(
                     let pre_share = match unshared.get(import) {
                         Some(value) => *value,
                         None => {
-                            let markers = [
-                                super::STRUCTURE_REL_PATH.into(),
-                                super::PROTOCOL_PATH.into(),
-                            ];
-                            let absent = super::git_bytes(
-                                git,
-                                root,
-                                &[
-                                    "--no-replace-objects",
-                                    "log",
-                                    "-1",
-                                    "--full-history",
-                                    "--format=%H",
-                                    import,
-                                ],
-                                &markers,
-                            )?
-                            .is_empty();
+                            let absent = predates_sharing(git, root, import)?;
                             unshared.insert(import, absent);
                             absent
                         }
@@ -624,6 +644,26 @@ fn replaced_api_edits(
         }
     }
     Ok(replaced)
+}
+
+fn predates_sharing(git: &GitBinary, root: &Path, tip: &str) -> Result<bool, String> {
+    Ok(super::git_bytes(
+        git,
+        root,
+        &[
+            "--no-replace-objects",
+            "log",
+            "-1",
+            "--full-history",
+            "--format=%H",
+            tip,
+        ],
+        &[
+            super::STRUCTURE_REL_PATH.into(),
+            super::PROTOCOL_PATH.into(),
+        ],
+    )?
+    .is_empty())
 }
 
 impl Replay {
@@ -954,6 +994,8 @@ pub(super) struct ActivationOrigin {
     transition: Option<String>,
     marker: String,
     compact: Option<CompactOrigin>,
+    pub(super) held: BTreeSet<String>,
+    held_heads: BTreeMap<String, String>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1044,7 +1086,8 @@ impl ActivationOrigin {
                 independent: transition.subject == COMPACT_RECOVERY_SUBJECT,
             };
             if compact.independent {
-                if &protocol.baseline_commit != parent
+                if protocol.disputed_reqs.is_some()
+                    || &protocol.baseline_commit != parent
                     || prior_compact(git, root, &history, transition)?
                 {
                     return Err(
@@ -1058,6 +1101,8 @@ impl ActivationOrigin {
                     transition: None,
                     marker: marker.to_owned(),
                     compact: Some(compact),
+                    held: BTreeSet::new(),
+                    held_heads: BTreeMap::new(),
                 });
             }
             let old = marker_change(transition, Some(marker))
@@ -1066,6 +1111,7 @@ impl ActivationOrigin {
             let old_protocol =
                 crate::sync::edit_clocks::parse_protocol(&super::cat_blob(git, root, &old.oid)?)?;
             if old_protocol.chronology != super::RECOVERED_CHRONOLOGY_VERSION
+                || old_protocol.disputed_reqs != protocol.disputed_reqs
                 || old_protocol.baseline_commit != protocol.baseline_commit
                 || old_protocol.activated_at != protocol.activated_at
             {
@@ -1110,6 +1156,7 @@ impl ActivationOrigin {
         let initial =
             crate::sync::edit_clocks::parse_protocol(&super::cat_blob(git, root, original)?)?;
         if initial.baseline_commit != protocol.baseline_commit
+            || initial.disputed_reqs != protocol.disputed_reqs
             || initial.activated_at != protocol.activated_at
         {
             return Err("canonical protocol changed the original activation metadata".into());
@@ -1150,6 +1197,20 @@ impl ActivationOrigin {
         } else {
             return Err("canonical protocol differs from the original owner marker".into());
         };
+        let held = match &protocol.disputed_reqs {
+            Some(disputes) if original == marker && transition.is_some() => {
+                verify_initial_disputes(
+                    git,
+                    root,
+                    &protocol.baseline_commit,
+                    owner,
+                    marker,
+                    disputes,
+                )?
+            }
+            Some(_) => return Err("REQ holds require an original v2 activation".into()),
+            None => BTreeSet::new(),
+        };
         Ok(Self {
             oid: origin.oid.clone(),
             parent: protocol.baseline_commit,
@@ -1157,11 +1218,39 @@ impl ActivationOrigin {
             transition,
             marker: marker.to_owned(),
             compact: None,
+            held,
+            held_heads: protocol.disputed_reqs.map(|d| d.heads).unwrap_or_default(),
         })
     }
 
     pub(super) fn compact(&self) -> bool {
         self.compact.is_some()
+    }
+
+    pub(super) fn check_held_tip(
+        &self,
+        git: &GitBinary,
+        root: &Path,
+        branch: Option<&str>,
+        tip: &str,
+    ) -> Result<(), String> {
+        if self.held.is_empty() {
+            return Ok(());
+        }
+        let pinned = if let Some(pin) = branch.and_then(|b| self.held_heads.get(b)) {
+            pin
+        } else {
+            let lineage = git_sync::run_ok(
+                git,
+                root,
+                &["--no-replace-objects", "rev-list", "--first-parent", tip],
+            )?;
+            text(&lineage.stdout)?
+                .lines()
+                .find_map(|oid| self.held_heads.values().find(|pin| pin.as_str() == oid))
+                .ok_or("disputed REQ has no enrolled first-parent history")?
+        };
+        require_held_unchanged(git, root, pinned, tip, &self.held)
     }
 
     fn independent(&self) -> bool {
@@ -1313,6 +1402,165 @@ pub(super) fn recovery_changes(
 pub(super) struct HistoryPlan {
     pub(super) changes: Vec<FileChange>,
     pub(super) holds: Vec<String>,
+    initial_req_disputes: BTreeMap<String, InitialReqDispute>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct InitialReqDispute {
+    retained_blob: String,
+    // Fetched tip and the exact transport commit that removed this body.
+    removals: BTreeMap<String, String>,
+}
+
+fn initial_req_triplet(path: &str) -> Option<[String; 3]> {
+    let path = path.strip_prefix("docs/InOutBox/")?;
+    let (lane, tail) = path.split_once('/')?;
+    let (peer, file) = tail.split_once('/')?;
+    if !matches!(lane, "inbox" | "outbox")
+        || peer.is_empty()
+        || matches!(peer, "." | "..")
+        || peer.contains(['\\', ':', '*', '?', '[', ']'])
+        || peer.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let req = crate::sync::requirements::ReqName::parse(file)?;
+    Some(
+        req.files()
+            .map(|file| format!("docs/InOutBox/{lane}/{peer}/{file}")),
+    )
+}
+
+pub(super) fn req_hold_paths<'a>(
+    bodies: impl IntoIterator<Item = &'a String>,
+) -> Result<BTreeSet<String>, String> {
+    let mut held = BTreeSet::new();
+    for body in bodies {
+        for path in initial_req_triplet(body).ok_or("invalid disputed REQ address")? {
+            held.extend(ledger_locations(&path));
+            held.insert(path);
+        }
+    }
+    Ok(held)
+}
+
+type Snapshot = BTreeMap<String, (String, String)>;
+
+fn require_unclocked_triplets(held: &BTreeSet<String>, trees: &[Snapshot]) -> Result<(), String> {
+    for tree in trees {
+        for (path, (mode, _)) in tree {
+            if held.contains(path)
+                && (path.starts_with(".sdh/") || !matches!(mode.as_str(), "100644" | "100755"))
+            {
+                return Err(format!(
+                    "{path}: disputed REQ has a journal or non-regular copy"
+                ));
+            }
+            if !held.contains(path) && held.contains(&ledger_path(path)) {
+                return Err(format!(
+                    "{path}: disputed REQ has an ambiguous legacy address"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The marker names inputs, not authority to skip a file. Repeat the original
+/// decision from immutable Git objects, without writing a candidate or using
+/// the mutable checkout. Cache only successful proofs of that marker.
+fn verify_initial_disputes(
+    git: &GitBinary,
+    root: &Path,
+    baseline: &str,
+    owner: &str,
+    marker: &str,
+    disputes: &DisputedReqs,
+) -> Result<BTreeSet<String>, String> {
+    type Proofs = HashMap<(PathBuf, String), BTreeSet<String>>;
+    static PROOFS: OnceLock<Mutex<Proofs>> = OnceLock::new();
+    let proofs = PROOFS.get_or_init(Default::default);
+    let key = (root.to_owned(), marker.to_owned());
+    if let Some(held) = proofs.lock().unwrap().get(&key) {
+        return Ok(held.clone());
+    }
+    let bytes = git_sync::show_file_capped(
+        git,
+        root,
+        baseline,
+        super::STRUCTURE_REL_PATH,
+        super::ss::MAX_STRUCTURE_BYTES,
+    )?
+    .ok_or("missing enrollment for disputed REQs")?;
+    let structure = super::ss::parse_structure(&bytes)?;
+    if !super::ss::logins_equal(owner, &structure.main.login)
+        || disputes
+            .heads
+            .get(&structure.main.dev_branch)
+            .map(String::as_str)
+            != Some(baseline)
+        || disputes.heads.len() != structure.participants.len() + 1
+        || structure
+            .participants
+            .iter()
+            .any(|p| !disputes.heads.contains_key(&p.branch))
+        || disputes.heads.values().any(|tip| !is_oid(tip))
+        || disputes.bodies.is_empty()
+    {
+        return Err("invalid enrollment for disputed REQs".into());
+    }
+    let held = req_hold_paths(&disputes.bodies)?;
+    let plan = recovery_plan(
+        git,
+        root,
+        baseline,
+        disputes.heads.values().cloned().collect(),
+        vec![
+            "docs/InOutBox".into(),
+            crate::sync::edit_clocks::CLOCKS_DIR.into(),
+        ],
+        super::enrolled_editors(&structure),
+        true,
+        super::unix_now(),
+        None,
+        false,
+        false,
+        false,
+        None,
+    )?;
+    if !plan.holds.is_empty() || plan.initial_req_disputes.keys().ne(disputes.bodies.iter()) {
+        return Err("disputed REQs disagree with the enrolled Git histories".into());
+    }
+    let mut cache = proofs.lock().unwrap();
+    if cache.len() >= 64 {
+        cache.clear();
+    }
+    cache.insert(key, held.clone());
+    Ok(held)
+}
+
+pub(super) fn require_held_unchanged(
+    git: &GitBinary,
+    root: &Path,
+    before: &str,
+    after: &str,
+    held: &BTreeSet<String>,
+) -> Result<(), String> {
+    if held.is_empty() || before == after {
+        return Ok(());
+    }
+    let scope = [
+        "docs/InOutBox".into(),
+        crate::sync::edit_clocks::CLOCKS_DIR.into(),
+    ];
+    let left = super::ls_tree_with_modes(git, root, before, &scope)?;
+    let right = super::ls_tree_with_modes(git, root, after, &scope)?;
+    if let Some(path) = held.iter().find(|p| left.get(*p) != right.get(*p)) {
+        return Err(format!(
+            "{path}: disputed REQ changed on the destination branch"
+        ));
+    }
+    Ok(())
 }
 
 /// Older writers stamped the checkout before Git cleaned its line endings.
@@ -1370,10 +1618,27 @@ fn initial_text_binding<'a>(
 
 impl HistoryPlan {
     fn require_complete(self) -> Result<Vec<FileChange>, String> {
+        if !self.initial_req_disputes.is_empty() {
+            return Err("initial REQ disputes require pinned activation".into());
+        }
         match self.holds.into_iter().next() {
             Some(error) => Err(error),
             None => Ok(self.changes),
         }
+    }
+
+    pub(super) fn into_initial(
+        self,
+        pins: &BTreeMap<String, String>,
+    ) -> Result<(Vec<FileChange>, Option<DisputedReqs>), String> {
+        if let Some(error) = self.holds.into_iter().next() {
+            return Err(error);
+        }
+        let disputes = (!self.initial_req_disputes.is_empty()).then(|| DisputedReqs {
+            heads: pins.clone(),
+            bodies: self.initial_req_disputes.into_keys().collect(),
+        });
+        Ok((self.changes, disputes))
     }
 }
 
@@ -1604,6 +1869,40 @@ pub(super) fn published_writer_bindings(
     Ok(bindings)
 }
 
+/// A historical blob is a source of winning values, not another live tip.
+/// Its unclocked neighbours must not reappear just because we need one row.
+fn historical_values<'a>(
+    kind: crate::sync::merge_by_id::SharedFileKind,
+    bytes: Cow<'a, [u8]>,
+    ledger: &ClockLedger,
+) -> Result<Cow<'a, [u8]>, String> {
+    let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+    let doc = parse(kind, text);
+    let mut keep = Vec::new();
+    let mut filtered = false;
+    for (line, raw) in doc.lines.iter().zip(text.split_inclusive('\n')) {
+        let key = match line {
+            Line::Header { key, .. } => header_key(key),
+            Line::Ent(i) => row_key(&doc.ents[*i].key),
+            Line::Other(s) if !s.trim().is_empty() => prose_key(&value_hash(s.trim().as_bytes())),
+            _ => {
+                keep.push(raw);
+                continue;
+            }
+        };
+        if ledger.get(&key).is_some() {
+            keep.push(raw);
+        } else {
+            filtered = true;
+        }
+    }
+    if filtered {
+        Ok(Cow::Owned(keep.concat().into_bytes()))
+    } else {
+        Ok(bytes)
+    }
+}
+
 fn recovery_plan(
     git: &GitBinary,
     root: &Path,
@@ -1652,6 +1951,11 @@ fn recovery_plan(
                 .filter(|tip| *tip != dev),
         )
         .collect();
+    if let Some(origin) = activation {
+        for tip in &tips {
+            origin.check_held_tip(git, root, None, tip)?;
+        }
+    }
     let trees = tips
         .iter()
         .map(|tip| super::ls_tree_with_modes(git, root, tip, &key.scope))
@@ -1800,6 +2104,9 @@ fn recovery_plan(
                 continue;
             }
         };
+        if activation.is_some_and(|origin| origin.held.contains(path)) {
+            continue;
+        }
         let mut content_ids: BTreeSet<_> = evidence.value_blobs().collect();
         for (tip, tree) in tips
             .iter()
@@ -1855,7 +2162,8 @@ fn recovery_plan(
             ));
         }
     }
-    let project = |path: &str, contents: Option<&BTreeMap<String, Vec<u8>>>| {
+    let mut initial_req_disputes = BTreeMap::new();
+    let mut project = |path: &str, contents: Option<&BTreeMap<String, Vec<u8>>>| {
         let evidence = resolved(path)?;
         let mut changes = Vec::new();
         let clock = if compact_output {
@@ -1939,40 +2247,75 @@ fn recovery_plan(
             None => load_blobs(git, root, vec![oid])
                 .map(|mut batch| Cow::Owned(batch.remove(oid).unwrap())),
         };
-        let first_activation = activation.is_none() && !compact_output && write_objects;
+        let first_activation = activation.is_none() && !compact_output;
         if first_activation
             && uses_whole_file_clock(path)
             && evidence.winners.is_empty()
             && ledgers.iter().all(|l| l.entries.is_empty())
         {
             if let Some(oid) = oids.iter().flatten().next() {
+                let mut removals = BTreeMap::new();
+                let disagreement =
+                    || format!("{path}: enrolled branches disagree on the initial file");
                 for (tip, observed) in tips.iter().zip(&oids) {
                     if observed.as_ref() == Some(oid) {
                         continue;
                     }
+                    if observed.is_some() {
+                        return Err(disagreement());
+                    }
                     // A newly enrolled branch may never have received this file.
                     // A previously present file that disappeared is ambiguous.
-                    if observed.is_some()
-                        || !super::git_bytes(
-                            git,
-                            root,
-                            &[
-                                "--no-replace-objects",
-                                "--literal-pathspecs",
-                                "log",
-                                "-1",
-                                "--full-history",
-                                "--format=%H",
-                                tip,
-                            ],
-                            &[path.to_owned()],
-                        )?
-                        .is_empty()
-                    {
-                        return Err(format!(
-                            "{path}: enrolled branches disagree on the initial file"
-                        ));
+                    let latest = super::git_bytes(
+                        git,
+                        root,
+                        &[
+                            "--no-replace-objects",
+                            "--literal-pathspecs",
+                            "log",
+                            "-1",
+                            "--full-history",
+                            "--format=%H",
+                            tip,
+                        ],
+                        &[path.to_owned()],
+                    )?;
+                    if latest.is_empty() {
+                        continue;
                     }
+                    let removal = text(&latest)?.trim();
+                    let exact_unproven_removal = initial_req_triplet(path).is_some()
+                        && replay.history.iter().any(|commit| {
+                            commit.oid == removal
+                                && commit.parents.len() == 1
+                                && commit.subject == "chore(sdh-sync): sync shared files"
+                                && commit.author_name == super::SDH_COMMIT_NAME.as_bytes()
+                                && commit.author_email == super::SDH_COMMIT_EMAIL.as_bytes()
+                                && key
+                                    .enrolled
+                                    .contains(&commit.participant.to_ascii_lowercase())
+                                && commit.changes.get(path).is_some_and(|change| {
+                                    change.after.is_none()
+                                        && change.before.as_ref().is_some_and(|before| {
+                                            matches!(before.mode.as_str(), "100644" | "100755")
+                                                && before.oid == *oid
+                                        })
+                                })
+                        });
+                    if !exact_unproven_removal {
+                        return Err(disagreement());
+                    }
+                    removals.insert((*tip).to_string(), removal.to_owned());
+                }
+                if !removals.is_empty() {
+                    initial_req_disputes.insert(
+                        path.to_owned(),
+                        InitialReqDispute {
+                            retained_blob: (*oid).to_owned(),
+                            removals,
+                        },
+                    );
+                    return Ok(changes);
                 }
                 // A previously replicated file can have no author event in this repo.
                 // Its agreed initial bytes precede every real edit, including delayed edits.
@@ -2059,15 +2402,16 @@ fn recovery_plan(
             }
         }
         let project_union = |union: &ClockLedger| {
-            if let Some(contents) = contents {
-                let alternatives = candidates
-                    .iter()
-                    .map(|oid| Ok(Cow::Borrowed(contents[*oid].as_slice())));
-                evidence.project_recovered(path, current, alternatives, union, now)
-            } else {
-                let alternatives = candidates.iter().map(|oid| load(oid));
-                evidence.project_recovered(path, current, alternatives, union, now)
-            }
+            let alternatives = candidates.iter().map(|oid| {
+                let bytes = load(oid)?;
+                match kind_for_path(path) {
+                    Some(kind) if !oids.contains(&Some(*oid)) => {
+                        historical_values(kind, bytes, union)
+                    }
+                    _ => Ok(bytes),
+                }
+            });
+            evidence.project_recovered(path, current, alternatives, union, now)
         };
         let mut paired = project_union(&union)?;
         // Old detached deliveries could retain a writer binding to a private
@@ -2272,6 +2616,15 @@ fn recovery_plan(
         }
     }
     plan.holds.extend(path_errors.into_values());
+    if !initial_req_disputes.is_empty() {
+        let held = req_hold_paths(initial_req_disputes.keys())?;
+        // A journal can carry a decision, or alias a different document
+        // under the legacy addressing scheme. Neither is a transport-only gap.
+        require_unclocked_triplets(&held, &trees)?;
+        plan.changes
+            .retain(|change| !held.contains(change.rel_path.to_string_lossy().as_ref()));
+        plan.initial_req_disputes = initial_req_disputes;
+    }
     Ok(plan)
 }
 
@@ -2337,6 +2690,22 @@ impl HistoryCommit {
                 .transpose()
         };
         Ok(Some((get(&change.before)?, get(&change.after)?)))
+    }
+
+    fn legacy_api_import(&self) -> bool {
+        self.parents.len() == 1
+            && self.author_name == super::SDH_COMMIT_NAME.as_bytes()
+            && self.author_email == super::SDH_COMMIT_EMAIL.as_bytes()
+            && self.subject == "chore(sdh-sync): sync cross-repo files"
+            && self.participant.is_empty()
+            && self.changes.keys().any(|p| p.starts_with("docs/my_api/"))
+            && self.changes.iter().all(|(p, c)| {
+                (p.starts_with("docs/my_api/")
+                    || p.starts_with("docs/server-api/")
+                    || p.starts_with("docs/microservice-api/"))
+                    && p.ends_with(".md")
+                    && c.after.as_ref().is_some_and(|b| b.mode == "100644")
+            })
     }
 
     fn ordinary_transport(&self) -> bool {
@@ -2449,6 +2818,29 @@ impl HistoryCommit {
             // Ordinary repositories can publish cross-repo folders before
             // sharing is enabled. This older transport has no login trailer.
             if self.ordinary_transport() {
+                return Ok(PathEdits::default());
+            }
+            // Only a pre-sharing API *copy* is transport. Never grant the
+            // mixed commit authorship, or extend the writer's file scope.
+            if self.legacy_api_import()
+                && (path.starts_with("docs/server-api/")
+                    || path.starts_with("docs/microservice-api/"))
+                && predates_sharing(git, root, &self.oid)?
+            {
+                return Ok(PathEdits::default());
+            }
+            // An additive delivery has no edit time or closure authority.
+            // Initial projection still checks agreement across all copies.
+            if self.subject.starts_with("chore(sdh-sync): deliver ")
+                && enrolled(&self.participant)
+                && self.changes.iter().all(|(p, c)| {
+                    p.starts_with("docs/InOutBox/inbox/")
+                        && initial_req_triplet(p).is_some()
+                        && c.before.is_none()
+                        && c.after.as_ref().is_some_and(|b| b.mode == "100644")
+                })
+                && super::protocol_blob(git, root, &self.parents[0])?.is_none()
+            {
                 return Ok(PathEdits::default());
             }
             if !enrolled(&self.participant)
@@ -3213,6 +3605,116 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "spawns git: slow on Windows"]
+    fn first_activation_distinguishes_a_disputed_req_from_a_new_delivery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let old = "docs/InOutBox/inbox/client/REQ-018_original.md";
+        let new = "docs/InOutBox/inbox/client/REQ-190_new.md";
+        let [_, response, marker] = initial_req_triplet(old).unwrap();
+        g(root, &["init", "-qb", "dev"]);
+        configure(root);
+        g(root, &["commit", "--allow-empty", "-qm", "base"]);
+        let transport = |login| {
+            g(root, &["add", "--all", "--", "docs/InOutBox"]);
+            g(
+                root,
+                &[
+                    "-c",
+                    &format!("user.name={}", super::super::SDH_COMMIT_NAME),
+                    "-c",
+                    &format!("user.email={}", super::super::SDH_COMMIT_EMAIL),
+                    "commit",
+                    "-qm",
+                    "chore(sdh-sync): sync shared files",
+                    "-m",
+                    &format!("SDH-Participant: {login}"),
+                ],
+            );
+            g(root, &["rev-parse", "HEAD"])
+        };
+        write(root, old, "old shared copy\n");
+        let base = transport("owner");
+        write(root, new, "independent REQ\n");
+        write(root, &response, "response to disputed REQ\n");
+        write(root, &marker, "");
+        let owner = transport("owner");
+        g(root, &["switch", "-qc", "participant", &base]);
+        std::fs::remove_file(root.join(old)).unwrap();
+        let participant = transport("participant");
+        let pins = BTreeSet::from([owner.clone(), participant.clone()]);
+        let plan_for = |tip| {
+            published_recovery_plan(
+                &gb(),
+                root,
+                tip,
+                pins.clone(),
+                vec!["docs/InOutBox".into()],
+                BTreeSet::from(["owner".into(), "participant".into()]),
+                true,
+                super::super::unix_now(),
+                None,
+                false,
+                None,
+            )
+            .unwrap()
+        };
+        let plan = plan_for(&participant);
+        let owner_plan = plan_for(&owner);
+        assert_eq!(plan.initial_req_disputes, owner_plan.initial_req_disputes);
+        let candidate_for = |tip, plan: &HistoryPlan| {
+            git_sync::commit_files_onto_rev(
+                &gb(),
+                root,
+                tip,
+                &plan.changes,
+                "inspect planned independent delivery",
+                "Test",
+                "test@example.com",
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let candidate = candidate_for(&participant, &plan);
+        let owner_candidate = candidate_for(&owner, &owner_plan);
+        assert_eq!(
+            git_sync::show_file(&gb(), root, &candidate, new).unwrap(),
+            Some(b"independent REQ\n".to_vec())
+        );
+        assert_eq!(
+            g(root, &["rev-parse", "refs/heads/participant"]),
+            participant
+        );
+        assert!(plan.holds.is_empty(), "{:?}", plan.holds);
+        let dispute = &plan.initial_req_disputes[old];
+        assert_eq!(
+            dispute.retained_blob,
+            g(root, &["rev-parse", &format!("{base}:{old}")])
+        );
+        assert_eq!(
+            dispute.removals,
+            BTreeMap::from([(participant.clone(), participant)])
+        );
+        assert!(plan.changes.iter().any(|c| c.rel_path == Path::new(new)));
+        for path in [old, &response, &marker] {
+            let ledgers: BTreeSet<_> = ledger_locations(path).map(PathBuf::from).collect();
+            assert!(plan
+                .changes
+                .iter()
+                .all(|c| c.rel_path != Path::new(path) && !ledgers.contains(&c.rel_path)));
+            assert!(git_sync::blob_sha_at(&gb(), root, &candidate, path)
+                .unwrap()
+                .is_none());
+            assert_eq!(
+                git_sync::blob_sha_at(&gb(), root, &owner_candidate, path).unwrap(),
+                git_sync::blob_sha_at(&gb(), root, &owner, path).unwrap(),
+            );
+        }
+        assert!(plan.require_complete().is_err());
+        assert!(owner_plan.require_complete().is_err());
+    }
+
+    #[test]
     fn replay_windows_share_objects_and_keep_an_oversized_edit_together() {
         let sizes = BTreeMap::from([("a", 3), ("b", 2), ("c", 9)]);
         let edits = [
@@ -3875,6 +4377,27 @@ mod tests {
             assert_eq!(projected(&stale).as_deref(), Some(swapped.as_str()));
             assert_eq!(projected(&initial).as_deref(), Some(swapped.as_str()));
         }
+    }
+
+    #[test]
+    fn historical_row_does_not_restore_an_unclocked_transport_heading() {
+        let path = "docs/todo.md";
+        let live = "# Todo\n## v2.0.0\n- [ ] T-000021 | old | 1 | high | open | 2026-12-01\n";
+        let wanted = live.replace("| old |", "| correct |");
+        let historic = format!("{wanted}## v4.0.0\nOnly present in an old service copy\n");
+        let clocks =
+            committed_edit_delta(path, None, Some(wanted.as_bytes()), (b"a", b""), 100).unwrap();
+        let project = |input| {
+            RecoveredPath::project(path, Some(live.as_bytes()), [Ok(input)], &clocks, 200)
+                .unwrap()
+                .unwrap()
+        };
+        let source = Cow::Borrowed(historic.as_bytes());
+        assert_ne!(project(source.clone()), wanted.as_bytes());
+        assert_eq!(
+            project(historical_values(kind_for_path(path).unwrap(), source, &clocks).unwrap()),
+            wanted.as_bytes()
+        );
     }
 
     #[test]

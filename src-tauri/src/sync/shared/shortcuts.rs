@@ -97,6 +97,7 @@ pub(super) fn plan(
     paths: &[String],
 ) -> Result<Shortcuts, String> {
     let mut compact = false;
+    let mut held = BTreeSet::new();
     let recovered = driver_recovered_origin(git, root, &[local, remote])?;
     let legacy = recovered.is_none();
     if let Some((marker, structure, origin)) = recovered {
@@ -112,12 +113,19 @@ pub(super) fn plan(
             &origin,
         )?;
         if base == Some(local) {
+            // A stale pre-activation tracking branch can predate even the
+            // first copy. Its destination baseline is the pinned remote tip,
+            // checked by verify_recovered_input, not this old local tree.
+            if !origin.held.is_empty() && protocol_blob(git, root, local)?.is_some() {
+                edit_history::require_held_unchanged(git, root, local, remote, &origin.held)?;
+            }
             // The verified replacement already reconciles the evidence.
             // Unioning the old local ledger would restore a discarded seed.
             return Ok(Shortcuts::default());
         }
         verify_recovered_input(git, root, local, &marker, scope, &structure, &origin)?;
         compact = origin.compact();
+        held = origin.held;
     }
     let active = (
         protocol_blob(git, root, local)?.is_some(),
@@ -133,9 +141,20 @@ pub(super) fn plan(
     // its publish pathspec may contain only its request and version.
     let mut scope = shared_pathspec(Role::Contributor, "", false);
     scope.extend_from_slice(paths);
-    let ours = ls_tree_with_modes(git, root, local, &scope)?;
-    let theirs = ls_tree_with_modes(git, root, remote, &scope)?;
-    let other;
+    let mut ours = ls_tree_with_modes(git, root, local, &scope)?;
+    let mut theirs = ls_tree_with_modes(git, root, remote, &scope)?;
+    let mut preserve = Vec::new();
+    for path in &held {
+        let left = ours.remove(path);
+        let right = theirs.remove(path);
+        if left != right {
+            preserve.push(FileChange {
+                rel_path: path.into(),
+                content: content(left.as_ref()),
+            });
+        }
+    }
+    let mut other;
     let ancestor = match base {
         Some(b) if b == local => &ours,
         Some(b) if b == remote => &theirs,
@@ -144,10 +163,11 @@ pub(super) fn plan(
                 Some(b) => ls_tree_with_modes(git, root, b, &scope)?,
                 None => Tree::new(),
             };
+            other.retain(|path, _| !held.contains(path));
             &other
         }
     };
-    plan_trees(
+    let mut plan = plan_trees(
         git,
         root,
         &ours,
@@ -158,7 +178,10 @@ pub(super) fn plan(
         active,
         compact,
         legacy.then_some((local, remote)),
-    )
+    )?;
+    plan.keep_absent.extend(held);
+    plan.corrections.extend(preserve);
+    Ok(plan)
 }
 
 /// A checked detached writer may use a different parent from its local

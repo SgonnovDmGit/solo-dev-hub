@@ -80,8 +80,13 @@
       // C1 review-fix: pass both source AND target IDs. Earlier the backend
       // iterated all connected microservices and deleted from any whose
       // filename matched — collided NNNs across MSes erased sibling pairs.
-      await confirmRequirement(projectId, req.filename, sourceRepoId, targetRepoId);
-      addToast(`${req.filename}: confirmed`, 'success');
+      const outcome = await confirmRequirement(projectId, req.filename, sourceRepoId, targetRepoId);
+      if (outcome !== 'confirmed') {
+        const key = outcome === 'queued' ? 'sync.confirmQueued' : 'sync.confirmWaitingForSource';
+        addToast(`${req.filename}: ${$tStore(key)}`);
+        return;
+      }
+      addToast(`${req.filename}: ${$tStore('sync.confirmed')}`, 'success');
       // B-000016: localize update — backend deleted the file pair, this RequirementInfo no longer
       // exists. Filtering keeps surrounding DOM stable so scroll position is preserved.
       requirements = requirements.filter(r =>

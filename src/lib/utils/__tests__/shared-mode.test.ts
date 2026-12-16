@@ -226,6 +226,14 @@ describe('describeSharedStatus', () => {
     expect(p.severity).toBe('info');
   });
 
+  it('does not say a pending helper sent a request without publication evidence', () => {
+    for (const shared_status of [null, 'fetch_failed', 'push_failed'] as const) {
+      const pending = describeSharedStatus(state({ shared_role: 'pending', shared_status }));
+      expect(pending?.textKey).toBe('shared.status.pendingPublication');
+      expect(pending?.severity).toBe('info');
+    }
+  });
+
   it('offers to accept a changed dev branch only for that untrusted code', () => {
     const changed = describeSharedStatus(
       state({ shared_status: 'shared_untrusted', shared_status_detail: 'dev_branch_changed:dev→next' }),

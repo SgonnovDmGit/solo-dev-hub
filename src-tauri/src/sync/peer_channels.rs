@@ -37,7 +37,7 @@
 // no prune can reach it. That is the whole point: tearing an exchange down
 // removes the files but never the numbers, and a number is never reissued.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::db::AppDb;
@@ -700,15 +700,23 @@ fn copy_acks_back(
     b_in: &Path,
     a_out: &Path,
     expected: Option<&BTreeSet<String>>,
+    checked: Option<&BTreeMap<String, BTreeSet<String>>>,
     out: &mut PeerChannelOutcome,
 ) {
     for name in ack_dir_names(b_in) {
+        let body = name.strip_suffix(".ack").expect("ack directory suffix");
         let src_dir = b_in.join(&name);
         let Ok(entries) = std::fs::read_dir(&src_dir) else {
             continue;
         };
         for entry in entries.filter_map(|e| e.ok()) {
             let key = entry.file_name().to_string_lossy().to_string();
+            if checked.is_some_and(|map| {
+                !map.get(body)
+                    .is_some_and(|keys| keys.contains(&key.to_ascii_lowercase()))
+            }) {
+                continue;
+            }
             let src = entry.path();
             let valid = match std::fs::symlink_metadata(&src) {
                 Ok(m) => {
@@ -748,10 +756,8 @@ fn copy_acks_back(
 /// commits that never descend from the body's own commit — so the
 /// authoring add is identified by its `SDH-Participant:` trailer (the key
 /// is the reader's login) and judged by the body in that commit's own
-/// tree. A marker authored against an older revision is a conflict, not
-/// an ack: reported, never counted. An uncommitted marker is the one case
-/// proven fresh by construction: it was authored against this very
-/// worktree body.
+/// tree. An old or unproven marker leaves the current revision unread.
+/// An uncommitted marker is evaluated against this worktree's body.
 fn current_ack_keys(
     git: &GitBinary,
     root: &Path,
@@ -766,9 +772,18 @@ fn current_ack_keys(
         return keys;
     };
     let body_rel = fwd_rel(root, &b_in.join(body));
-    // The body's current revision is judged on the checked-out history: an
-    // --all walk can pick a sibling ref's older commit when timestamps tie.
-    let body_rev = crate::git_sync::blob_sha_at(git, root, "HEAD", &body_rel);
+    let body_rev = match std::fs::read(b_in.join(body)) {
+        Ok(bytes) => crate::git_sync::hash_object_compute(git, root, &body_rel, &bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return keys,
+        Err(e) => Err(e.to_string()),
+    };
+    let body_rev = match body_rev {
+        Ok(rev) => rev,
+        Err(e) => {
+            out.errors.push(peer_issue(&body_rel, e));
+            return keys;
+        }
+    };
     for entry in entries.filter_map(|e| e.ok()) {
         let name = entry.file_name().to_string_lossy().to_string();
         let path = entry.path();
@@ -786,35 +801,30 @@ fn current_ack_keys(
         let marker_rel = fwd_rel(root, &path);
         // An uncommitted marker was written against the body in this very
         // worktree — proven fresh by construction, nothing to judge.
-        let committed = matches!(
-            crate::git_sync::blob_sha_at(git, root, "HEAD", &marker_rel),
-            Ok(Some(_))
-        );
-        let stale = committed
-            && match marker_author_saw(git, root, &marker_rel, &body_rel, &body_rev, &name) {
-                // One of the marker key's own add-commits saw today's body —
-                // it was authored against this revision.
-                Ok(true) => false,
-                Ok(false) => true,
-                Err(e) => {
-                    out.errors.push(peer_issue(&marker_rel, e));
-                    true
-                }
-            };
-        if stale {
-            out.errors.push(
-                SyncIssue::new(Code::VersionConflict, marker_rel).detail(
-                    "ack marker predates the body's current revision — treated as a conflict, not an acknowledgement",
-                ),
-            );
-            continue;
+        let previous = crate::git_sync::blob_sha_at(git, root, "HEAD", &marker_rel);
+        let evidence = previous.and_then(|rev| match rev {
+            None => Ok(AckEvidence::Current),
+            Some(_) => marker_evidence(git, root, &marker_rel, &body_rel, &body_rev, &name),
+        });
+        match evidence {
+            Ok(AckEvidence::Current) => {
+                keys.insert(name.to_ascii_lowercase());
+            }
+            Ok(AckEvidence::PreviousRevision | AckEvidence::Unproven) => {}
+            Err(e) => out.errors.push(peer_issue(&marker_rel, e)),
         }
-        keys.insert(name.to_ascii_lowercase());
     }
     keys
 }
 
-/// Did a commit signed by the marker's own participant add the marker
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AckEvidence {
+    Current,
+    PreviousRevision,
+    Unproven,
+}
+
+/// Did a commit attributed to the marker's own participant add the marker
 /// beside the body's CURRENT bytes? `git log --all --diff-filter=A`
 /// enumerates every add of the path; transport adds made by other installs
 /// are filtered out by the `SDH-Participant:` trailer (the key is the
@@ -824,14 +834,14 @@ fn current_ack_keys(
 /// body's commit, but its author's own commit records what the reader
 /// read. A commit without the trailer cannot be attributed and never
 /// proves freshness.
-fn marker_author_saw(
+fn marker_evidence(
     git: &GitBinary,
     root: &Path,
     marker_rel: &str,
     body_rel: &str,
-    body_rev: &Result<Option<String>, String>,
+    body_rev: &str,
     key: &str,
-) -> Result<bool, String> {
+) -> Result<AckEvidence, String> {
     let out = spawn_cmd(&git.0)
         .args([
             "log",
@@ -851,11 +861,7 @@ fn marker_author_saw(
             String::from_utf8_lossy(&out.stderr)
         ));
     }
-    let body = match body_rev {
-        Ok(Some(b)) => b.clone(),
-        Ok(None) => return Ok(false),
-        Err(e) => return Err(e.clone()),
-    };
+    let mut evidence = AckEvidence::Unproven;
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let Some((sha, participant)) = line.split_once('\x1f') else {
             continue;
@@ -863,12 +869,14 @@ fn marker_author_saw(
         if !participant.trim().eq_ignore_ascii_case(key) {
             continue;
         }
-        if crate::git_sync::blob_sha_at(git, root, sha, body_rel)?.as_deref() == Some(body.as_str())
-        {
-            return Ok(true);
+        if let Some(seen) = crate::git_sync::blob_sha_at(git, root, sha, body_rel)? {
+            if seen == body_rev {
+                return Ok(AckEvidence::Current);
+            }
+            evidence = AckEvidence::PreviousRevision;
         }
     }
-    Ok(false)
+    Ok(evidence)
 }
 
 /// Forward-slash repo-relative path for git calls (`git log -- <path>`).
@@ -884,14 +892,13 @@ fn fwd_rel(root: &Path, path: &Path) -> String {
 /// `<body>.ack/` are removed on BOTH copies — before any copying, so no
 /// replica survives to resurrect the announcement. `expected` is the trusted
 /// reader set of the RECIPIENT repo (logins lowercased); `None`/empty means
-/// the roster is unknown and cleanup must not fire. `shared` carries the
-/// recipient repo's git when it is shared — markers there are validated by
-/// the authoring commit's provenance, not just filename.
+/// the roster is unknown and cleanup must not fire. When `checked` exists,
+/// only the checked recipient evidence counts, not an old outbox replica.
 fn cleanup_fully_acked(
     a_out: &Path,
     b_in: &Path,
     expected: Option<&BTreeSet<String>>,
-    shared: Option<(&GitBinary, &Path)>,
+    checked: Option<&BTreeMap<String, BTreeSet<String>>>,
     out: &mut PeerChannelOutcome,
 ) {
     let Some(expected) = expected else {
@@ -901,12 +908,19 @@ fn cleanup_fully_acked(
         return;
     }
     for body in announce_bodies(a_out) {
-        let mut have = valid_ack_keys(&ack_dir_for(a_out, &body), Some(expected), out);
-        have.extend(match shared {
-            Some((git, root)) => current_ack_keys(git, root, b_in, &body, Some(expected), out),
-            None => valid_ack_keys(&ack_dir_for(b_in, &body), Some(expected), out),
-        });
-        if !expected.iter().all(|k| have.contains(k)) {
+        let complete = match checked {
+            Some(map) => map.get(&body).is_some_and(|have| expected.is_subset(have)),
+            None => {
+                let mut have = valid_ack_keys(&ack_dir_for(a_out, &body), Some(expected), out);
+                have.extend(valid_ack_keys(
+                    &ack_dir_for(b_in, &body),
+                    Some(expected),
+                    out,
+                ));
+                expected.is_subset(&have)
+            }
+        };
+        if !complete {
             continue;
         }
         for dir in [a_out, b_in] {
@@ -982,7 +996,7 @@ fn sync_one_direction(
     a_out: &Path,
     b_in: &Path,
     expected: Option<&BTreeSet<String>>,
-    shared: Option<(&GitBinary, &Path)>,
+    shared: Option<(Option<&GitBinary>, &Path)>,
     ledger: Option<LaneLedger>,
     held: &BTreeSet<String>,
     remote_req: bool,
@@ -1000,8 +1014,26 @@ fn sync_one_direction(
     // T-000245: a revised body invalidates old markers before they can travel
     // back, and a fully-acked announcement closes on both copies together.
     reset_stale_announces(a_out, b_in, out);
-    cleanup_fully_acked(a_out, b_in, expected, shared, out);
-    copy_acks_back(b_in, a_out, expected, out);
+    let checked = shared.map(|git| match (git, expected) {
+        ((Some(git), root), Some(expected)) if !expected.is_empty() => announce_bodies(a_out)
+            .into_iter()
+            .filter(|body| ack_dir_for(b_in, body).is_dir())
+            .map(|body| {
+                let keys = if matches!(
+                    (std::fs::read(a_out.join(&body)), std::fs::read(b_in.join(&body))),
+                    (Ok(sender), Ok(recipient)) if sender == recipient
+                ) {
+                    current_ack_keys(git, root, b_in, &body, Some(expected), out)
+                } else {
+                    BTreeSet::new()
+                };
+                (body, keys)
+            })
+            .collect(),
+        _ => BTreeMap::new(),
+    });
+    cleanup_fully_acked(a_out, b_in, expected, checked.as_ref(), out);
+    copy_acks_back(b_in, a_out, expected, checked.as_ref(), out);
     copy_responses_back(b_in, a_out, held, remote_req, out);
     mirror_outbox(a_out, b_in, ledger, held, remote_req, out);
     drop_orphan_acks(a_out, b_in, out);
@@ -1233,12 +1265,8 @@ pub(crate) fn sync_peer_pair_after_req_check(
     // both checkouts evaluates them, so the recipient's git is read on this
     // machine.
     let git = git_ops::cached_git();
-    let b_shared = (is_shared_repo(db, b))
-        .then(|| git.as_ref().map(|g| (g, b_base)))
-        .flatten();
-    let a_shared = (is_shared_repo(db, a))
-        .then(|| git.as_ref().map(|g| (g, a_base)))
-        .flatten();
+    let b_shared = is_shared_repo(db, b).then_some((git.as_ref(), b_base));
+    let a_shared = is_shared_repo(db, a).then_some((git.as_ref(), a_base));
     // T-000257: each direction gets its own delivery ledger — a's outbox into
     // b's inbox is a different lane than b's outbox into a's inbox.
     let a_to_b = db.map(|d| LaneLedger {
@@ -2101,7 +2129,7 @@ mod tests {
 
     #[test]
     #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
-    fn a_marker_from_an_old_revision_is_a_conflict_not_an_ack() {
+    fn old_and_unproven_markers_do_not_close_or_report_merge_conflicts() {
         use crate::git_ops::check_git_available;
         let git = check_git_available().expect("git available");
 
@@ -2157,18 +2185,57 @@ mod tests {
             ],
         );
 
+        fs::write(b_in.join("ANNOUNCE-001.md.ack/alice"), "").unwrap();
+        run_git(root, &["add", "-A"]);
+        run_git(root, &["-c", "user.name=alice", "commit", "-qm", "read v2"]);
+
+        let body = "ANNOUNCE-001.md";
+        let body_rel = fwd_rel(root, &b_in.join(body));
+        let body_rev = crate::git_sync::hash_object_compute(&git, root, &body_rel, b"v2").unwrap();
+        for (key, verdict) in [
+            ("alice", AckEvidence::Unproven),
+            ("bob", AckEvidence::PreviousRevision),
+            ("carol", AckEvidence::Current),
+        ] {
+            let marker = format!("{body_rel}.ack/{key}");
+            assert_eq!(
+                marker_evidence(&git, root, &marker, &body_rel, &body_rev, key).unwrap(),
+                verdict
+            );
+        }
+
         let mut out = PeerChannelOutcome::default();
-        let keys = current_ack_keys(&git, root, &b_in, "ANNOUNCE-001.md", None, &mut out);
-        assert!(keys.contains("carol"), "fresh marker counts: {:?}", keys);
-        assert!(
-            !keys.contains("bob"),
-            "a marker merged in from the old revision is not an ack"
-        );
-        assert!(
-            out.errors.iter().any(|i| i.subject.contains("bob")),
-            "the stale marker must be reported: {:?}",
-            out.errors
-        );
+        let a_out = root.join("out");
+        fs::create_dir_all(&a_out).unwrap();
+        fs::write(a_out.join(body), "v2").unwrap();
+        let expected = BTreeSet::from(["alice".to_owned(), "bob".to_owned(), "carol".to_owned()]);
+        let pass = |out: &mut PeerChannelOutcome| {
+            sync_one_direction(
+                &a_out,
+                &b_in,
+                Some(&expected),
+                Some((Some(&git), root)),
+                None,
+                &BTreeSet::new(),
+                false,
+                out,
+            );
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+            assert!(out.closed.is_empty());
+            assert!(a_out.join(body).exists());
+            assert!(b_in.join(body).exists());
+        };
+        pass(&mut out);
+        let copies = ack_dir_for(&a_out, body);
+        assert!(copies.join("carol").is_file());
+        assert!(!copies.join("bob").exists());
+        assert!(!copies.join("alice").exists());
+
+        // An old installation may have already transported an invalid ack.
+        fs::write(copies.join("bob"), "").unwrap();
+        pass(&mut PeerChannelOutcome::default());
+        fs::write(copies.join("alice"), "").unwrap();
+        pass(&mut PeerChannelOutcome::default());
 
         // An uncommitted marker was written against this very worktree body —
         // it cannot be stale.

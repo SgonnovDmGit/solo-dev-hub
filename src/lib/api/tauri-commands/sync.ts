@@ -13,8 +13,8 @@ export async function initDocsForRepo(repoId: number): Promise<InitDocsOutcome> 
   return invoke<InitDocsOutcome>('init_docs_for_repo', { repoId });
 }
 
-export async function syncProject(projectId: number): Promise<SyncResult> {
-  const result = await invoke<SyncResult>('sync_project', { projectId });
+export async function syncProject(projectId: number, focusRepo?: number): Promise<SyncResult> {
+  const result = await invoke<SyncResult>('sync_project', { projectId, focusRepo });
   void refreshProposalsSummary();
   return result;
 }
@@ -22,8 +22,8 @@ export async function syncProject(projectId: number): Promise<SyncResult> {
 /** F-000044: probe the repos that are in no shared project yet for the owner's
  *  shared structure and sync every project they land in (the contributor's
  *  join: project created, role assigned, join request sent). */
-export async function probeSharedRepos(): Promise<SyncResult> {
-  const result = await invoke<SyncResult>('probe_shared_repos');
+export async function probeSharedRepos(repoId?: number): Promise<SyncResult> {
+  const result = await invoke<SyncResult>('probe_shared_repos', { repoId });
   void refreshProposalsSummary();
   return result;
 }
@@ -48,8 +48,8 @@ export async function confirmRequirement(
   filename: string,
   sourceRepoId: number,
   targetRepoId: number,
-): Promise<void> {
-  return invoke<void>('confirm_requirement', { projectId, filename, sourceRepoId, targetRepoId });
+): Promise<'confirmed' | 'queued' | 'waiting_for_source'> {
+  return invoke('confirm_requirement', { projectId, filename, sourceRepoId, targetRepoId });
 }
 
 // ── Rename log (F-033) ────────────────────────────────────────────────────────
