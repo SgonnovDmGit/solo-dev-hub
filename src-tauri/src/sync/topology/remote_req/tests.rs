@@ -1443,10 +1443,29 @@ fn enrolled_third_checkout(visibility: Visibility) {
     .is_empty());
     submit_helper(&helper);
     if visibility == Visibility::Public {
+        // A full Windows run can outlive the fixture's one-hour evidence
+        // window. Answer an actual new probe as the UI would, never a consent
+        // request, then require the same result as a pass with fresh evidence.
+        let helper_pass = || {
+            let issues = sync_pass(&helper, h);
+            if !issues.is_empty()
+                && issues.iter().all(|e| {
+                    e == "awaiting fresh GitHub evidence for the enrolled REQ writer repo"
+                })
+            {
+                submit_helper(&helper);
+                return sync_pass(&helper, h);
+            }
+            issues
+        };
         let pump = || {
             for _ in 0..3 {
                 for (db, project) in [(&helper, h), (&parent, p), (&ms, remote_project)] {
-                    let issues = sync_pass(db, project);
+                    let issues = if std::ptr::eq(db, &helper) {
+                        helper_pass()
+                    } else {
+                        sync_pass(db, project)
+                    };
                     assert!(
                         issues.iter().all(
                             |e| e.contains("awaiting fresh") || e.contains("explicit approval")
@@ -1605,6 +1624,8 @@ fn enrolled_third_checkout(visibility: Visibility) {
         )
         .unwrap();
         approve_draft(&ms, remote_project, reverse_name, MICROSERVICE);
+        // Also exercise renewal on fast runners, without waiting for expiry.
+        helper.remote_req.0.lock().unwrap().clear();
         pump();
         absent(
             a.bare.path(),
@@ -1623,7 +1644,8 @@ fn enrolled_third_checkout(visibility: Visibility) {
             if helper_root.join(&inbound).is_file() {
                 break;
             }
-            run(&helper, h);
+            let issues = helper_pass();
+            assert!(issues.is_empty(), "{issues:?}");
         }
         let reverse_path = format!("{a_in}/{reverse_response}");
         assert_eq!(
@@ -1741,7 +1763,8 @@ fn enrolled_third_checkout(visibility: Visibility) {
             read_control(),
             serde_json::json!({"format": 1, "retired": [generation]})
         );
-        run(&helper, h);
+        let issues = helper_pass();
+        assert!(issues.is_empty(), "{issues:?}");
         absent(a.bare.path(), &a_refs, "reply edited during review");
         absent(b.bare.path(), &b_refs, "reply edited during review");
         assert!(publish_public(
