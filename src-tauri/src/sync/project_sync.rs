@@ -1882,6 +1882,7 @@ pub fn run_project_sync(db: &AppDb, project_id: i64) -> Result<SyncResult, Strin
 pub enum ProjectSyncStage {
     WaitingForRepo,
     SharedRefs,
+    RelatedRepos,
     Docs,
     Exchange,
     Publish,
@@ -2050,8 +2051,8 @@ pub(super) fn run_project_sync_pipeline(
     // sync only trains them to ignore warnings. Owner's decision, 2026-10-19
     // ("no server - so what, who cares"); the "no client" case was softened
     // for the same reason earlier. Real delivery failures (connected
-    // microservice without a server repo, parent project without a server,
-    // codex consumer without a matching role) still raise MissingCounterpart.
+    // microservice or parent project without a server repo) still raise
+    // MissingCounterpart. Codex only delivers between matching roles.
     phase(ProjectSyncStage::Exchange);
     let project_type = db
         .get_project(project_id)

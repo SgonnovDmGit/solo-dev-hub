@@ -4150,7 +4150,7 @@ dependencies = [
 
 [[package]]
 name = "solo-dev-hub"
-version = "1.26.2"
+version = "1.26.3"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",

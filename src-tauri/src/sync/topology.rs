@@ -877,9 +877,16 @@ pub(crate) fn maintain_owner(
         return Err("the owner project, role or ref changed before publication".into());
     }
     let scope = publication_scope(db, project_id, &identity, &github, branch, payload)?;
-    db.topology_privacy
-        .check(repo.id, scope.clone())
-        .map_err(PublicationStatus::message)?;
+    // The project exposes pending review through publication_status. Neither
+    // check may publish while waiting, or report waiting as a failed write.
+    let ready = |scope| match db.topology_privacy.check(repo.id, scope) {
+        Ok(()) => Ok(true),
+        Err(PublicationStatus::Checking | PublicationStatus::ApprovalRequired) => Ok(false),
+        Err(status) => Err(status.message()),
+    };
+    if !ready(scope.clone())? {
+        return Ok(false);
+    }
     if !is_anchor {
         let verified = verify_anchor(db, git, &identity)?;
         if verified.identity != identity || verified.payload != scope.exact_graph {
@@ -897,9 +904,9 @@ pub(crate) fn maintain_owner(
     if latest != scope || db.github_login().as_deref() != Some(login) {
         return Err("the topology publication scope changed before publication".into());
     }
-    db.topology_privacy
-        .check(repo.id, latest)
-        .map_err(PublicationStatus::message)?;
+    if !ready(latest)? {
+        return Ok(false);
+    }
     publish(&changes)?;
     db.topology_privacy.clear_repo(repo.id);
     Ok(true)
@@ -1114,6 +1121,33 @@ mod tests {
             );
         }
         accepted
+    }
+
+    #[test]
+    fn private_topology_waits_for_owner_without_a_sync_failure() {
+        let db = local_db("owner");
+        let anchor = Origin::new("owner/infra");
+        let project = fixture_project(&db, &anchor, None, "Infra");
+        remote_ms(&db, project, "owner/info");
+        let before = anchor.snapshot();
+        let git = git();
+        shared::run_phase_a_with_chronology(&db, &git, project);
+        assert!(!supply_evidence(&db, |_| "private"));
+        let pass = shared::run_phase_a_with_chronology(&db, &git, project);
+        let outcome = pass.finish(&db, Some(&git));
+        assert_eq!(
+            publication_status(&db, None, Some(project)),
+            Some(PublicationStatus::ApprovalRequired)
+        );
+        assert_eq!(anchor.snapshot(), before);
+        assert!(
+            !outcome
+                .issues
+                .iter()
+                .any(|i| i.target.as_deref() == Some(PATH)),
+            "{:?}",
+            outcome.issues
+        );
     }
 
     #[test]

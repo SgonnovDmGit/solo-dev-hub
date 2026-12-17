@@ -48,6 +48,49 @@ use tempfile::TempDir;
 const ZERO: &str = "0000000000000000000000000000000000000000";
 
 #[test]
+fn focused_phase_does_not_wait_for_unrelated_owner_maintenance() {
+    let db = AppDb::new(":memory:".into()).unwrap();
+    db.set_setting("github_login", "owner").unwrap();
+    let project = db.create_project("Info", None, "microservice").unwrap();
+    let bind = |name: &str, root: &Path| {
+        let repo = db
+            .upsert_repository(name, None, None, None, None, None)
+            .unwrap();
+        let id = db.bump_repo_id(repo.id);
+        db.set_repo_local_path(id, root.to_str()).unwrap();
+        id
+    };
+    let info = TempDir::new().unwrap();
+    let focus = bind("owner/info", info.path());
+    db.assign_repository(focus, Some(project.id), Some("server"))
+        .unwrap();
+    fs::create_dir(info.path().join(".git")).unwrap();
+    let other = TempDir::new().unwrap();
+    fs::create_dir(other.path().join(".git")).unwrap();
+    let unrelated = bind("owner/other", other.path());
+    db.set_shared_mode(unrelated, true).unwrap();
+    let guard = specs_policy_guard(unrelated);
+    let busy = guard.lock().unwrap();
+    let foreign = TempDir::new().unwrap();
+    fs::create_dir(foreign.path().join(".git")).unwrap();
+    let foreign_id = bind("elsewhere/other", foreign.path());
+    db.set_shared_role(foreign_id, Some("contributor")).unwrap();
+    let foreign_guard = specs_policy_guard(foreign_id);
+    let foreign_busy = foreign_guard.lock().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let git = gb();
+        run_phase_a_observed(&db, Some(&git), Some(project.id), Some(focus), &|_| {});
+        tx.send(()).unwrap();
+    });
+    let completed = rx.recv_timeout(std::time::Duration::from_secs(3));
+    drop(foreign_busy);
+    drop(busy);
+    worker.join().unwrap();
+    completed.expect("unrelated checkout is still locked when the selected project finishes");
+}
+
+#[test]
 #[ignore = "spawns git: slow on Windows; run with --include-ignored"]
 fn discovered_pending_helper_retries_without_a_local_project() {
     let mut w = World::new();
@@ -118,16 +161,28 @@ fn discovered_pending_helper_retries_without_a_local_project() {
     );
     assert!(fx.remote_file("dev", path).is_none());
     assert_ne!(fx.helper_status().as_deref(), Some("pending_approval"));
+    let queued = || ss::read_shared_import(&fx.helper_db, fx.helper_repo).pending_join;
+    assert_eq!(queued().unwrap().request.branch, "helper-dev");
+    // Changing away and back must not resurrect a failed click.
+    set_autocommit_branch_guarded(&fx.helper_db, fx.helper_repo, Some("another/dev")).unwrap();
+    set_autocommit_branch_guarded(&fx.helper_db, fx.helper_repo, Some("helper-dev")).unwrap();
+    assert!(queued().is_none());
+    fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+    maintain_chronology(&fx.helper_db, &git, fx.helper_repo);
+    assert!(fx.remote_file("dev", path).is_none());
+    fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    probe();
+    assert!(queued().is_some());
 
     fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
     let before = fx.remote_rev("dev").unwrap();
     maintain_chronology(&fx.helper_db, &git, fx.helper_repo);
-    assert_eq!(fx.remote_rev("dev").as_deref(), Some(before.as_str()));
-    assert!(probe()
-        .errors
-        .iter()
-        .all(|issue| issue.code == crate::models::SyncIssueCode::SharedPendingApproval));
+    assert!(
+        fx.remote_file("dev", path).is_some(),
+        "a confirmed click must survive a failed push without another click"
+    );
     assert_eq!(fx.helper_status().as_deref(), Some("pending_approval"));
+    assert!(queued().is_none());
     let tip = fx.remote_rev("dev").unwrap();
     assert_eq!(g(&fx.origin, &["diff", "--name-only", &before, &tip]), path);
     assert!(probe().errors.is_empty());
@@ -190,6 +245,59 @@ fn discovered_pending_helper_retries_without_a_local_project() {
     .unwrap();
     assert_eq!(notifications.get(), 1);
     eprintln!("full owner sync: {:?}", started.elapsed());
+
+    // A topology projection need not assign a local project. The explicit
+    // card probe must still fetch after maintenance has changed the role.
+    let approved = ss::approve_request(
+        &structure,
+        &ss::JoinRequest {
+            login: "helper".into(),
+            branch: "helper-dev".into(),
+        },
+    )
+    .unwrap();
+    let commit = crate::git_sync::commit_files_onto_rev(
+        &git,
+        &fx.main_dir,
+        &fx.remote_rev("dev").unwrap(),
+        &[
+            crate::git_sync::FileChange {
+                rel_path: ss::STRUCTURE_REL_PATH.into(),
+                content: Some(crate::git_sync::FileContent::Bytes(
+                    ss::serialize_structure(&approved).into_bytes(),
+                )),
+            },
+            crate::git_sync::FileChange {
+                rel_path: path.into(),
+                content: None,
+            },
+        ],
+        "approve on owner branch",
+        "Owner",
+        "owner@example.org",
+    )
+    .unwrap()
+    .unwrap();
+    g(
+        &fx.main_dir,
+        &["push", "-q", "origin", &format!("{commit}:refs/heads/dev")],
+    );
+    assert_eq!(
+        get_repo_structure(&fx.main_db, Some(&git), fx.main_repo).unwrap(),
+        Some(approved.clone())
+    );
+    maintain_chronology(&fx.helper_db, &git, fx.helper_repo);
+    assert_eq!(
+        shared_role(&fx.helper_db, fx.helper_repo).as_deref(),
+        Some("contributor")
+    );
+    assert_ne!(fx.helper_status().as_deref(), Some("pending_approval"));
+    assert_eq!(
+        get_repo_structure(&fx.helper_db, Some(&git), fx.helper_repo).unwrap(),
+        Some(approved)
+    );
+    let pass = probe_shared_candidates(&fx.helper_db, Some(&git), Some(fx.helper_repo));
+    assert!(pass.has_pass(fx.helper_repo));
 }
 
 #[test]
@@ -605,6 +713,21 @@ fn maintenance_bootstraps_with_autosync_off_without_publishing_worktree_files() 
         .finish(&fx.helper_db, Some(&git));
     let request = ".sdh/requests/helper.json";
     assert!(fx.remote_file("dev", request).is_some());
+    assert_eq!(fx.helper_status().as_deref(), Some("pending_approval"));
+    let attempt = maintenance_candidates(&fx.main_db)
+        .into_iter()
+        .find(|attempt| attempt.id == fx.main_repo)
+        .unwrap();
+    let received = std::cell::Cell::new(false);
+    run_chronology_observed(&fx.main_db, &git, attempt, &|id| {
+        assert_eq!(id, fx.main_repo);
+        let requests = list_join_requests(&fx.main_db, Some(&git), id).unwrap();
+        received.set(requests.iter().any(|r| r.login == "helper"));
+    });
+    assert!(
+        received.get(),
+        "an open owner card can read the fetched request"
+    );
     let pending = fixture_queue_chronology_approval(
         &fx.main_db,
         Some(&git),
@@ -628,6 +751,11 @@ fn maintenance_bootstraps_with_autosync_off_without_publishing_worktree_files() 
         .chronology_approvals
         .is_empty());
     helper();
+    assert_eq!(
+        shared_role(&fx.helper_db, fx.helper_repo).as_deref(),
+        Some("contributor")
+    );
+    assert_ne!(fx.helper_status().as_deref(), Some("pending_approval"));
     let (_, changed_proofs) = fixture_maintenance_trace(&fx.main_db, &git, fx.main_repo);
     assert_eq!(
         changed_proofs, 1,

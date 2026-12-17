@@ -723,6 +723,16 @@ impl AppDb {
         project_id: i64,
         role: &str,
     ) -> Result<Repository, String> {
+        self.optional_repo_with_role(project_id, role)?
+            .ok_or_else(|| format!("Project {} has no {}-repo", project_id, role))
+    }
+
+    /// A missing audience is normal for Codex; ambiguity is not.
+    pub(crate) fn optional_repo_with_role(
+        &self,
+        project_id: i64,
+        role: &str,
+    ) -> Result<Option<Repository>, String> {
         let matches = {
             let conn = self.conn.lock().unwrap();
             let mut stmt = conn
@@ -738,8 +748,7 @@ impl AppDb {
                 .map_err(|e| e.to_string())?
         };
         match matches.len() {
-            0 => Err(format!("Project {} has no {}-repo", project_id, role)),
-            1 => Ok(matches.into_iter().next().unwrap()),
+            0 | 1 => Ok(matches.into_iter().next()),
             n => Err(format!(
                 "Project {} has {} {}-repos (expected exactly 1)",
                 project_id, n, role

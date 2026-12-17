@@ -65,9 +65,16 @@ fn maintain_checkout(app: &AppHandle, attempt: sync::shared::ChronologyAttempt) 
     use tauri::Emitter;
     let db = app.state::<AppDb>();
     let id = attempt.id;
-    let before = db.get_shared_state(id).ok().and_then(|s| s.shared_role);
+    let enrollment = || {
+        db.get_shared_state(id)
+            .ok()
+            .map(|s| (s.shared_role, s.shared_status))
+    };
+    let before = enrollment();
     if let Some(git) = crate::git_ops::cached_git() {
-        if sync::shared::run_chronology_attempt(&db, &git, attempt) {
+        if sync::shared::run_chronology_observed(&db, &git, attempt, &|repo_id| {
+            let _ = app.emit("shared-owner-fetched", repo_id);
+        }) {
             let _ = app.emit("shared-data-imported", id);
         }
         if sync::shared::resume_verified_projects(&db, id, dirs::home_dir()) {
@@ -76,7 +83,7 @@ fn maintain_checkout(app: &AppHandle, attempt: sync::shared::ChronologyAttempt) 
             commands::rule_proposals::schedule_pending_rule_deliveries(app);
         }
     }
-    if before != db.get_shared_state(id).ok().and_then(|s| s.shared_role) {
+    if before != enrollment() {
         let _ = app.emit("shared-enrollment-changed", id);
     }
 }

@@ -26,16 +26,16 @@ mod activation_retry;
 mod maintenance;
 pub(super) mod req_lanes;
 #[cfg(test)]
-pub(crate) use maintenance::maintain_chronology;
-#[cfg(test)]
 pub(super) use maintenance::queue_approval as fixture_queue_chronology_approval;
 #[cfg(test)]
 pub(super) use maintenance::{
     fixture_maintain_at_version, fixture_maintenance_trace, fixture_maintenance_with_fetch,
     fixture_writer_version_guard,
 };
+#[cfg(test)]
+pub(crate) use maintenance::{maintain_chronology, run_chronology_attempt};
 pub(crate) use maintenance::{
-    maintenance_candidates, maintenance_status, resume_verified_projects, run_chronology_attempt,
+    maintenance_candidates, maintenance_status, resume_verified_projects, run_chronology_observed,
     ChronologyAttempt, ChronologyStatus,
 };
 mod edit_history;
@@ -359,6 +359,7 @@ fn foreign_state_cleanup_locked(db: &AppDb, repo_id: i64, root: &Path, expected:
     let Some(st) = st else { return 0 };
     let mut bumps = 0;
     if st.shared_role.is_some() {
+        let _ = maintenance::cancel_pending_join(db, repo_id);
         let _ = db.set_shared_role(repo_id, None);
         bump_lifecycle_generation(repo_id, root);
         bumps += 1;
@@ -397,7 +398,9 @@ pub fn rebind_local_path(
     if before != repo.local_path {
         super::topology::unavailable(db, repo_id, "source checkout binding changed")?;
         let mut import = ss::read_shared_import(db, repo_id);
-        if import.last_probe_unix.take().is_some() {
+        if import.last_probe_unix.is_some() || import.pending_join.is_some() {
+            import.last_probe_unix = None;
+            import.pending_join = None;
             ss::write_shared_import(db, repo_id, &import)?;
         }
     }
@@ -423,6 +426,13 @@ pub fn set_autocommit_branch_guarded(
     if before != after {
         if let Some(p) = db.get_repository(repo_id).ok().and_then(|r| r.local_path) {
             bump_lifecycle_generation(repo_id, Path::new(&p));
+        }
+        maintenance::cancel_pending_join(db, repo_id)?;
+        if db.get_shared_state(repo_id).is_ok_and(|s| {
+            s.shared_status.as_deref() == Some(SharedStatus::PendingApproval.as_str())
+        }) {
+            db.set_shared_status(repo_id, None)
+                .map_err(|e| e.to_string())?;
         }
     }
     Ok(())
@@ -5833,6 +5843,7 @@ fn run_phase_a_with(
         .unwrap_or_default();
     let login = db.github_login();
     let now = unix_now();
+    let mut checked_focus = false;
     for mut repo in repos {
         if probe_repo.is_some_and(|id| id != repo.id) {
             continue;
@@ -5843,9 +5854,25 @@ fn run_phase_a_with(
         let Some(lp) = repo.local_path.clone() else {
             continue;
         };
+        let in_scope = project_id.is_some()
+            && (repo.project_id == project_id || req_neighbors.contains(&repo.id));
+        // Leave portfolio discovery and unrelated teardown to unfocused
+        // passes. Even inspecting another checkout can wait on its worker.
+        if focus_repo.is_some() && !in_scope {
+            continue;
+        }
         let mut root = PathBuf::from(&lp);
         if !is_git_repo(&root) {
             continue;
+        }
+        if checked_focus && in_scope {
+            observe(ProjectSyncObservation::Stage(
+                ProjectSyncStage::RelatedRepos,
+            ));
+            checked_focus = false;
+        }
+        if focus_repo == Some(repo.id) {
+            checked_focus = true;
         }
         // T-000243 review (sixth pass): the lifecycle generation is read
         // BEFORE this repo's shared-state read and every pass decision —
@@ -5893,10 +5920,6 @@ fn run_phase_a_with(
         let Ok(state) = db.get_shared_state(repo.id) else {
             continue;
         };
-        let in_scope = project_id.is_some()
-            && (repo.project_id == project_id || req_neighbors.contains(&repo.id));
-        let owned_by_me = login.as_deref().is_some_and(|l| ss::repo_owner_is(&gh, l));
-
         if state.shared_mode {
             if !in_scope {
                 continue;
@@ -5948,14 +5971,17 @@ fn run_phase_a_with(
         let Some(login) = login.as_deref() else {
             continue;
         };
-        if owned_by_me {
+        if ss::repo_owner_is(&gh, login) {
             continue;
         }
         let known = state.shared_role.is_some();
+        // A shared topology can enroll this checkout without assigning
+        // a local project. Its own card still needs a fresh contributor pass.
+        let explicit_probe = probe_repo == Some(repo.id);
         let pending_probe = force_probe
-            && (probe_repo.is_some() || repo.project_id.is_none())
+            && repo.project_id.is_none()
             && state.shared_role.as_deref() == Some("pending");
-        if known && !in_scope && !pending_probe {
+        if known && !in_scope && !explicit_probe && !pending_probe {
             continue;
         }
         // A repo that was shared and is not any more may still have a clean-up to
@@ -6294,13 +6320,11 @@ fn phase_a_main(
                     result.map(|_| ())
                 })();
                 if let Err(e) = topology {
-                    if e != super::topology::PublicationStatus::Checking.message() {
-                        pass.issue(
-                            repo_issue(Code::ManagedFileFailed, repo)
-                                .target(super::topology::PATH)
-                                .detail(e),
-                        );
-                    }
+                    pass.issue(
+                        repo_issue(Code::ManagedFileFailed, repo)
+                            .target(super::topology::PATH)
+                            .detail(e),
+                    );
                 }
             }
         }
@@ -6572,8 +6596,33 @@ fn phase_a_foreign(
             };
             pass.role = Some(role);
             let expected = gen0 + u64::from(pass.own_bumps);
-            register_driver(git, &mut pass, expected);
             pass.own_branch = own_branch_of(db, repo.id);
+            if role == Role::Pending && pass.require_chronology {
+                if pass.own_branch.is_none() {
+                    pass.note(SharedStatus::NoOwnBranch, "");
+                }
+                pass.structure = Some(s);
+                let guard = specs_policy_guard(repo.id);
+                let _hold = guard.lock().unwrap();
+                if lifecycle_is_current(repo.id, root, expected) {
+                    match maintenance::send_pending_join(
+                        db,
+                        git,
+                        &pass,
+                        mode == FetchMode::Explicit,
+                    ) {
+                        Ok(true) => pass.note(SharedStatus::PendingApproval, ""),
+                        Ok(false) => {}
+                        Err(e) => pass.issue(
+                            repo_issue(Code::ManagedFileFailed, repo)
+                                .target(REQUESTS_REL_DIR)
+                                .detail(e),
+                        ),
+                    }
+                }
+                return Some(pass);
+            }
+            register_driver(git, &mut pass, expected);
             let main_dev = s.main.dev_branch.clone();
             // T-000262: a pending helper always talks to the main's dev —
             // including when its configured branch IS dev or none is set:
@@ -6595,7 +6644,7 @@ fn phase_a_foreign(
                     pass.recipients = clean_recipients(vec![main_dev]);
                 }
             }
-            if role == Role::Pending && !pass.require_chronology {
+            if role == Role::Pending {
                 pass.note(SharedStatus::PendingApproval, "");
             }
             if role == Role::Contributor {
@@ -7593,19 +7642,6 @@ fn after_fetch(db: &AppDb, git: &GitBinary, pass: &mut RepoPass, gen0: u64) {
         // branch resets AND the import/canon tail. The pass seals stale at
         // `finish` regardless (T-000243 review, fourteenth pass).
         if lifecycle_is_current(pass.repo.id, &pass.root, gen0 + u64::from(pass.own_bumps)) {
-            if pass.require_chronology && role == Role::Pending {
-                // A request is committed on the fetched owner ref, not the checkout.
-                match maintenance::publish_pending_request(db, git, pass) {
-                    Ok(true) => pass.note(SharedStatus::PendingApproval, ""),
-                    Ok(false) => {}
-                    Err(e) => pass.issue(
-                        repo_issue(Code::ManagedFileFailed, &pass.repo)
-                            .target(REQUESTS_REL_DIR)
-                            .detail(e),
-                    ),
-                }
-                return;
-            }
             // T-000248: the current branch, the tree readiness and the policy
             // pathspec are read under the same hold that mutates — a repath
             // or a foreign checkout between the fetch and the merge must not
@@ -14566,8 +14602,8 @@ pub fn list_join_requests(
     ))
 }
 
-/// The trusted structure of a shared repo for the UI: the work-tree file, or
-/// (for a helper whose join is pending) the owner's copy in the remote refs.
+/// Show published membership even while chronology or local edits prevent
+/// checkout adoption. The worktree remains the fallback before publication.
 pub fn get_repo_structure(
     db: &AppDb,
     git: Option<&GitBinary>,
@@ -14579,6 +14615,23 @@ pub fn get_repo_structure(
     };
     let root = PathBuf::from(lp);
     let admins = ss::AdminVerified::load(db);
+    if let Some(git) = git {
+        let state = db.get_shared_state(repo_id).map_err(|e| e.to_string())?;
+        let branch = if state.shared_mode {
+            own_branch_of(db, repo_id)
+        } else {
+            ss::read_shared_import(db, repo_id).pinned_dev_branch
+        };
+        if let Some(dev) = branch {
+            if let Ok(Some(tip)) = git_sync::rev_parse(git, &root, &remote_ref(&dev)) {
+                if let Ok(s) = trusted_owner_structure(db, git, &repo, &root, &tip) {
+                    if s.main.dev_branch == dev {
+                        return Ok(Some(s));
+                    }
+                }
+            }
+        }
+    }
     if let Some(s) = ss::read_structure_file(&root, &gh, &admins)? {
         return Ok(Some(s));
     }

@@ -25,10 +25,8 @@ const CODEX_LANES: [&str; 2] = ["server", "admin_client"];
 
 /// Broadcast `codex_project_id`'s svod into `consumer_project_id`, one lane at a
 /// time. For each lane R in CODEX_LANES:
-///   - If the codex has NO repo of role R → the codex simply doesn't publish that
-///     lane: silent skip (not an error).
-///   - If the codex publishes lane R but the consumer has no repo of role R
-///     (or it has no local_path) → skip + error (role-matched delivery expected).
+///   - Only matching roles form a delivery lane. Missing roles are normal.
+///   - Once both repos exist, report a missing checkout on either side.
 ///   - Otherwise mirror `<codex-lane-repo>/<codex_source_path|practices>/` →
 ///     `<consumer-lane-repo>/docs/codex/<codex-name>/` via `sync::mirror_dir`.
 ///
@@ -53,10 +51,17 @@ pub fn broadcast_codex_to_consumer(
     };
 
     for role in CODEX_LANES {
-        // Does the codex publish this lane? No repo of role R → silent skip.
-        let codex_repo = match db.repo_of_project_with_role(codex_project_id, role) {
-            Ok(r) => r,
-            Err(_) => continue,
+        let lane = |id| db.optional_repo_with_role(id, role);
+        let (codex_repo, consumer_repo) = match (lane(codex_project_id), lane(consumer_project_id))
+        {
+            (Ok(None), _) | (_, Ok(None)) => continue,
+            (Ok(Some(source)), Ok(Some(target))) => (source, target),
+            (Err(e), _) | (_, Err(e)) => {
+                outcome
+                    .errors
+                    .push(SyncIssue::lookup(lookup::REPOS, &codex_name).detail(e));
+                continue;
+            }
         };
 
         // The codex publishes this lane — its source folder must exist on disk.
@@ -74,20 +79,6 @@ pub fn broadcast_codex_to_consumer(
             continue;
         }
 
-        // Role-matched delivery: the consumer must have a repo of the same role.
-        let consumer_repo = match db.repo_of_project_with_role(consumer_project_id, role) {
-            Ok(r) => r,
-            Err(_) => {
-                let consumer = db
-                    .get_project(consumer_project_id)
-                    .map(|p| p.name)
-                    .unwrap_or_else(|_| format!("#{}", consumer_project_id));
-                outcome
-                    .errors
-                    .push(SyncIssue::new(Code::MissingCounterpart, consumer).target(role));
-                continue;
-            }
-        };
         let Some(consumer_local) = consumer_repo.local_path.as_deref() else {
             outcome.errors.push(SyncIssue::new(
                 Code::NoLocalPath,
@@ -428,12 +419,13 @@ mod tests {
     }
 
     #[test]
-    fn test_broadcast_role_matched_miss_surfaces_error() {
+    fn server_only_microservice_receives_practices_without_requiring_an_admin() {
         let db = make_db();
         let tmp = TempDir::new().unwrap();
 
         let codex = db.create_project("MyCodex", None, "codex").unwrap();
-        let consumer = db.create_project("Consumer", None, "standard").unwrap();
+        let consumer = db.create_project("Info", None, "microservice").unwrap();
+        db.connect_codex(consumer.id, codex.id).unwrap();
 
         // Codex publishes BOTH lanes.
         let cx_srv = tmp.path().join("codex-server");
@@ -472,15 +464,26 @@ mod tests {
         assert_eq!(out.copied, 2);
         let srv_inbox = co_srv.join("docs/codex/MyCodex");
         assert!(srv_inbox.join("intro.md").exists());
-        // Admin lane produced exactly one role-miss error, no inbox created.
-        assert_eq!(out.errors.len(), 1);
-        assert_eq!(
-            out.errors[0].code,
-            Code::MissingCounterpart,
-            "unexpected error: {:?}",
-            out.errors
-        );
-        assert_eq!(out.errors[0].target.as_deref(), Some("admin_client"));
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        // A lane without a destination does not need its source checkout.
+        let offline = tmp.path().join("offline");
+        fs::rename(&cx_admin, &offline).unwrap();
+        let repeat = broadcast_codex_to_consumer(&db, codex.id, consumer.id);
+        assert!(repeat.errors.is_empty(), "{:?}", repeat.errors);
+        assert_eq!(repeat.copied, 0);
+
+        // With a real admin destination that same missing source matters.
+        let admin = TempDir::new().unwrap();
+        db.insert_local_repository(
+            admin.path().to_str().unwrap(),
+            "consumer-admin",
+            Some(consumer.id),
+            Some("admin_client"),
+        )
+        .unwrap();
+        let missing = broadcast_codex_to_consumer(&db, codex.id, consumer.id);
+        assert_eq!(missing.errors.len(), 1);
+        assert_eq!(missing.errors[0].code, Code::RootMissing);
     }
 
     #[test]
