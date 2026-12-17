@@ -4,6 +4,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 
 ## [Unreleased]
 
+## [1.26.3] — 2026-12-17
+
 ### Fixed
 - Deliver Codex practices only to matching repository roles. Projects without an admin client sync quietly. Pending private topology approval stays in the owner's project instead of appearing as a failed file update (T-000315).
 - Retry a requested join after a failed Git publication without a second click. Wait for the selected branch to save, show the fetched roster and keep Sync available to enrolled contributors without a local project (T-000314).
