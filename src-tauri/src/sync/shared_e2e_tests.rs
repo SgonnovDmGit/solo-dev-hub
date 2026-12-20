@@ -92,6 +92,43 @@ fn focused_phase_does_not_wait_for_unrelated_owner_maintenance() {
 
 #[test]
 #[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn explicit_join_survives_failure_of_first_owner_fetch() {
+    let mut w = World::new();
+    w.auto_activate = false;
+    w.owner_shares();
+    let fx = &w.fx;
+    let git = gb();
+    let _writer = fixture_writer_version_guard(env!("CARGO_PKG_VERSION"));
+    let request = ".sdh/requests/helper.json";
+    let local_origin = fx.origin.to_string_lossy();
+    g(
+        &fx.helper_dir,
+        &["remote", "set-url", "origin", "./unavailable-origin"],
+    );
+    crate::sync::project_sync::probe_shared_repos_scope(
+        &fx.helper_db,
+        Some(w.helper_home.path().to_path_buf()),
+        Some(fx.helper_repo),
+    )
+    .unwrap();
+    assert!(fx.remote_file("dev", request).is_none());
+    let import = ss::read_shared_import(&fx.helper_db, fx.helper_repo);
+    assert!(import.pending_join_probe.is_some());
+    assert!(import.pending_join.is_none());
+    g(
+        &fx.helper_dir,
+        &["remote", "set-url", "origin", &local_origin],
+    );
+    maintain_chronology(&fx.helper_db, &git, fx.helper_repo);
+    assert!(
+        fx.remote_file("dev", request).is_some(),
+        "restoring access publishes the saved request without another Sync"
+    );
+    assert_eq!(fx.helper_status().as_deref(), Some("pending_approval"));
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
 fn discovered_pending_helper_retries_without_a_local_project() {
     let mut w = World::new();
     w.auto_activate = false;
@@ -712,6 +749,19 @@ fn maintenance_bootstraps_with_autosync_off_without_publishing_worktree_files() 
     run_phase_a_with_chronology(&fx.helper_db, &git, helper_project)
         .finish(&fx.helper_db, Some(&git));
     let request = ".sdh/requests/helper.json";
+    assert!(
+        fx.remote_file("dev", request).is_none(),
+        "automatic discovery does not submit an enrollment request"
+    );
+    {
+        let _writer = fixture_writer_version_guard(env!("CARGO_PKG_VERSION"));
+        crate::sync::project_sync::probe_shared_repos_scope(
+            &fx.helper_db,
+            Some(w.helper_home.path().to_path_buf()),
+            Some(fx.helper_repo),
+        )
+        .unwrap();
+    }
     assert!(fx.remote_file("dev", request).is_some());
     assert_eq!(fx.helper_status().as_deref(), Some("pending_approval"));
     let attempt = maintenance_candidates(&fx.main_db)
@@ -728,6 +778,11 @@ fn maintenance_bootstraps_with_autosync_off_without_publishing_worktree_files() 
         received.get(),
         "an open owner card can read the fetched request"
     );
+    let local_origin = fx.origin.to_string_lossy();
+    g(
+        &fx.main_dir,
+        &["remote", "set-url", "origin", "./unavailable-origin"],
+    );
     let pending = fixture_queue_chronology_approval(
         &fx.main_db,
         Some(&git),
@@ -735,9 +790,17 @@ fn maintenance_bootstraps_with_autosync_off_without_publishing_worktree_files() 
         &fx.main_dir,
         "owner",
         "helper",
+        Some("helper-dev"),
     )
     .unwrap();
     assert!(!pending.published);
+    owner();
+    assert_eq!(queued_join_approvals(&fx.main_db, fx.main_repo), ["helper"]);
+    assert!(fx.remote_file("dev", request).is_some());
+    g(
+        &fx.main_dir,
+        &["remote", "set-url", "origin", &local_origin],
+    );
     let (commands, _) = fixture_maintenance_trace(&fx.main_db, &git, fx.main_repo);
     assert!(!commands.is_empty());
     assert!(
@@ -3442,12 +3505,22 @@ impl World {
     }
 
     fn request_join(&self) {
-        // A current installation publishes only its request on the owner
-        // ref. The pre-chronology scenarios keep their legacy writer.
-        let _writer = self
-            .auto_activate
-            .then(|| fixture_writer_version_guard(env!("CARGO_PKG_VERSION")));
-        self.sync_helper();
+        if !self.auto_activate {
+            self.sync_helper();
+            return;
+        }
+        // The repository card's explicit Sync files the request; an
+        // unrelated project sync may discover the repo but cannot file it.
+        let _writer = fixture_writer_version_guard(env!("CARGO_PKG_VERSION"));
+        let result = crate::sync::project_sync::probe_shared_repos_scope(
+            &self.fx.helper_db,
+            Some(self.helper_home.path().to_path_buf()),
+            Some(self.fx.helper_repo),
+        )
+        .unwrap();
+        arm_driver(&self.fx.helper_dir);
+        self.log("helper requested join", &result);
+        self.check_origin();
     }
 
     fn approve_helper(&self) -> ss::ApproveJoinResult {
@@ -3465,6 +3538,7 @@ impl World {
             &fx.main_dir,
             "owner",
             "helper",
+            Some("helper-dev"),
         )
         .unwrap();
         // Maintenance publishes the approval and creates the helper's ref

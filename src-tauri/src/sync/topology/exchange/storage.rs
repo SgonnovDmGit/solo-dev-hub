@@ -1183,7 +1183,7 @@ mod tests {
 
     #[test]
     fn canonical_blind_oid_ignores_path_filters() {
-        let git = GitBinary(PathBuf::from("git"));
+        let git = GitBinary::new(PathBuf::from("git"));
         let temp = tempfile::tempdir().unwrap();
         let bare = temp.path();
         command(&git, bare, &["init", "--bare", "--template="]).unwrap();

@@ -114,8 +114,9 @@ pub fn approve_join_request(
     db: State<AppDb>,
     repo_id: i64,
     login: String,
+    branch: String,
 ) -> Result<ApproveJoinResult, String> {
-    shared::approve_join_request(&db, cached_git().as_ref(), repo_id, &login)
+    shared::approve_join_request_for(&db, cached_git().as_ref(), repo_id, &login, Some(&branch))
 }
 
 /// Contributor: trust the owner's changed dev branch.
@@ -141,6 +142,11 @@ pub(crate) fn shared_chronology_status(db: State<AppDb>, repo_id: i64) -> shared
 #[tauri::command(async)]
 pub fn list_join_requests(db: State<AppDb>, repo_id: i64) -> Result<Vec<JoinRequest>, String> {
     shared::list_join_requests(&db, cached_git().as_ref(), repo_id)
+}
+
+#[tauri::command]
+pub fn queued_join_approvals(db: State<AppDb>, repo_id: i64) -> Vec<String> {
+    shared::queued_join_approvals(&db, repo_id)
 }
 
 #[tauri::command(async)]

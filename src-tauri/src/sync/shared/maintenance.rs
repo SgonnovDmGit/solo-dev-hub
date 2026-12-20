@@ -181,12 +181,13 @@ fn maintenance_candidates_at(db: &AppDb, now: i64) -> Vec<ChronologyAttempt> {
         .filter_map(|repo| {
             let github = repo.github_name.as_deref()?;
             let shared = db.get_shared_state(repo.id).ok()?;
-            let known = is_shared_state(&shared);
+            let import = ss::read_shared_import(db, repo.id);
+            let known = is_shared_state(&shared) || import.pending_join_probe.is_some();
             (known
                 || me
                     .as_deref()
                     .is_some_and(|login| !ss::repo_owner_is(github, login))
-                    && probe_interval_elapsed(&ss::read_shared_import(db, repo.id), now))
+                    && probe_interval_elapsed(&import, now))
             .then(|| ChronologyAttempt::for_repo(&repo, known))
             .flatten()
         })
@@ -344,8 +345,9 @@ fn attempt_with_fetch(
     if !state.shared_mode && ss::repo_owner_is(github, &login) {
         return false;
     }
-    let known = is_shared_state(&state);
-    if !known && !probe_interval_elapsed(&ss::read_shared_import(db, id), now) {
+    let import = ss::read_shared_import(db, id);
+    let known = is_shared_state(&state) || import.pending_join_probe.is_some();
+    if !known && !probe_interval_elapsed(&import, now) {
         return false;
     }
     if !net_slot(NetKind::Fetch, id, root, min_net_interval())
@@ -385,9 +387,10 @@ fn attempt_with_fetch(
             detail: None,
         },
     );
+    let scoped_git = git_sync::github::for_repo(git, db, &repo, &login);
     let result = run(
         db,
-        git,
+        &scoped_git,
         &repo,
         root,
         github,
@@ -483,9 +486,10 @@ fn run(
         {
             DiscoverOutcome::Found(s, _) => s.main.dev_branch,
             DiscoverOutcome::NotFound => {
+                cancel_pending_join(db, id).map_err(authority)?;
                 return Err(stale(authority(format!(
                     "no committed {STRUCTURE_REL_PATH} on the owner ref"
-                ))))
+                ))));
             }
             DiscoverOutcome::Untrusted(e) => return Err(stale(authority(e))),
         }
@@ -601,8 +605,15 @@ fn run(
     }
     if owner
         && !import.chronology_approvals.is_empty()
-        && finish_approval(db, git, repo, root, login, &structure, &tip, &mut import)
-            .map_err(|e| ChronologyStatus::blocked("enrollment", e))?
+        && finish_approval(db, git, repo, root, login, &structure, &tip, &mut import).map_err(
+            |e| {
+                if e.starts_with("Network: ") || e.starts_with("Timeout: ") {
+                    ChronologyStatus::retry("enrollment", e)
+                } else {
+                    ChronologyStatus::blocked("enrollment", e)
+                }
+            },
+        )?
     {
         return Err(ChronologyStatus::retry(
             "enrollment",
@@ -628,7 +639,7 @@ fn run(
         // This worker performed that transition under the same guard. No
         // other generation may be borrowed at settlement.
         *generation += 1;
-        if !is_shared_state(state) {
+        if !is_shared_state(state) && import.pending_join_probe.is_none() {
             // Hand newly discovered repos to the independent shared worker;
             // the serial probe lane never becomes a history scan.
             return Err(ChronologyStatus::retry(
@@ -652,7 +663,7 @@ fn run(
     pass.own_branch = own_branch_of(db, id);
     pass.fetched = true;
     if role == Role::Pending {
-        if import.pending_join.is_some()
+        if (import.pending_join.is_some() || import.pending_join_probe.is_some())
             && send_pending_join(db, git, &pass, false).map_err(network)?
         {
             db.set_shared_status(id, Some(SharedStatus::PendingApproval.as_str()))
@@ -660,7 +671,7 @@ fn run(
         }
         return Err(ChronologyStatus::retry("enrollment", "awaiting enrollment"));
     }
-    if import.pending_join.is_some() {
+    if import.pending_join.is_some() || import.pending_join_probe.is_some() {
         cancel_pending_join(db, id).map_err(authority)?;
     }
     pass.share_specs = effective_share_specs(db, repo, Some(&structure)).map_err(authority)?;
@@ -1109,9 +1120,8 @@ pub(super) fn publish(
     Ok(())
 }
 
-/// Called under the repo guard by the existing Approve action. Validate
-/// against committed owner structure and request, then persist the specific
-/// decision; maintenance completes it even across restarts or a moved ref.
+/// Record approval of the exact request already shown from the last fetched
+/// owner ref. Maintenance fetches again before it can publish that decision.
 pub(in crate::sync) fn queue_approval(
     db: &AppDb,
     git: Option<&GitBinary>,
@@ -1119,19 +1129,30 @@ pub(in crate::sync) fn queue_approval(
     root: &Path,
     me: &str,
     login: &str,
+    expected_branch: Option<&str>,
 ) -> Result<ApproveJoinResult, String> {
     let git = git.ok_or("Git is unavailable to verify the join request")?;
+    let scoped_git = git_sync::github::for_repo(git, db, repo, me);
+    let git = &scoped_git;
     verify_repo_origin(git, root, repo)?;
     let dev = own_branch_of(db, repo.id).ok_or("no eligible owner branch")?;
-    git_sync::fetch_shared_heads(git, root).map_err(|e| e.to_string())?;
     let tip = git_sync::rev_parse(git, root, &remote_ref(&dev))?.ok_or("no fetched owner ref")?;
     let s = fetched_activation_owner(db, git, repo, root, &tip)?;
     if s.main.dev_branch != dev || !ss::logins_equal(&s.main.login, me) {
         return Err("owner branch or identity changed during approval".into());
     }
-    let request = read_join_request(git, root, &tip, login)?;
+    let request = read_join_request(git, root, &tip, login)?
+        .ok_or("the join request is not on the fetched owner branch")?;
+    if expected_branch.is_some_and(|branch| branch != request.branch) {
+        return Err("the join request changed; review the latest branch before approving".into());
+    }
     let next = ss::approve_request(&s, &request)?;
-    let mut import = ss::read_shared_import(db, repo.id);
+    let mut import = ss::read_shared_import_strict(db, repo.id)?;
+    let existing_owner = import.chronology_approval_owner.as_deref();
+    if existing_owner.is_some_and(|owner| !ss::logins_equal(owner, me)) {
+        import.chronology_approvals.clear();
+    }
+    import.chronology_approval_owner = Some(me.into());
     import
         .chronology_approvals
         .retain(|r| !ss::logins_equal(&r.login, login));
@@ -1150,18 +1171,19 @@ fn read_join_request(
     root: &Path,
     tip: &str,
     login: &str,
-) -> Result<JoinRequest, String> {
+) -> Result<Option<JoinRequest>, String> {
     if !ss::is_valid_request_login(login) {
         return Err("invalid join request login".into());
     }
     let path = request_rel_path(login);
-    let raw = git_sync::show_file_capped(git, root, tip, &path, 4096)?
-        .ok_or_else(|| format!("{path}: no committed join request on the owner ref"))?;
+    let Some(raw) = git_sync::show_file_capped(git, root, tip, &path, 4096)? else {
+        return Ok(None);
+    };
     let req: JoinRequest = serde_json::from_slice(&raw).map_err(|e| format!("{path}: {e}"))?;
     if !ss::logins_equal(login, &req.login) || !ss::is_valid_branch_name(&req.branch) {
         return Err(format!("{path}: invalid join request"));
     }
-    Ok(req)
+    Ok(Some(req))
 }
 
 fn finish_approval(
@@ -1177,6 +1199,13 @@ fn finish_approval(
     let Some(req) = import.chronology_approvals.first() else {
         return Ok(false);
     };
+    if import
+        .chronology_approval_owner
+        .as_deref()
+        .is_some_and(|owner| !ss::logins_equal(owner, login))
+    {
+        return Ok(false);
+    }
     if s.participants
         .iter()
         .any(|p| ss::logins_equal(&p.login, &req.login) && same_branch(&p.branch, &req.branch))
@@ -1185,11 +1214,14 @@ fn finish_approval(
         ss::write_shared_import(db, repo.id, import)?;
         return Ok(true);
     }
-    if read_join_request(git, root, tip, &req.login)?.branch != req.branch {
-        return Err(format!(
-            "{}: committed join request changed after approval",
-            req.login
-        ));
+    if read_join_request(git, root, tip, &req.login)?
+        .is_none_or(|current| current.branch != req.branch)
+    {
+        // A changed or withdrawn request is not the decision we queued.
+        // Release the row so the owner can review a replacement.
+        import.chronology_approvals.remove(0);
+        ss::write_shared_import(db, repo.id, import)?;
+        return Ok(true);
     }
     let Some(marker) = protocol_blob(git, root, tip)? else {
         // Complete first activation against the current (committed) roster;
@@ -1444,9 +1476,56 @@ pub(super) fn require_published_at(
 
 pub(super) fn cancel_pending_join(db: &AppDb, id: i64) -> Result<(), String> {
     let mut import = ss::read_shared_import_strict(db, id)?;
-    if import.pending_join.take().is_some() {
+    let had_request = import.pending_join.take().is_some();
+    if import.pending_join_probe.take().is_some() || had_request {
         ss::write_shared_import(db, id, &import)?;
     }
+    Ok(())
+}
+
+pub(super) fn remember_join_probe(
+    db: &AppDb,
+    git: &GitBinary,
+    pass: &RepoPass,
+) -> Result<(), String> {
+    let id = pass.repo.id;
+    if !ss::is_valid_request_login(&pass.login)
+        || db
+            .get_shared_state(id)
+            .is_ok_and(|s| s.shared_role.as_deref() == Some("contributor"))
+    {
+        return Ok(());
+    }
+    let Some(branch) = own_branch_of(db, id) else {
+        return Ok(());
+    };
+    let Some(github) = pass.repo.github_name.as_ref() else {
+        return Ok(());
+    };
+    if verify_bound_origin(git, &pass.root, github).is_err() {
+        return Ok(()); // The normal fetch reports a missing or unbound origin.
+    }
+    let mut import = ss::read_shared_import_strict(db, id)?;
+    let probe = ss::PendingJoinProbe {
+        github: github.clone(),
+        request: JoinRequest {
+            login: pass.login.clone(),
+            branch,
+        },
+    };
+    if import
+        .pending_join
+        .as_ref()
+        .is_some_and(|intent| intent.github == probe.github && intent.request == probe.request)
+        || import.pending_join_probe.as_ref() == Some(&probe)
+    {
+        return Ok(());
+    }
+    import.pending_join = None;
+    import.pending_join_probe = Some(probe);
+    ss::write_shared_import(db, id, &import)?;
+    #[cfg(not(test))]
+    crate::startup::wake_chronology();
     Ok(())
 }
 
@@ -1475,17 +1554,21 @@ pub(super) fn send_pending_join(
         },
     };
     let mut import = ss::read_shared_import_strict(db, id)?;
-    if explicit && import.pending_join.as_ref() != Some(&intent) {
-        import.pending_join = Some(intent.clone());
-        ss::write_shared_import(db, id, &import)?;
-    }
-    if import
-        .pending_join
+    let probe_matches = import
+        .pending_join_probe
         .as_ref()
-        .is_some_and(|saved| saved != &intent)
-    {
+        .is_some_and(|probe| probe.github == intent.github && probe.request == intent.request);
+    if !explicit && !(probe_matches || import.pending_join.as_ref() == Some(&intent)) {
         cancel_pending_join(db, id)?;
         return Ok(false);
+    }
+    if !pass.fetched {
+        return Ok(false);
+    }
+    if import.pending_join.as_ref() != Some(&intent) || import.pending_join_probe.is_some() {
+        import.pending_join = Some(intent.clone());
+        import.pending_join_probe = None;
+        ss::write_shared_import(db, id, &import)?;
     }
     let sent = publish_pending_request(db, git, pass)?;
     if sent && import.pending_join.is_some() {
@@ -1516,7 +1599,9 @@ fn publish_pending_request(db: &AppDb, git: &GitBinary, pass: &RepoPass) -> Resu
     {
         return Ok(false);
     }
-    if read_join_request(git, &pass.root, &tip, &pass.login).is_ok_and(|req| req.branch == *own) {
+    if read_join_request(git, &pass.root, &tip, &pass.login)
+        .is_ok_and(|req| req.is_some_and(|req| req.branch == *own))
+    {
         return Ok(true);
     }
     if !pass.fetched {

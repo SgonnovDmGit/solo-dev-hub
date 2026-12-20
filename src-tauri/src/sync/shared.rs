@@ -398,9 +398,13 @@ pub fn rebind_local_path(
     if before != repo.local_path {
         super::topology::unavailable(db, repo_id, "source checkout binding changed")?;
         let mut import = ss::read_shared_import(db, repo_id);
-        if import.last_probe_unix.is_some() || import.pending_join.is_some() {
+        if import.last_probe_unix.is_some()
+            || import.pending_join.is_some()
+            || import.pending_join_probe.is_some()
+        {
             import.last_probe_unix = None;
             import.pending_join = None;
+            import.pending_join_probe = None;
             ss::write_shared_import(db, repo_id, &import)?;
         }
     }
@@ -4971,6 +4975,7 @@ struct RepoPass {
     repo: Repository,
     root: PathBuf,
     login: String,
+    network_git: Option<GitBinary>,
     /// `None` when the repo is not processed (untrusted structure, no login).
     role: Option<Role>,
     structure: Option<ProjectStructure>,
@@ -5994,6 +5999,8 @@ fn run_phase_a_with(
                 .is_some()
         {
             let mut pass = new_pass(&repo, &root, login);
+            let scoped_git = git_sync::github::for_repo(git, db, &repo, login);
+            let git = &scoped_git;
             fetch_into(git, &mut pass, FetchMode::Probe);
             // The cleanup's own pin-clear bumps the generation; the pass
             // below must capture the RESULT, not the input — otherwise it
@@ -6053,6 +6060,7 @@ fn new_pass(repo: &Repository, root: &Path, login: &str) -> RepoPass {
         repo: repo.clone(),
         root: root.to_path_buf(),
         login: login.to_string(),
+        network_git: None,
         role: None,
         structure: None,
         structure_refused: None,
@@ -6136,6 +6144,8 @@ pub(crate) fn deliver_rule_proposals(
     else {
         return Ok(false);
     };
+    let scoped_git = git_sync::github::for_repo(git, db, repo, &login);
+    let git = &scoped_git;
     let guard = specs_policy_guard(repo.id);
     let fetched = {
         let _hold = guard.lock().unwrap();
@@ -6258,6 +6268,9 @@ fn phase_a_main(
     owner_fetched: &dyn Fn(i64),
 ) -> RepoPass {
     let mut pass = new_pass(repo, root, login);
+    let scoped_git = git_sync::github::for_repo(git, db, repo, login);
+    pass.network_git = Some(scoped_git.clone());
+    let git = &scoped_git;
     pass.require_chronology = require_chronology;
     let gh = repo.github_name.clone().unwrap_or_default();
     pass.role = Some(Role::Main);
@@ -6423,7 +6436,24 @@ fn phase_a_foreign(
     require_chronology: bool,
 ) -> Option<RepoPass> {
     let mut pass = new_pass(repo, root, login);
+    let scoped_git = git_sync::github::for_repo(git, db, repo, login);
+    pass.network_git = Some(scoped_git.clone());
+    let git = &scoped_git;
     pass.require_chronology = require_chronology;
+    if mode == FetchMode::Explicit && require_chronology {
+        let guard = specs_policy_guard(repo.id);
+        let _hold = guard.lock().unwrap();
+        if !lifecycle_is_current(repo.id, root, gen0) {
+            return None;
+        }
+        if let Err(error) = maintenance::remember_join_probe(db, git, &pass) {
+            pass.issue(
+                repo_issue(Code::ManagedFileFailed, repo)
+                    .target(REQUESTS_REL_DIR)
+                    .detail(error),
+            );
+        }
+    }
     fetch_into(git, &mut pass, mode);
     let pinned = ss::read_shared_import(db, repo.id).pinned_dev_branch;
     let admins = ss::AdminVerified::load(db);
@@ -6457,6 +6487,9 @@ fn phase_a_foreign(
     };
     match found {
         DiscoverOutcome::NotFound => {
+            if !pass.net_ok {
+                return Some(pass);
+            }
             topology_unavailable("the source owner structure is absent");
             let st = db.get_shared_state(repo.id).ok();
             let mut expected = gen0 + u64::from(pass.own_bumps);
@@ -6480,6 +6513,9 @@ fn phase_a_foreign(
                     )
                 {
                     expected += foreign_state_cleanup_locked(db, repo.id, root, expected);
+                    if pass.fetched {
+                        let _ = maintenance::cancel_pending_join(db, repo.id);
+                    }
                 }
             }
             // Facts decide whether anything is left to clean up (nothing, for a repo
@@ -6613,11 +6649,17 @@ fn phase_a_foreign(
                     ) {
                         Ok(true) => pass.note(SharedStatus::PendingApproval, ""),
                         Ok(false) => {}
-                        Err(e) => pass.issue(
-                            repo_issue(Code::ManagedFileFailed, repo)
-                                .target(REQUESTS_REL_DIR)
-                                .detail(e),
-                        ),
+                        Err(e) => {
+                            let code = if ["Auth: ", "Network: ", "Timeout: "]
+                                .iter()
+                                .any(|kind| e.starts_with(kind))
+                            {
+                                Code::SharedPushFailed
+                            } else {
+                                Code::ManagedFileFailed
+                            };
+                            pass.issue(repo_issue(code, repo).target(REQUESTS_REL_DIR).detail(e));
+                        }
                     }
                 }
                 return Some(pass);
@@ -10616,6 +10658,8 @@ fn revalidate_pass_under_guard(db: &AppDb, git: &GitBinary, pass: &mut RepoPass)
 }
 
 fn phase_b_repo(db: &AppDb, git: &GitBinary, pass: &mut RepoPass) {
+    let network_git = pass.network_git.clone();
+    let git = network_git.as_ref().unwrap_or(git);
     let Some(role) = pass.role else { return };
     if pass.require_chronology && role == Role::Pending {
         revalidate_pass_under_guard(db, git, pass);
@@ -13487,11 +13531,22 @@ fn all_join_requests(
 /// for a sync that may never run (T-000254). A refusal (diverged dev, a moved
 /// ref, a failed push, no git) leaves the local write standing: the next sync
 /// publishes it, and `published`/`note` in the result say so.
-pub fn approve_join_request(
+#[cfg(test)]
+pub(super) fn approve_join_request(
     db: &AppDb,
     git: Option<&GitBinary>,
     repo_id: i64,
     login: &str,
+) -> Result<ApproveJoinResult, String> {
+    approve_join_request_for(db, git, repo_id, login, None)
+}
+
+pub fn approve_join_request_for(
+    db: &AppDb,
+    git: Option<&GitBinary>,
+    repo_id: i64,
+    login: &str,
+    expected_branch: Option<&str>,
 ) -> Result<ApproveJoinResult, String> {
     let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
     let state = db.get_shared_state(repo_id).map_err(|e| e.to_string())?;
@@ -13528,7 +13583,7 @@ pub fn approve_join_request(
         return Err("only the owner of a shared repo can approve join requests".into());
     }
     if !cfg!(test) {
-        return maintenance::queue_approval(db, git, &repo, &root, &me, login);
+        return maintenance::queue_approval(db, git, &repo, &root, &me, login, expected_branch);
     }
     let existing = ss::read_structure_file(&root, &gh, &ss::AdminVerified::load(db))?;
     let base = ss::build_structure(db, repo_id, &me, existing.as_ref())?;
@@ -13567,6 +13622,25 @@ pub fn approve_join_request(
         published,
         note,
     })
+}
+
+pub fn queued_join_approvals(db: &AppDb, repo_id: i64) -> Vec<String> {
+    let import = ss::read_shared_import(db, repo_id);
+    if import
+        .chronology_approval_owner
+        .as_deref()
+        .is_some_and(|owner| {
+            !db.github_login()
+                .is_some_and(|login| ss::logins_equal(owner, &login))
+        })
+    {
+        return Vec::new();
+    }
+    import
+        .chronology_approvals
+        .into_iter()
+        .map(|request| request.login)
+        .collect()
 }
 
 /// T-000254: commit the approval onto the shared dev branch and push it, the
@@ -14854,7 +14928,7 @@ pub(crate) mod test_support {
     }
 
     pub fn gb() -> GitBinary {
-        GitBinary(PathBuf::from("git"))
+        GitBinary::new(PathBuf::from("git"))
     }
 
     pub fn g(dir: &Path, args: &[&str]) -> String {

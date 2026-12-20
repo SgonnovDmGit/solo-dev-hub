@@ -322,6 +322,17 @@ describe('buildParticipantRows', () => {
     expect(rows.every((r) => !r.canApprove)).toBe(true);
   });
 
+  it('keeps a queued approval visible without asking for another click', () => {
+    const request = { login: 'newbie', branch: 'newbie/dev' };
+    const rows = buildParticipantRows(s, [request], 'owner', true, ['NEWBIE']);
+    expect(rows.at(-1)).toMatchObject({ kind: 'request', publicationPending: true, canApprove: false });
+    expect(pendingRequestCount(rows)).toBe(0);
+
+    const published = { ...s, participants: [...s.participants, { ...request, band_start: 700000 }] };
+    const refreshed = buildParticipantRows(published, [request], 'owner', true, ['NEWBIE']);
+    expect(refreshed.filter((row) => row.login === 'newbie')).toMatchObject([{ kind: 'participant' }]);
+  });
+
   it('drops a request of somebody already listed and tolerates no structure', () => {
     const rows = buildParticipantRows(s, [{ login: 'HELPER', branch: 'x' }, { login: 'owner', branch: 'y' }], 'owner', true);
     expect(pendingRequestCount(rows)).toBe(0);

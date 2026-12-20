@@ -110,7 +110,9 @@
               </td>
             {/if}
             <td class="action-col">
-              {#if row.canApprove && isOwnerInstall}
+              {#if row.publicationPending}
+                <span role="status">{$tStore('shared.approvalPublishing')}</span>
+              {:else if row.canApprove && isOwnerInstall}
                 <button
                   type="button"
                   class="approve"

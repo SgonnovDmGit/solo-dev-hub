@@ -245,7 +245,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         init_git(tmp.path());
         sync_gitignore_section(&bundled_gitignore(), tmp.path()).unwrap();
-        let git = GitBinary(PathBuf::from("git"));
+        let git = GitBinary::new(PathBuf::from("git"));
 
         for marker in [
             "docs/sdh_skills/sdh-alpha.md.approved",
@@ -266,7 +266,7 @@ mod tests {
         init_git(tmp.path());
         let shared = gitignore_template_for(&bundled_gitignore(), true, true);
         sync_gitignore_section(&shared, tmp.path()).unwrap();
-        let git = GitBinary(PathBuf::from("git"));
+        let git = GitBinary::new(PathBuf::from("git"));
 
         assert!(
             !check_ignore(
@@ -299,7 +299,7 @@ mod tests {
     fn test_off_render_keeps_the_specs_ignored_with_an_empty_template() {
         let tmp = TempDir::new().unwrap();
         init_git(tmp.path());
-        let git = GitBinary(PathBuf::from("git"));
+        let git = GitBinary::new(PathBuf::from("git"));
 
         sync_gitignore_section(&gitignore_template_for("", true, false), tmp.path()).unwrap();
         assert!(

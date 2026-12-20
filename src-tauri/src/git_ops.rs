@@ -14,7 +14,16 @@ use std::process::Command;
 /// accidentally pass an unrelated `PathBuf` (e.g. a repo path) where a binary
 /// is expected.
 #[derive(Debug, Clone)]
-pub struct GitBinary(pub PathBuf);
+pub struct GitBinary(
+    pub PathBuf,
+    pub(crate) Option<crate::git_sync::github::Authority>,
+);
+
+impl GitBinary {
+    pub fn new(path: PathBuf) -> Self {
+        Self(path, None)
+    }
+}
 
 // B-000014: on Windows release builds a bare `Command::new("git")` flashes a
 // console window every time the subprocess starts. CREATE_NO_WINDOW suppresses
@@ -69,7 +78,7 @@ pub fn check_git_available() -> Option<GitBinary> {
                 .output()
                 .is_ok_and(|out| out.status.success())
         })
-        .map(GitBinary)
+        .map(GitBinary::new)
 }
 
 /// `check_git_available`, probed once per process: the first successful probe

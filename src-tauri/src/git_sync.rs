@@ -16,6 +16,7 @@
 // Consumed by the contributor-mode tasks that follow (T-000218, T-000220).
 #![allow(dead_code)]
 
+pub(crate) mod github;
 pub(crate) mod transport;
 
 use crate::git_ops::{self, GitBinary, RepoState};
@@ -520,14 +521,19 @@ fn classify_net_stderr(stderr: &str) -> NetErrorKind {
     let s = stderr.to_ascii_lowercase();
     const AUTH: &[&str] = &[
         "authentication failed",
-        "could not read username",
-        "could not read password",
-        "permission denied",
-        "terminal prompts disabled",
         "invalid username or password",
+        "invalid username or token",
+        "permission to ",
+        "write access to repository not granted",
+        "permission denied (publickey",
         "returned error: 401",
         "returned error: 403",
-        "access denied",
+    ];
+    // These indicate a missing credential at the client, not a remote denial.
+    const CREDENTIAL_UNAVAILABLE: &[&str] = &[
+        "could not read username",
+        "could not read password",
+        "terminal prompts disabled",
     ];
     const NETWORK: &[&str] = &[
         "could not resolve host",
@@ -542,7 +548,15 @@ fn classify_net_stderr(stderr: &str) -> NetErrorKind {
         "operation timed out",
         "timed out",
     ];
-    if AUTH.iter().any(|p| s.contains(p)) {
+    // GitHub also hides inaccessible private repos behind a 404. That
+    // response alone proves neither a network failure nor bad credentials.
+    if s.contains("repository not found") || s.contains("returned error: 404") {
+        NetErrorKind::Other
+    } else if AUTH
+        .iter()
+        .chain(CREDENTIAL_UNAVAILABLE)
+        .any(|p| s.contains(p))
+    {
         NetErrorKind::Auth
     } else if NETWORK.iter().any(|p| s.contains(p)) {
         NetErrorKind::Network
@@ -679,6 +693,32 @@ fn fetch_structural_ref(
     validate_branch(branch)?;
     refuse_protected(branch)?;
     let local_opts = || net_opts(&[], deadline.saturating_duration_since(Instant::now()));
+    if git.1.is_some() {
+        let mut args = LOW_SPEED_ARGS.map(str::to_owned).to_vec();
+        args.extend([
+            "fetch".into(),
+            "--no-tags".into(),
+            depth.into(),
+            "--no-recurse-submodules".into(),
+            "origin".into(),
+            format!("+refs/heads/{branch}:refs/sdh/structural-tip"),
+        ]);
+        let out =
+            github::run_structural(git, bare, url, &args, deadline).map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(net_error_from_output("fetch structural ref", &out).to_string());
+        }
+        return github::scratch_command(
+            git,
+            bare,
+            None,
+            &["rev-parse", "--verify", "refs/sdh/structural-tip^{commit}"],
+            None,
+            deadline,
+        )
+        .map(|out| stdout_text(&out))
+        .map_err(|e| e.to_string());
+    }
     run_ok_with(git, bare, &["init", "--bare"], &local_opts())?;
     let expanded = run_ok_with(
         git,
@@ -828,17 +868,28 @@ pub(crate) fn ls_remote_branch_until(
         message,
     })?;
     let spec = format!("refs/heads/{branch}");
-    let policy = redirect_parameters(&remote_urls(git, repo, remote, false, deadline)?);
-    let out = run_git(
-        git,
-        repo,
-        &["ls-remote", remote, &spec],
-        &net_opts(
-            &redirect_env(&policy),
-            deadline.saturating_duration_since(Instant::now()),
-        ),
-    )
-    .map_err(net_error_from_run)?;
+    let out = if git.1.is_some() {
+        github::run_repo(
+            git,
+            repo,
+            remote,
+            &["ls-remote".into(), remote.into(), spec.clone()],
+            None,
+            deadline,
+        )?
+    } else {
+        let policy = redirect_parameters(&remote_urls(git, repo, remote, false, deadline)?);
+        run_git(
+            git,
+            repo,
+            &["ls-remote", remote, &spec],
+            &net_opts(
+                &redirect_env(&policy),
+                deadline.saturating_duration_since(Instant::now()),
+            ),
+        )
+        .map_err(net_error_from_run)?
+    };
     if !out.status.success() {
         return Err(net_error_from_output("ls-remote", &out));
     }
@@ -885,24 +936,28 @@ pub(crate) fn fetch_one_head_until(
         message,
     })?;
     let refspec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
-    let policy = redirect_parameters(&remote_urls(git, repo, remote, false, deadline)?);
-    let env = redirect_env(&policy);
     let spec = refspec.as_str();
     let mut args: Vec<String> = LOW_SPEED_ARGS.iter().map(|a| a.to_string()).collect();
     args.extend(
-        [
-            "fetch", remote, "--prune", "--no-tags", "--refmap=", spec,
-        ]
-        .iter()
-        .map(|a| a.to_string()),
+        ["fetch", remote, "--prune", "--no-tags", "--refmap=", spec]
+            .iter()
+            .map(|a| a.to_string()),
     );
-    let out = run_git(
-        git,
-        repo,
-        &args,
-        &net_opts(&env, deadline.saturating_duration_since(Instant::now())),
-    )
-    .map_err(net_error_from_run)?;
+    let out = if git.1.is_some() {
+        github::run_repo(git, repo, remote, &args, None, deadline)?
+    } else {
+        let policy = redirect_parameters(&remote_urls(git, repo, remote, false, deadline)?);
+        run_git(
+            git,
+            repo,
+            &args,
+            &net_opts(
+                &redirect_env(&policy),
+                deadline.saturating_duration_since(Instant::now()),
+            ),
+        )
+        .map_err(net_error_from_run)?
+    };
     if out.status.success() {
         Ok(())
     } else {
@@ -992,7 +1047,12 @@ fn fetch_args_observed(
         .chain(extra.iter().copied())
         .collect();
     observe(&args);
-    let out = run_git(git, repo, &args, &net_opts(&env, timeout)).map_err(net_error_from_run)?;
+    let out = if git.1.is_some() {
+        let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        github::run_repo(git, repo, remote, &args, None, Instant::now() + timeout)?
+    } else {
+        run_git(git, repo, &args, &net_opts(&env, timeout)).map_err(net_error_from_run)?
+    };
     if out.status.success() {
         Ok(())
     } else {
@@ -1975,8 +2035,11 @@ pub fn push_branches_with_timeout(
     for b in branches {
         args.push(format!("refs/heads/{0}:refs/heads/{0}", b));
     }
-    let env = net_env();
-    let out = run_git(git, repo, &args, &net_opts(&env, timeout)).map_err(net_error_from_run)?;
+    let out = if git.1.is_some() {
+        github::run_repo(git, repo, remote, &args, None, Instant::now() + timeout)?
+    } else {
+        run_git(git, repo, &args, &net_opts(&net_env(), timeout)).map_err(net_error_from_run)?
+    };
     parse_push_output(
         branches,
         &String::from_utf8_lossy(&out.stdout),
@@ -2135,13 +2198,6 @@ fn push_refspecs(
         return Ok(Vec::new());
     }
     let mut args: Vec<String> = LOW_SPEED_ARGS.iter().map(|a| a.to_string()).collect();
-    let policy = redirect_parameters(&remote_urls(
-        git,
-        repo,
-        remote,
-        true,
-        deadline.unwrap_or_else(|| Instant::now() + REVOCATION_OBSERVE_TIMEOUT),
-    )?);
     args.extend(["push".into(), "--porcelain".into()]);
     if atomic {
         args.push("--atomic".into());
@@ -2151,16 +2207,33 @@ fn push_refspecs(
     for (src, b) in refs {
         args.push(format!("{}:refs/heads/{}", src, b));
     }
-    let env = redirect_env(&policy);
-    let out = run_git_with_spawn(
-        git,
-        repo,
-        &args,
-        &net_opts(&env, NET_TIMEOUT),
-        at_spawn,
-        deadline,
-    )
-    .map_err(net_error_from_run)?;
+    let out = if git.1.is_some() {
+        github::run_repo(
+            git,
+            repo,
+            remote,
+            &args,
+            at_spawn,
+            deadline.unwrap_or_else(|| Instant::now() + NET_TIMEOUT),
+        )?
+    } else {
+        let policy = redirect_parameters(&remote_urls(
+            git,
+            repo,
+            remote,
+            true,
+            deadline.unwrap_or_else(|| Instant::now() + REVOCATION_OBSERVE_TIMEOUT),
+        )?);
+        run_git_with_spawn(
+            git,
+            repo,
+            &args,
+            &net_opts(&redirect_env(&policy), NET_TIMEOUT),
+            at_spawn,
+            deadline,
+        )
+        .map_err(net_error_from_run)?
+    };
     let branches: Vec<&str> = refs.iter().map(|(_, b)| *b).collect();
     parse_push_output(
         &branches,
@@ -2751,7 +2824,7 @@ mod tests {
     use tempfile::TempDir;
 
     fn gb() -> GitBinary {
-        GitBinary(PathBuf::from("git"))
+        GitBinary::new(PathBuf::from("git"))
     }
 
     /// Run git, assert success, return trimmed stdout.
@@ -3222,7 +3295,7 @@ mod tests {
         assert!(!update_ref_cas(&gb(), &fx.a, "refs/heads/t1", &first, Some(&first)).unwrap());
         assert_eq!(g(&fx.a, &["rev-parse", "t1"]), second);
         // protected refused before git
-        let nogit = GitBinary(PathBuf::from("/definitely/not/git"));
+        let nogit = GitBinary::new(PathBuf::from("/definitely/not/git"));
         let e = update_ref_cas(&nogit, &fx.a, "refs/heads/main", &first, None).unwrap_err();
         assert!(e.contains("protected"), "{e}");
     }
@@ -3286,7 +3359,7 @@ mod tests {
         assert!(e.contains("checked-out"), "{e}");
         let e = fast_forward_ref(&gb(), &fx.a, "Dev", "shared").unwrap_err();
         assert!(e.contains("checked-out"), "{e}");
-        let nogit = GitBinary(PathBuf::from("/definitely/not/git"));
+        let nogit = GitBinary::new(PathBuf::from("/definitely/not/git"));
         for p in [
             "master",
             "main",
@@ -3577,7 +3650,7 @@ mod tests {
     #[test]
     fn commit_to_branch_refusals() {
         let fx = fixture();
-        let nogit = GitBinary(PathBuf::from("/definitely/not/git"));
+        let nogit = GitBinary::new(PathBuf::from("/definitely/not/git"));
         let ch = [change("a.txt", Some("a"))];
         for p in [
             "main",
@@ -3698,7 +3771,7 @@ mod tests {
     #[test]
     fn push_branches_refuses_protected_before_spawning() {
         let fx = fixture();
-        let nogit = GitBinary(PathBuf::from("/definitely/not/git"));
+        let nogit = GitBinary::new(PathBuf::from("/definitely/not/git"));
         for p in [
             "main",
             "master",
@@ -4191,7 +4264,7 @@ mod tests {
         // The marker check runs before anything else, so no git is ever
         // spawned: with a bogus binary any spawn would surface as a
         // `Failed`, while every refusal below must be the marker's `Invalid`.
-        let nogit = GitBinary(PathBuf::from("/definitely/not/git"));
+        let nogit = GitBinary::new(PathBuf::from("/definitely/not/git"));
         let dot = PathBuf::from(sub.join(".")).join("repo");
         let trailing_sep = PathBuf::from(format!(
             "{}{}",
@@ -4310,7 +4383,7 @@ mod tests {
 
         // Refusing through the alias needs no git (the marker check runs
         // first) — the bogus binary would surface as `Failed`.
-        let nogit = GitBinary(PathBuf::from("/definitely/not/git"));
+        let nogit = GitBinary::new(PathBuf::from("/definitely/not/git"));
         for spelling in [&alias, &real] {
             let e = prepare_clone_target(
                 &nogit,

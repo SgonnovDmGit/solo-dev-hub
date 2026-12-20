@@ -7,8 +7,17 @@ use tauri::State;
 // ── PAT / Keyring commands ────────────────────────────────────────────────────
 
 #[tauri::command(async)]
-pub fn store_pat(db: State<AppDb>, token: String) -> Result<(), String> {
-    sync::topology::remote_req::change_pat(&db, false, || keyring_store::store_pat(&token))
+pub fn store_pat(db: State<AppDb>, token: String, login: String) -> Result<(), String> {
+    if login.is_empty()
+        || !login
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err("invalid GitHub login".into());
+    }
+    sync::topology::remote_req::change_pat_for_login(&db, false, Some(&login), || {
+        keyring_store::store_pat(&token)
+    })
 }
 
 #[tauri::command]

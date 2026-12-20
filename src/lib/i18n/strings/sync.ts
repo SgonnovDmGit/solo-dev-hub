@@ -28,7 +28,7 @@ export const ru = {
   // T-000198: header line; the translated issues follow, one per line.
   'sync.errors': 'Замечания синхронизации ({0}):',
   'sync.partial': 'Синк выполнен частично: скопировано {0}, ответов {1}, перенесено {2}.',
-  'sync.authRequired': 'Не удалось синхронизировать проект. Проверьте вход GitHub в Git и доступ к репозиториям проекта.',
+  'sync.authRequired': 'Не удалось синхронизировать проект. Проверьте токен GitHub в настройках SDH и доступ к репозиториям проекта.',
   'sync.notCompleted': 'Синхронизация проекта не завершена.',
   'sync.openSync': 'Синхронизация',
   'sync.microserviceSkipped': 'Микросервис {0} пропущен: {1}',
@@ -79,7 +79,7 @@ export const en: Record<keyof typeof ru, string> = {
   'sync.back': '\u2190 Back to project',
   'sync.errors': 'Sync issues ({0}):',
   'sync.partial': 'Sync ran partially: {0} copied, {1} responses, {2} migrated.',
-  'sync.authRequired': 'Project sync failed. Check GitHub sign-in in Git and access to the project repositories.',
+  'sync.authRequired': 'Project sync failed. Check the GitHub token in SDH settings and its access to the project repositories.',
   'sync.notCompleted': 'Project sync did not complete.',
   'sync.openSync': 'Sync',
   'sync.microserviceSkipped': 'Microservice {0} skipped: {1}',

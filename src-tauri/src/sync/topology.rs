@@ -341,7 +341,14 @@ pub fn verify_anchor(
     git: &GitBinary,
     identity: &Identity,
 ) -> Result<VerifiedAnchor, String> {
-    verify_anchor_with(git, identity, &ss::AdminVerified::load(db), &structural_url)
+    let scoped_git =
+        git_sync::github::with_account(git, db, &db.github_login().unwrap_or_default());
+    verify_anchor_with(
+        &scoped_git,
+        identity,
+        &ss::AdminVerified::load(db),
+        &structural_url,
+    )
 }
 
 fn structural_url(slug: &str) -> String {
@@ -920,7 +927,7 @@ mod tests {
     use tempfile::TempDir;
 
     fn git() -> GitBinary {
-        GitBinary(PathBuf::from("git"))
+        GitBinary::new(PathBuf::from("git"))
     }
 
     fn g(dir: &Path, args: &[&str]) -> String {

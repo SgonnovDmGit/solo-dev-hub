@@ -41,7 +41,7 @@ fn discovery() -> Discovery {
 }
 
 fn git() -> GitBinary {
-    GitBinary(PathBuf::from("git"))
+    GitBinary::new(PathBuf::from("git"))
 }
 
 fn g(path: &Path, args: &[&str]) -> String {

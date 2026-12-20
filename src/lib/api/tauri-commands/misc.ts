@@ -3,8 +3,8 @@ import { invoke } from '@tauri-apps/api/core';
 
 // ── PAT / Keyring commands ────────────────────────────────────────────────────
 
-export async function storePat(token: string): Promise<void> {
-  return invoke<void>('store_pat', { token });
+export async function storePat(token: string, login: string): Promise<void> {
+  return invoke<void>('store_pat', { token, login });
 }
 
 export async function getPat(): Promise<string | null> {

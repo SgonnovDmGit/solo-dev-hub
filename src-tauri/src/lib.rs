@@ -257,6 +257,7 @@ pub fn run() {
             commands::shared::accept_new_main_branch,
             commands::shared::merge_shared_upstream,
             commands::shared::list_join_requests,
+            commands::shared::queued_join_approvals,
             commands::shared::get_repo_structure,
             commands::shared::shared_participants_activity,
             // Templates (0.6.0)

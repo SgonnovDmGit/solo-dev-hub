@@ -120,8 +120,7 @@ export async function savePat(token: string): Promise<boolean> {
       return false;
     }
     invalidateProposalScope();
-    await tauriStorePat(token);
-    await setSetting('github_login', login);
+    await tauriStorePat(token, login);
     pat.set(token);
     githubLogin.set(login);
     addToast(t('toast.tokenSaved'), 'success');

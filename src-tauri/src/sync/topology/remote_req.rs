@@ -88,23 +88,39 @@ pub(crate) fn change_pat(
     delete: bool,
     change: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
+    change_pat_for_login(db, delete, None, change)
+}
+
+pub(crate) fn change_pat_for_login(
+    db: &AppDb,
+    delete: bool,
+    login: Option<&str>,
+    change: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     let _keyring = PAT_CHANGE.lock().unwrap();
-    let was_disabled = credential_transition(db, "changing")?.starts_with("disabled:");
+    let was_disabled = credential_transition(db, "changing", None)?.starts_with("disabled:");
     db.topology_privacy.clear();
     let result = change();
     let disabled = if result.is_ok() { delete } else { was_disabled };
-    credential_transition(db, if disabled { "disabled" } else { "ready" })?;
+    credential_transition(
+        db,
+        if disabled { "disabled" } else { "ready" },
+        if result.is_ok() { login } else { None },
+    )?;
     db.topology_privacy.clear();
     result
 }
 
-fn credential_transition(db: &AppDb, state: &str) -> Result<String, String> {
+fn credential_transition(db: &AppDb, state: &str, login: Option<&str>) -> Result<String, String> {
     let mut runtime = db.remote_req.0.lock().unwrap();
     let mut conn = db.conn.lock().unwrap();
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(db_error)?;
     let before = credentials(&tx)?.epoch;
+    if let Some(login) = login {
+        put_setting(&tx, "github_login", login)?;
+    }
     put_setting(&tx, CREDENTIAL_KEY, &format!("{state}:{}", Uuid::new_v4()))?;
     tx.commit().map_err(db_error)?;
     runtime.clear();
@@ -336,8 +352,7 @@ impl Installed {
     /// gate and probe scheduling, so a legacy row without the arrays can
     /// never slip through a status-string check.
     pub(super) fn revocation_complete(&self) -> bool {
-        self.revocation_source_done == [true, true]
-            && self.revocation_exchange_done == [true, true]
+        self.revocation_source_done == [true, true] && self.revocation_exchange_done == [true, true]
     }
 
     /// These files cannot share a basename-only directory with a legacy
@@ -633,9 +648,9 @@ pub(super) fn requests(db: &AppDb) -> Vec<EvidenceRequest> {
             let r = row.installed;
             if r.login == auth.login && !(r.revoked && r.revocation_complete()) {
                 if let Ok(key) = r.key() {
-                    pending
-                        .entry(key)
-                        .or_insert_with(|| probe(&r.link, r.project_id, r.local(), &auth, r.revoked));
+                    pending.entry(key).or_insert_with(|| {
+                        probe(&r.link, r.project_id, r.local(), &auth, r.revoked)
+                    });
                 }
             }
         }
