@@ -155,6 +155,7 @@ Start with [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — the layer map, the l
 
 **Shipped**
 
+- **v1.26.4** *(2026-12-20)* — shared Sync uses the saved SDH token. Join requests and approvals retry in the background without a separate Git sign-in.
 - **v1.26.3** *(2026-12-17)* — retry failed join requests in the background, keep Sync controls in place and accept ordinary receipts for the current announcement text. Server-only projects no longer need an admin client to receive practices.
 - **v1.26.2** *(2026-12-17)* — send a join request from the repository card before joining a project. Owners see requests as soon as the branch is fetched. Unrelated requirements can sync while older copies remain disputed.
 - **v1.26.1** *(2026-12-13)* — browse rule proposals and save decisions without waiting for Git. Delivery continues in the background, and a global auto-accept setting can override repository modes.

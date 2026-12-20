@@ -4,9 +4,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 
 ## [Unreleased]
 
+## [1.26.4] — 2026-12-20
+
 ### Fixed
 - Shared Sync and enrollment read and publish on GitHub using the saved SDH token, without a separate Git sign-in (T-000323).
 - Retry a join even when the first read fails. Record approval without waiting for the network, show it as pending until publication, and apply an existing enrollment without submitting another request (T-000318).
+
+### Notes
+- Live verification with two installations using only SDH tokens follows the release (O-000020).
 
 ## [1.26.3] — 2026-12-17
 
