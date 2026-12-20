@@ -1532,7 +1532,7 @@ mod tests {
     // ------------------------------------------------------------------
 
     fn owner_git(path: &Path, args: &[&str]) -> String {
-        let out = git_sync::run_ok(&GitBinary(std::path::PathBuf::from("git")), path, args).unwrap();
+        let out = git_sync::run_ok(&GitBinary::new(std::path::PathBuf::from("git")), path, args).unwrap();
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
     }
 
@@ -1597,7 +1597,7 @@ mod tests {
         }
 
         fn remote_control(&self, rel: &str) -> Option<Vec<u8>> {
-            let git = GitBinary(std::path::PathBuf::from("git"));
+            let git = GitBinary::new(std::path::PathBuf::from("git"));
             let out = git_sync::run_ok(
                 &git,
                 Path::new(&self.bare_path),
@@ -1649,7 +1649,7 @@ mod tests {
 
     #[test]
     fn withdrawal_unpublished_scope_uses_only_generation_marker() {
-        let git = GitBinary(std::path::PathBuf::from("git"));
+        let git = GitBinary::new(std::path::PathBuf::from("git"));
         let mut spawn = |cmd: &mut std::process::Command| cmd.spawn().map_err(|e| e.to_string());
         let fixture = owner_fixture();
         let scope = fixture_scope();
@@ -1734,7 +1734,7 @@ mod tests {
 
     #[test]
     fn withdrawal_integration_matching_and_older_inactive() {
-        let git = GitBinary(std::path::PathBuf::from("git"));
+        let git = GitBinary::new(std::path::PathBuf::from("git"));
         let mut spawn = |cmd: &mut std::process::Command| cmd.spawn().map_err(|e| e.to_string());
         let repo = writer_repo_fixture();
 
@@ -1793,7 +1793,7 @@ mod tests {
 
     #[test]
     fn withdrawal_converts_matching_legacy_inactive_to_opaque_record() {
-        let git = GitBinary(std::path::PathBuf::from("git"));
+        let git = GitBinary::new(std::path::PathBuf::from("git"));
         let mut spawn = |cmd: &mut Command| cmd.spawn().map_err(|e| e.to_string());
         let fixture = owner_fixture();
         let repo = writer_repo_fixture();
@@ -1812,7 +1812,7 @@ mod tests {
 
     #[test]
     fn withdrawal_preserves_foreign_live_generation_and_leaves_room_to_retire_it() {
-        let git = GitBinary(std::path::PathBuf::from("git"));
+        let git = GitBinary::new(std::path::PathBuf::from("git"));
         let mut spawn = |cmd: &mut Command| cmd.spawn().map_err(|e| e.to_string());
         let fixture = owner_fixture();
         let repo = writer_repo_fixture();

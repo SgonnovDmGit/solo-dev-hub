@@ -19,7 +19,7 @@ const SERVER: &str = "parentowner/parent-repo";
 const MICROSERVICE: &str = "msowner/ms-repo";
 
 fn git() -> GitBinary {
-    GitBinary(PathBuf::from("git"))
+    GitBinary::new(PathBuf::from("git"))
 }
 
 fn list(db: &AppDb, project: i64) -> Result<Vec<RouteStatus>, String> {

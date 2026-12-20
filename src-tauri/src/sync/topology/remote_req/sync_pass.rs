@@ -27,7 +27,7 @@ mod ignore_regression {
 
     #[test]
     fn remote_lane_never_enters_a_normal_git_add_all() {
-        let git = GitBinary(PathBuf::from("git"));
+        let git = GitBinary::new(PathBuf::from("git"));
         let temp = tempfile::tempdir().unwrap();
         let bare = temp.path().join("bare");
         let checkout = temp.path().join("checkout");
@@ -124,7 +124,7 @@ mod ignore_regression {
 
     #[test]
     fn linked_worktree_uses_common_exclude_and_its_own_index() {
-        let git = GitBinary(PathBuf::from("git"));
+        let git = GitBinary::new(PathBuf::from("git"));
         let temp = tempfile::tempdir().unwrap();
         let main = temp.path().join("main");
         let linked = temp.path().join("linked");

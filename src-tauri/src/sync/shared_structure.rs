@@ -143,6 +143,13 @@ pub struct PendingJoin {
     pub request: JoinRequest,
 }
 
+/// An explicit attempt recorded before the first trusted owner read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingJoinProbe {
+    pub github: String,
+    pub request: JoinRequest,
+}
+
 /// T-000254: result of approving a helper's join request — the new structure,
 /// and whether it already reached the remote dev branch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1228,7 +1235,11 @@ pub struct SharedImport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chronology_approvals: Vec<JoinRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chronology_approval_owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_join: Option<PendingJoin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_join_probe: Option<PendingJoinProbe>,
     #[serde(default)]
     pub blobs: BTreeMap<String, String>,
     /// Unix seconds of the last probe of this repo for a shared structure
@@ -1729,7 +1740,7 @@ mod tests {
     }
 
     fn gb() -> GitBinary {
-        GitBinary(PathBuf::from("git"))
+        GitBinary::new(PathBuf::from("git"))
     }
 
     fn g_env(dir: &Path, args: &[&str], date: Option<&str>) -> String {
@@ -3206,7 +3217,7 @@ mod tests {
     #[test]
     fn candidate_admin_logins_names_only_non_owner_mains_of_the_work_tree() {
         // A git that cannot start: only the work-tree file is looked at.
-        let no_git = GitBinary(PathBuf::from("definitely-not-a-git-binary"));
+        let no_git = GitBinary::new(PathBuf::from("definitely-not-a-git-binary"));
         let tmp = TempDir::new().unwrap();
         write_structure_if_changed(tmp.path(), &org_structure("boss")).unwrap();
         assert_eq!(

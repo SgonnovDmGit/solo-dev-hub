@@ -8,7 +8,7 @@
   import { projects, loadProjects } from '$lib/stores/projects';
   import { currentScreen, selectedRepoId, deployDrillTarget } from '$lib/stores/ui';
   import { loadBugsForRepo as storeLoadBugsForRepo, clearBugs } from '$lib/stores/bugs';
-  import { setRepoLocalPath, cloneRepoTo, getRepoStatsSummary, deleteRepository, setDeployTarget, listTemplateLanguages, initDocsForRepo, updateRepoDescription, listRenamesForRepo, checkGitAvailableForRepo, getAutocommitBranch, setAutocommitBranch, getRepoCurrentBranch, getRepoStructure, listJoinRequests, approveJoinRequest, sharedParticipantsActivity, setProjectAutoSync, sharedChronologyStatus } from '$lib/api/tauri-commands';
+  import { setRepoLocalPath, cloneRepoTo, getRepoStatsSummary, deleteRepository, setDeployTarget, listTemplateLanguages, initDocsForRepo, updateRepoDescription, listRenamesForRepo, checkGitAvailableForRepo, getAutocommitBranch, setAutocommitBranch, getRepoCurrentBranch, getRepoStructure, listJoinRequests, queuedJoinApprovals, approveJoinRequest, sharedParticipantsActivity, setProjectAutoSync, sharedChronologyStatus } from '$lib/api/tauri-commands';
   import type { RepoRename, ProjectStructure, JoinRequest, ParticipantActivity, SyncIssue, ChronologyStatus } from '$lib/types';
   import { deleteRepoOnGitHub, splitRepoFullName, listBranches, type BranchInfo } from '$lib/api/github';
   import { centerErrorMessage } from '$lib/utils/center-errors';
@@ -84,6 +84,7 @@
   );
   let structure = $state<ProjectStructure | null>(null);
   let joinRequests = $state<JoinRequest[]>([]);
+  let queuedApprovals = $state<string[]>([]);
   let chronology = $state<ChronologyStatus | null>(null);
   // The repo `structure` and `joinRequests` were loaded for; null while loading.
   let sharedDataRepoId = $state<number | null>(null);
@@ -96,7 +97,7 @@
   let preflightErrors = $state<string[]>([]);
 
   const participantRows = $derived(
-    buildParticipantRows(structure, isOwnerInstall ? joinRequests : [], $githubLogin, isOwnerInstall),
+    buildParticipantRows(structure, isOwnerInstall ? joinRequests : [], $githubLogin, isOwnerInstall, queuedApprovals),
   );
   const requestCount = $derived(pendingRequestCount(participantRows));
   const myBand = $derived(
@@ -150,6 +151,7 @@
     if (id === undefined || !isShared) {
       structure = null;
       joinRequests = [];
+      queuedApprovals = [];
       sharedDataRepoId = null;
       structureLoaded = false;
       structureError = requestsError = '';
@@ -160,9 +162,9 @@
       getRepoStructure(id).then(s => {
         if (current()) { structure = s; structureLoaded = true; structureError = ''; }
       }, e => { if (current()) { structure = null; structureError = String(e); } }),
-      (owner ? listJoinRequests(id) : Promise.resolve([] as JoinRequest[])).then(r => {
-        if (current()) { joinRequests = r; sharedDataRepoId = id; requestsError = ''; }
-      }, e => { if (current()) { joinRequests = []; sharedDataRepoId = null; requestsError = String(e); } }),
+      (owner ? Promise.all([listJoinRequests(id), queuedJoinApprovals(id)]) : Promise.resolve([[], []] as const)).then(([requests, queued]) => {
+        if (current()) { joinRequests = [...requests]; queuedApprovals = [...queued]; sharedDataRepoId = id; requestsError = ''; }
+      }, e => { if (current()) { joinRequests = []; queuedApprovals = []; sharedDataRepoId = null; requestsError = String(e); } }),
     ]);
   }
 
@@ -173,6 +175,7 @@
     void $selectedRepoId;
     structure = null;
     joinRequests = [];
+    queuedApprovals = [];
     sharedDataRepoId = null;
     structureLoaded = false;
     structureError = requestsError = '';
@@ -222,16 +225,18 @@
   async function handleApprove(login: string) {
     // Only for the repo the requests on screen were loaded for.
     if (!repo || approving || sharedDataRepoId !== repo.id) return;
+    const request = joinRequests.find((r) => r.login === login);
+    if (!request) return;
     const repoId = sharedDataRepoId;
     approving = login;
     try {
-      const res = await approveJoinRequest(repoId, login);
+      const res = await approveJoinRequest(repoId, login, request.branch);
       // Distinguish recorded approval from observed publication.
       const key = res.published ? 'shared.approved' : 'shared.approvedPending';
       addToast(
         $tStore(key as any)
           .replace('{0}', login),
-        'success',
+        res.published ? 'success' : 'info',
       );
       await handleSharedChanged();
     } catch (err) {

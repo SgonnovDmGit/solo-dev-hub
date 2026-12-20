@@ -81,7 +81,7 @@ fn run_clocks(a: &str, b: &str, path: &str, labels: &[String]) -> Result<(), Str
         || labels.len() == 3
         || std::env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("GITHEAD_"))
     {
-        let git = GitBinary(PathBuf::from("git"));
+        let git = GitBinary::new(PathBuf::from("git"));
         let root = std::env::current_dir().map_err(|e| e.to_string())?;
         match driver_inputs(&git, &root, labels, true) {
             Ok((head, remotes, _)) => crate::sync::shared::verify_clock_driver_inputs(
@@ -175,7 +175,7 @@ fn run(o: &str, a: &str, b: &str, p: &str, flat: bool, labels: &[String]) -> Res
     let base = std::fs::read(o).map_err(|e| format!("read {}: {}", o, e))?;
     let ours = std::fs::read(a).map_err(|e| format!("read {}: {}", a, e))?;
     let theirs = std::fs::read(b).map_err(|e| format!("read {}: {}", b, e))?;
-    let git = GitBinary(PathBuf::from("git"));
+    let git = GitBinary::new(PathBuf::from("git"));
     let root = std::env::current_dir().map_err(|e| e.to_string())?;
     let (head, remotes, has_merge_env) = driver_inputs(&git, &root, labels, !flat)?;
     let refs: Vec<_> = std::iter::once(head.as_str())
@@ -412,7 +412,7 @@ mod tests {
     fn registration_writes_once_then_is_idempotent() {
         let dir = TempDir::new().unwrap();
         git(dir.path(), &["init", "-q"]);
-        let gb = GitBinary(PathBuf::from("git"));
+        let gb = GitBinary::new(PathBuf::from("git"));
         let exe = "C:/Program Files/App/app.exe";
         let cmd = driver_command(exe);
         let flat = flat_driver_command(exe);

@@ -9,7 +9,7 @@
 use crate::models::*;
 use rusqlite::{Connection, Result as SqlResult, Row};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub mod bugs;
 pub mod bundle;
@@ -32,7 +32,7 @@ mod topology;
 pub use rules::{conflict_note, parse_conflict_repo_ids, rule_event};
 
 pub struct AppDb {
-    pub conn: Mutex<Connection>,
+    pub conn: Arc<Mutex<Connection>>,
     pub(crate) topology_privacy: crate::sync::topology::Privacy,
     pub(crate) remote_req: crate::sync::topology::remote_req::Runtime,
     pub(crate) rule_proposal_index: crate::commands::rule_proposals::ProposalIndex,
@@ -90,7 +90,7 @@ impl AppDb {
         let conn = Connection::open(db_path)?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
         let db = AppDb {
-            conn: Mutex::new(conn),
+            conn: Arc::new(Mutex::new(conn)),
             topology_privacy: Default::default(),
             remote_req: Default::default(),
             rule_proposal_index: Default::default(),

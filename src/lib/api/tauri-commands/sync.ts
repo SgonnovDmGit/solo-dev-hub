@@ -116,11 +116,11 @@ export async function disableSharedMode(repoId: number): Promise<SharedDisableRe
 }
 
 /**
- * Owner: approve a helper's join request. The approval commits and pushes
- * itself now (`published`); the next sync is the fallback when it cannot.
+ * Owner: record a decision about the exact request shown in the list.
+ * Maintenance checks the published request again before publishing approval.
  */
-export async function approveJoinRequest(repoId: number, login: string): Promise<ApproveJoinResult> {
-  return invoke<ApproveJoinResult>('approve_join_request', { repoId, login });
+export async function approveJoinRequest(repoId: number, login: string, branch: string): Promise<ApproveJoinResult> {
+  return invoke<ApproveJoinResult>('approve_join_request', { repoId, login, branch });
 }
 
 export async function sharedChronologyStatus(repoId: number): Promise<ChronologyStatus> {
@@ -139,6 +139,10 @@ export async function mergeSharedUpstream(repoId: number): Promise<SharedMergeRe
 
 export async function listJoinRequests(repoId: number): Promise<JoinRequest[]> {
   return invoke<JoinRequest[]>('list_join_requests', { repoId });
+}
+
+export function queuedJoinApprovals(repoId: number): Promise<string[]> {
+  return invoke<string[]>('queued_join_approvals', { repoId });
 }
 
 export async function getRepoStructure(repoId: number): Promise<ProjectStructure | null> {

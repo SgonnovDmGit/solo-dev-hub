@@ -271,6 +271,7 @@ export interface ParticipantRow {
   isMe: boolean;
   /** The "Подтвердить" button is offered (owner's install, requests only). */
   canApprove: boolean;
+  publicationPending?: boolean;
 }
 
 /**
@@ -282,6 +283,7 @@ export function buildParticipantRows(
   requests: JoinRequest[],
   login: string | null | undefined,
   isOwnerInstall: boolean,
+  queuedApprovals: string[] = [],
 ): ParticipantRow[] {
   if (!structure) return [];
   const rows: ParticipantRow[] = [
@@ -310,6 +312,7 @@ export function buildParticipantRows(
   for (const r of requests) {
     // A request of somebody already listed is stale (the approval is on its way).
     if (rows.some((x) => sameLogin(x.login, r.login))) continue;
+    const publicationPending = isOwnerInstall && queuedApprovals.some((login) => sameLogin(r.login, login));
     rows.push({
       kind: 'request',
       login: r.login,
@@ -317,7 +320,8 @@ export function buildParticipantRows(
       band: null,
       ownerCeiling: null,
       isMe: sameLogin(r.login, login),
-      canApprove: isOwnerInstall,
+      canApprove: isOwnerInstall && !publicationPending,
+      ...(publicationPending ? { publicationPending } : {}),
     });
   }
   return rows;
@@ -325,7 +329,7 @@ export function buildParticipantRows(
 
 /** Number of requests waiting for the owner's approval (rows that are requests). */
 export function pendingRequestCount(rows: ParticipantRow[]): number {
-  return rows.filter((r) => r.kind === 'request').length;
+  return rows.filter((r) => r.kind === 'request' && !r.publicationPending).length;
 }
 
 /** Number shown in the tab title "Участники (N)": owner + participants + requests. */
