@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 
 export const repository = 'SgonnovDmGit/solo-dev-hub';
 export const platforms = ['windows', 'linux', 'macos'];
+export const checkBranches = { 'ci/runner-check': ['windows', 'linux'], 'ci/macos-check': ['macos'] };
 export const config = JSON.parse(readFileSync('src-tauri/tauri.conf.json', 'utf8'));
 export const readJson = file => JSON.parse(readFileSync(file, 'utf8'));
 
@@ -40,8 +41,8 @@ export function digest(path) {
   return 'sha256:' + createHash('sha256').update(readFileSync(path)).digest('hex');
 }
 
-export function identity() {
-  const { GITHUB_SHA: sha, GITHUB_EVENT_NAME: event, GITHUB_REF: ref } = process.env;
+export function identity(env = process.env) {
+  const { GITHUB_SHA: sha, GITHUB_EVENT_NAME: event, GITHUB_REF: ref } = env;
   assert.match(sha, /^[0-9a-f]{40}$/);
   const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim();
   const commit = git('rev-parse', 'HEAD');
@@ -52,7 +53,7 @@ export function identity() {
   const tag = `v${version}`;
   assert(['workflow_dispatch', 'push'].includes(event), 'Unsupported trigger');
   const manualMaster = event === 'workflow_dispatch' && ref === 'refs/heads/master';
-  const runnerCheck = event === 'push' && ref === 'refs/heads/ci/runner-check';
+  const runnerCheck = event === 'push' && Object.keys(checkBranches).some(branch => ref === `refs/heads/${branch}`);
   assert(manualMaster || runnerCheck || ref === 'refs/heads/dev' || ref === `refs/tags/${tag}`, 'Unexpected build ref');
   return { commit, version, tag, runnerCheck, publish: event === 'push' && ref === `refs/tags/${tag}` };
 }

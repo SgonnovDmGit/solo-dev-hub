@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { publish } from './publish-release.mjs';
-import { bundles, collect, digest, filesFor } from './release-assets.mjs';
+import { bundles, collect, digest, filesFor, identity } from './release-assets.mjs';
 import { checkRunners, giteaEndpoint, release } from './release.mjs';
 
 const build = { version: '1.2.3', tag: 'v1.2.3', commit: '1'.repeat(40), publish: true };
@@ -20,6 +20,21 @@ test('Gitea credentials cannot follow a different server, owner or path', () => 
     'https://git.example.org.evil.example/team/owner/solo-dev-hub',
     `${root}/another/solo-dev-hub`, `${root}/owner/solo-dev-hub-extra`, 'http://git.example.org/team/owner/solo-dev-hub',
   ]) assert.throws(() => check(url));
+});
+
+test('Mac proof is push-only and cannot become a release or run as a rehearsal', () => {
+  const env = {
+    GITHUB_SHA: git('rev-parse', 'HEAD'),
+    GITHUB_EVENT_NAME: 'push',
+    GITHUB_REF: 'refs/heads/ci/macos-check',
+  };
+  const proof = identity(env);
+  assert.equal(proof.runnerCheck, true);
+  assert.equal(proof.publish, false);
+  assert.throws(() => identity({ ...env, GITHUB_EVENT_NAME: 'workflow_dispatch' }), /Unexpected build ref/);
+  const tag = identity({ ...env, GITHUB_REF: `refs/tags/${proof.tag}` });
+  assert.equal(tag.runnerCheck, false);
+  assert.equal(tag.publish, true);
 });
 
 test('assembly rejects mixed commits, changed bytes and a missing Linux deb', () => {

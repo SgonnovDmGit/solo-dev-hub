@@ -36,7 +36,7 @@
 
 `-Install` проверяет SHA-256 Gitea Runner, регистрирует `sdh-windows:host` для приватного SDH и запускает задачу `SoloDevHub-Gitea` при входе текущего пользователя без повышения прав. Каталог: `%LOCALAPPDATA%\Programs\SoloDevHubRunner`. Файл `.runner` содержит учётные данные, не копировать его. Host-задания имеют доступ к файлам пользователя, поэтому не допускать в репозиторий недоверенные workflow. Остановить задачу: `Stop-ScheduledTask -TaskName SoloDevHub-Gitea`.
 
-Для прогона Windows и Linux **до подключения Mac**:
+Для отдельного прогона Windows и Linux:
 
 ```powershell
 node scripts/release.mjs --check-pair
@@ -55,6 +55,8 @@ bash scripts/setup-macos-runner.sh --install
 `--prepare` устанавливает в `~/.sdh-gitea-runner` Node.js, rustup, Rust для Intel и ARM и Gitea Runner. Скрипт сверяет SHA-256 загруженных инструментов, компилирует и линкует пробную программу для каждой архитектуры, проверяет обе через `lipo` и запускает только Intel. Это проверка инструментов, не сборка приложения. `--install` включает подготовку; если всё уже установлено в пользовательском `PATH`, запуск без флага проверяет имеющиеся инструменты.
 
 Для новой регистрации ввести HTTPS-адрес Gitea и **токен регистрации раннера репозитория SDH** из Settings → Actions → Runners, не `GT_TOKEN`. Не копировать `.env` на Mac. В каталоге раннера `.runner` содержит его учётные данные. Сервис `app.solodevhub.gitea-runner` работает при входе пользователя через `launchd`; после выключения ВМ нужно включить её и открыть этот сеанс. Проверить `launchctl print "gui/$UID/app.solodevhub.gitea-runner"` и статус `sdh-macos` в Gitea. При ошибке смотреть `runner.err` в каталоге раннера. Нативный запуск ARM на Intel не проверяется.
+
+Отдельная проверка Mac из чистого `dev`: `node scripts/release.mjs --push-macos-check`. Команда отправляет текущий коммит только в `ci/macos-check` на Gitea. В артефакте `macos-check` проверить два `.dmg` (x64 и aarch64) и `build.json` с тем же SHA и `runnerCheck: true`. Проверочные образы без подписи обновлений не используются в релизе.
 
 ## Перед выпуском
 

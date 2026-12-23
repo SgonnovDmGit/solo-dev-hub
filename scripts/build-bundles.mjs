@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { bundles, digest, filesFor, identity } from './release-assets.mjs';
+import { bundles, checkBranches, digest, filesFor, identity } from './release-assets.mjs';
 
 const platform = process.argv[2];
 const { commit, version, runnerCheck } = identity();
@@ -13,7 +13,9 @@ const targets = {
 };
 assert.equal({ linux: 'linux', darwin: 'macos', win32: 'windows' }[process.platform], platform);
 if (runnerCheck) {
-  assert(platform !== 'macos' && !process.env.TAURI_SIGNING_PRIVATE_KEY, 'Runner checks must not receive signing credentials');
+  const branch = process.env.GITHUB_REF.slice('refs/heads/'.length);
+  assert(checkBranches[branch].includes(platform), 'Unexpected platform for runner check');
+  assert(!process.env.TAURI_SIGNING_PRIVATE_KEY, 'Runner checks must not receive signing credentials');
 } else {
   assert(process.env.TAURI_SIGNING_PRIVATE_KEY, 'Missing TAURI_SIGNING_PRIVATE_KEY');
 }
@@ -50,7 +52,7 @@ if (platform === 'macos') {
     assert.equal(cpu.trim(), expected);
     execFileSync('codesign', ['--verify', '--deep', '--strict', app], { stdio: 'inherit' });
     const index = arch === 'aarch64' ? 2 : 0;
-    stage(join(dir, 'macos'), entries[index], 'Solo Dev Hub.app.tar.gz');
+    if (!runnerCheck) stage(join(dir, 'macos'), entries[index], 'Solo Dev Hub.app.tar.gz');
     stage(join(dir, 'dmg'), entries[index + 1]);
   }
 } else {

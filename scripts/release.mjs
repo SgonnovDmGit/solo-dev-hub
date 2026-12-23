@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { parseEnv } from 'node:util';
-import { config, platforms, readJson, repository } from './release-assets.mjs';
+import { checkBranches, config, platforms, readJson, repository } from './release-assets.mjs';
 
 function git(...args) {
   const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
@@ -183,12 +183,13 @@ export async function release(version, description, check = preflight) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    if (['--check-pair', '--push-check'].includes(process.argv[2])) {
-      await preflight(['windows', 'linux']);
-      if (process.argv[2] === '--push-check') {
+    if (['--check-pair', '--push-check', '--push-macos-check'].includes(process.argv[2])) {
+      const branch = process.argv[2] === '--push-macos-check' ? 'ci/macos-check' : 'ci/runner-check';
+      await preflight(checkBranches[branch]);
+      if (process.argv[2] !== '--check-pair') {
         assert.equal(git('branch', '--show-current'), 'dev');
         assert.equal(git('status', '--porcelain'), '', 'Commit changes before testing runner builds');
-        git('push', '--no-follow-tags', 'gitea', 'HEAD:refs/heads/ci/runner-check');
+        git('push', '--no-follow-tags', 'gitea', `HEAD:refs/heads/${branch}`);
       }
     } else if (process.argv[2] === '--check') {
       await preflight();
