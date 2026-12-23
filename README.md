@@ -59,7 +59,7 @@ Built for solo developers, indie hackers, and freelancers running 5+ active GitH
 - **GitHub API** — `@octokit/rest` (called directly from the JS side, never proxied through Rust)
 - **Graph** — Cytoscape.js with concentric layout, theme-aware
 - **i18n** — Russian (default) + English, ~850 type-safe keys, no runtime dependency
-- **Autoupdate** — `tauri-plugin-updater` with Ed25519 signing; production builds via GitHub Actions on `v*` tag push
+- **Autoupdate** — `tauri-plugin-updater` with Ed25519 signing; Gitea Actions builds packages for GitHub Releases
 
 ## Getting started
 
@@ -134,11 +134,11 @@ npm run check                       # svelte-check
 
 ### Production build
 
-Production releases are built by GitHub Actions on `v*` tag push — never build locally for distribution (unsigned, no `latest.json`):
+The owner sends the same annotated tag to GitHub and Gitea. Gitea builds all four targets and verifies the signed update packages before publishing to GitHub Releases. A manual Gitea run rehearses the build without publishing.
 
-```bash
-git tag -a vX.Y.Z -m "vX.Y.Z"
-git push origin master vX.Y.Z
+```powershell
+& ".\scripts\release.ps1" -Check
+& ".\scripts\release.ps1" -Version X.Y.Z -Description "Release description"
 ```
 
 The full release runbook (key rotation, CI troubleshooting, hotfix flow) — [docs/RELEASING.md](docs/RELEASING.md).

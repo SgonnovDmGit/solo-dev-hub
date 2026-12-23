@@ -59,7 +59,7 @@ Solo Dev Hub — десктопное приложение в одном окн�
 - **GitHub API** — `@octokit/rest` (вызывается напрямую с JS-стороны, не проксируется через Rust)
 - **Граф** — Cytoscape.js, concentric-раскладка, theme-aware
 - **i18n** — Русский (по умолчанию) + Английский, ~850 type-safe ключей, без runtime-зависимостей
-- **Autoupdate** — `tauri-plugin-updater` с Ed25519-подписью; production-сборки через GitHub Actions по push'у `v*`-тега
+- **Автообновление** — `tauri-plugin-updater` с Ed25519-подписью; сборки в Gitea Actions, раздача через GitHub Releases
 
 ## Начало работы
 
@@ -134,11 +134,11 @@ npm run check                       # svelte-check
 
 ### Production-сборка
 
-Production-релизы собираются GitHub Actions по push'у `v*`-тега — локально не собираем для distribution (unsigned, без `latest.json`):
+Владелец отправляет один аннотированный тег в GitHub и Gitea. Gitea собирает четыре цели, проверяет подписанные пакеты обновления и публикует их в GitHub Releases. Ручной запуск в Gitea — репетиция без публикации.
 
-```bash
-git tag -a vX.Y.Z -m "vX.Y.Z"
-git push origin master vX.Y.Z
+```powershell
+& ".\scripts\release.ps1" -Check
+& ".\scripts\release.ps1" -Version X.Y.Z -Description "Описание выпуска"
 ```
 
 Полный release-runbook (ротация ключей, CI troubleshooting, hotfix-flow) — [docs/RELEASING.md](docs/RELEASING.md).

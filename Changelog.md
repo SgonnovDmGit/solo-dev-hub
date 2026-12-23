@@ -4,6 +4,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 
 ## [Unreleased]
 
+### Changed
+- Move release builds to Gitea Actions. Keep GitHub Releases and the existing update channel; verify the complete signed package set before publication (T-000326).
+
 ## [1.26.4] — 2026-12-20
 
 ### Fixed

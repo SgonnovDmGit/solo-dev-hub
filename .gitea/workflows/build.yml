@@ -1,0 +1,91 @@
+name: SDH builds
+
+on:
+  push:
+    branches: [dev]
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: sdh-linux
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+      - run: node --test scripts/release-tests.mjs
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- --include-ignored --skip db::migrations::tests::export_fresh_schema_db
+      - run: node scripts/build-bundles.mjs linux
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux
+          path: dist-ci/linux/
+          if-no-files-found: error
+
+  windows:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    runs-on: sdh-windows
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: npm.cmd ci
+        shell: powershell
+      - run: node scripts/build-bundles.mjs windows
+        shell: powershell
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows
+          path: dist-ci/windows/
+          if-no-files-found: error
+
+  macos:
+    runs-on: sdh-macos
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: npm ci
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
+      - run: node scripts/build-bundles.mjs macos
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos
+          path: dist-ci/macos/
+          if-no-files-found: error
+
+  assemble:
+    needs: [linux, windows, macos]
+    runs-on: sdh-linux
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist-ci
+      - run: node scripts/release-assets.mjs
+      - name: Save rehearsal for inspection
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: verified-release
+          path: dist-ci/verified/
+          if-no-files-found: error
+      - name: Publish verified tag only
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: node scripts/publish-release.mjs
+        env:
+          GH_TOKEN: ${{ secrets.GH_RELEASE_TOKEN }}

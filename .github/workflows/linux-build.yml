@@ -1,11 +1,7 @@
 name: Linux build
 
-# Pre-release Linux artifacts: builds AppImage + deb on every push to dev and
-# uploads them as workflow artifacts. Nothing is published to a GitHub release.
+# Manual fallback only. Automatic builds run in Gitea.
 on:
-  push:
-    branches:
-      - dev
   workflow_dispatch:
 
 concurrency:

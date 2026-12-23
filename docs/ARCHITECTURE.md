@@ -192,4 +192,4 @@ npm run tauri build -- --no-bundle   # local release .exe, no installer, no sign
 
 `npm run schema:docs` needs [tbls](https://github.com/k1LoW/tbls) and Graphviz. Install tbls with **`CGO_ENABLED=1`** — the default `go install` on a machine without a C compiler produces a binary whose SQLite driver is a stub, and the script fails with *"go-sqlite3 requires cgo to work"*.
 
-`npm run tauri build` without `--no-bundle` is CI-only — it needs the updater signing key, which lives in a GitHub Actions secret and nowhere on disk.
+`npm run tauri build` without `--no-bundle` is CI-only. [Gitea Actions](flows/release.md) supplies the updater signing key to the trusted builds. GitHub Releases remains the distribution channel.
