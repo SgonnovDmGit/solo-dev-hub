@@ -1,0 +1,63 @@
+name: Linux process lifetime
+on:
+  push:
+    branches: [ci/linux-processes]
+
+permissions:
+  contents: read
+
+jobs:
+  baseline:
+    runs-on: ubuntu-latest
+    container: public.ecr.aws/docker/library/ubuntu:22.04
+    steps:
+      - name: Prepare Ubuntu and fetch the exact diagnostic revision
+        shell: bash
+        env:
+          JOB_AUTH: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get -o APT::Sandbox::User=root update -qq
+          apt-get -o APT::Sandbox::User=root install -y --no-install-recommends ca-certificates git curl xz-utils python3 tini
+          [[ "$GITHUB_SERVER_URL" == https://* && "$GITHUB_REPOSITORY" =~ ^[a-zA-Z0-9_.-]+/solo-dev-hub$ ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && -n "$JOB_AUTH" ]]
+          git init -q
+          GIT_TERMINAL_PROMPT=0 git -c http.followRedirects=false -c credential.helper= \
+            -c 'credential.helper=!f() { if [ "$1" = get ]; then printf "username=x-access-token\npassword=%s\n" "$JOB_AUTH"; fi; }; f' \
+            fetch --no-tags --depth=2 "${GITHUB_SERVER_URL%/}/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          unset JOB_AUTH
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - run: bash scripts/setup-linux-ci.sh diagnostics
+      - run: python3 scripts/ci-processes.py
+  with-init:
+    needs: baseline
+    if: always()
+    runs-on: ubuntu-latest
+    container:
+      image: public.ecr.aws/docker/library/ubuntu:22.04
+      options: --init
+    env:
+      SDH_EXPECT_INIT: "1"
+    steps:
+      - name: Prepare Ubuntu and fetch the exact diagnostic revision
+        shell: bash
+        env:
+          JOB_AUTH: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get -o APT::Sandbox::User=root update -qq
+          apt-get -o APT::Sandbox::User=root install -y --no-install-recommends ca-certificates git curl xz-utils python3 tini
+          [[ "$GITHUB_SERVER_URL" == https://* && "$GITHUB_REPOSITORY" =~ ^[a-zA-Z0-9_.-]+/solo-dev-hub$ ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && -n "$JOB_AUTH" ]]
+          git init -q
+          GIT_TERMINAL_PROMPT=0 git -c http.followRedirects=false -c credential.helper= \
+            -c 'credential.helper=!f() { if [ "$1" = get ]; then printf "username=x-access-token\npassword=%s\n" "$JOB_AUTH"; fi; }; f' \
+            fetch --no-tags --depth=2 "${GITHUB_SERVER_URL%/}/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          unset JOB_AUTH
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - run: bash scripts/setup-linux-ci.sh diagnostics
+      - run: python3 scripts/ci-processes.py

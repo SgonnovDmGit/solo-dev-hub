@@ -7,6 +7,14 @@ set -euo pipefail
 [[ "$EUID" == 0 ]] || { echo "Expected root in the job container" >&2; exit 1; }
 : "${GITHUB_PATH:?Missing Actions path file}"
 . /etc/os-release
+if [[ "${1:-}" == diagnostics ]]; then
+  [[ "$ID:$VERSION_ID" == ubuntu:22.04 && -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]
+  curl -fsSL --retry 3 https://nodejs.org/dist/v22.24.0/node-v22.24.0-linux-x64.tar.xz -o /tmp/node.tar.xz
+  echo 'd97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2  /tmp/node.tar.xz' | sha256sum -c -
+  tar -xJf /tmp/node.tar.xz --strip-components=1 -C /usr/local
+  npm ci
+  set -- build
+fi
 echo "Build environment: $ID $VERSION_ID, $(uname -m), node $(node --version)"
 export DEBIAN_FRONTEND=noninteractive
 case "${1:-}" in
