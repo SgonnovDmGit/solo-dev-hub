@@ -59,11 +59,16 @@ export type AmbiguousMergeCase = {
 };
 export const pendingMergeCases = writable<AmbiguousMergeCase[]>([]);
 
+let loadGeneration = 0;
+
 export async function loadAllRepos(): Promise<void> {
+  const generation = ++loadGeneration;
   try {
     const data = await tauriListAllRepos();
+    if (generation !== loadGeneration) return;
     allRepos.set(data);
   } catch (err) {
+    if (generation !== loadGeneration) return;
     addToast(tf('toast.failedToLoadRepos', String(err)), 'error');
   }
   await loadAdminRepos();

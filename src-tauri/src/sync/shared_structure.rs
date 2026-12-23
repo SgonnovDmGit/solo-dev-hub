@@ -1240,6 +1240,10 @@ pub struct SharedImport {
     pub pending_join: Option<PendingJoin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_join_probe: Option<PendingJoinProbe>,
+    /// The card requested a project pass before the repo had a project.
+    /// Sending an enrollment request does not complete that pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_project_sync: Option<PendingJoinProbe>,
     #[serde(default)]
     pub blobs: BTreeMap<String, String>,
     /// Unix seconds of the last probe of this repo for a shared structure

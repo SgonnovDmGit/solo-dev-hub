@@ -12,12 +12,15 @@ import { t, tf } from '$lib/i18n';
 import { loadAllRepos } from './repos';
 
 export const projects = writable<Project[]>([]);
+let loadGeneration = 0;
 
 export async function loadProjects(): Promise<void> {
+  const generation = ++loadGeneration;
   try {
     const data = await tauriListProjects();
-    projects.set(data);
+    if (generation === loadGeneration) projects.set(data);
   } catch (err) {
+    if (generation !== loadGeneration) return;
     addToast(tf('toast.failedToLoadProjects', String(err)), 'error');
   }
 }

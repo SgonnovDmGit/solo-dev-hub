@@ -486,7 +486,7 @@ fn run(
         {
             DiscoverOutcome::Found(s, _) => s.main.dev_branch,
             DiscoverOutcome::NotFound => {
-                cancel_pending_join(db, id).map_err(authority)?;
+                cancel_enrollment(db, id).map_err(authority)?;
                 return Err(stale(authority(format!(
                     "no committed {STRUCTURE_REL_PATH} on the owner ref"
                 ))));
@@ -562,8 +562,7 @@ fn run(
             "origin/{dev}: owner authority does not match this binding"
         ))));
     }
-    let recovered;
-    let mut repo = repo;
+    let mut topology_verified = false;
     if owner {
         // Independent of chronology or writer-version readiness. Topology
         // does not enrol a writer, nor does a failure downgrade chronology.
@@ -603,13 +602,14 @@ fn run(
     } else if structure.topology.is_some() && role == Role::Contributor
         || super::super::topology::has_source(db, id).unwrap_or(false)
     {
-        if let Ok(true) = super::super::topology::observe(db, git, repo, root, &dev, &tip, login) {
-            bump_lifecycle_generation(id, root);
-            *generation += 1;
-            recovered = db
-                .get_repository(id)
-                .map_err(|e| authority(e.to_string()))?;
-            repo = &recovered;
+        if let Ok(assigned) =
+            super::super::topology::observe(db, git, repo, root, &dev, &tip, login)
+        {
+            topology_verified = true;
+            if assigned {
+                bump_lifecycle_generation(id, root);
+                *generation += 1;
+            }
         }
     }
     if owner
@@ -666,7 +666,10 @@ fn run(
         db.set_shared_status(id, None)
             .map_err(|e| authority(e.to_string()))?;
     }
-    let mut pass = new_pass(repo, root, login);
+    let current = db
+        .get_repository(id)
+        .map_err(|e| authority(e.to_string()))?;
+    let mut pass = new_pass(&current, root, login);
     pass.role = Some(role);
     pass.structure = Some(structure.clone());
     pass.own_branch = own_branch_of(db, id);
@@ -682,6 +685,26 @@ fn run(
     }
     if import.pending_join.is_some() || import.pending_join_probe.is_some() {
         cancel_pending_join(db, id).map_err(authority)?;
+    }
+    if let Some(intent) = &import.first_project_sync {
+        if role != Role::Contributor || !matches_first_sync(&pass, intent) {
+            cancel_enrollment(db, id).map_err(authority)?;
+        } else if let Some(project) = current.project_id {
+            // Rebuild the in-memory continuation after restart. The worker
+            // consumes it only after the proof for this generation succeeds.
+            if structure.topology.is_none()
+                && !super::super::topology::has_source(db, id).map_err(authority)?
+                || topology_verified
+                    && db
+                        .verified_contributor_assignment(id, project)
+                        .map_err(|e| authority(e.to_string()))?
+            {
+                pass.lifecycle_gen = Some(*generation);
+                defer_project(&pass, project);
+            } else {
+                forget_project(id, project);
+            }
+        }
     }
     pass.share_specs = effective_share_specs(db, repo, Some(&structure)).map_err(authority)?;
     if let Some(previous) = previous.filter(|p| {
@@ -1294,7 +1317,7 @@ fn verify_repo_origin(git: &GitBinary, root: &Path, repo: &Repository) -> Result
     )
 }
 
-pub(super) fn verify_bound_origin(
+pub(in crate::sync) fn verify_bound_origin(
     git: &GitBinary,
     root: &Path,
     github: &str,
@@ -1483,7 +1506,49 @@ pub(super) fn require_published_at(
     })
 }
 
-pub(super) fn cancel_pending_join(db: &AppDb, id: i64) -> Result<(), String> {
+pub(super) fn cancel_enrollment(db: &AppDb, id: i64) -> Result<(), String> {
+    let mut import = ss::read_shared_import_strict(db, id)?;
+    if import.first_project_sync.is_some()
+        || import.pending_join.is_some()
+        || import.pending_join_probe.is_some()
+    {
+        import.first_project_sync = None;
+        import.pending_join = None;
+        import.pending_join_probe = None;
+        ss::write_shared_import(db, id, &import)?;
+    }
+    Ok(())
+}
+
+fn matches_first_sync(pass: &RepoPass, intent: &ss::PendingJoinProbe) -> bool {
+    pass.repo.github_name.as_ref() == Some(&intent.github)
+        && pass.login == intent.request.login
+        && pass.own_branch.as_ref() == Some(&intent.request.branch)
+        && pass.structure.as_ref().is_some_and(|s| {
+            s.participants.iter().any(|p| {
+                ss::logins_equal(&p.login, &pass.login) && p.branch == intent.request.branch
+            })
+        })
+}
+
+pub(super) fn complete_first_sync(db: &AppDb, pass: &RepoPass) {
+    let id = pass.repo.id;
+    let Ok(mut import) = ss::read_shared_import_strict(db, id) else {
+        return;
+    };
+    if import
+        .first_project_sync
+        .as_ref()
+        .is_some_and(|intent| matches_first_sync(pass, intent))
+    {
+        import.first_project_sync = None;
+        if let Err(e) = ss::write_shared_import(db, id, &import) {
+            eprintln!("[shared-sync] could not settle first project sync for {id}: {e}");
+        }
+    }
+}
+
+fn cancel_pending_join(db: &AppDb, id: i64) -> Result<(), String> {
     let mut import = ss::read_shared_import_strict(db, id)?;
     let had_request = import.pending_join.take().is_some();
     if import.pending_join_probe.take().is_some() || had_request {
@@ -1498,11 +1563,13 @@ pub(super) fn remember_join_probe(
     pass: &RepoPass,
 ) -> Result<(), String> {
     let id = pass.repo.id;
-    if !ss::is_valid_request_login(&pass.login)
-        || db
-            .get_shared_state(id)
-            .is_ok_and(|s| s.shared_role.as_deref() == Some("contributor"))
-    {
+    let enrolled = db
+        .get_shared_state(id)
+        .map_err(|e| e.to_string())?
+        .shared_role
+        .as_deref()
+        == Some("contributor");
+    if !ss::is_valid_request_login(&pass.login) || enrolled && pass.repo.project_id.is_some() {
         return Ok(());
     }
     let Some(branch) = own_branch_of(db, id) else {
@@ -1522,16 +1589,24 @@ pub(super) fn remember_join_probe(
             branch,
         },
     };
-    if import
-        .pending_join
-        .as_ref()
-        .is_some_and(|intent| intent.github == probe.github && intent.request == probe.request)
-        || import.pending_join_probe.as_ref() == Some(&probe)
-    {
+    let remember_project =
+        pass.repo.project_id.is_none() && import.first_project_sync.as_ref() != Some(&probe);
+    let request_known = enrolled
+        || import
+            .pending_join
+            .as_ref()
+            .is_some_and(|intent| intent.github == probe.github && intent.request == probe.request)
+        || import.pending_join_probe.as_ref() == Some(&probe);
+    if request_known && !remember_project {
         return Ok(());
     }
-    import.pending_join = None;
-    import.pending_join_probe = Some(probe);
+    if remember_project {
+        import.first_project_sync = Some(probe.clone());
+    }
+    if !request_known {
+        import.pending_join = None;
+        import.pending_join_probe = Some(probe);
+    }
     ss::write_shared_import(db, id, &import)?;
     #[cfg(not(test))]
     crate::startup::wake_chronology();
@@ -1551,7 +1626,7 @@ pub(super) fn send_pending_join(
         return Ok(false);
     };
     let Some(branch) = &pass.own_branch else {
-        cancel_pending_join(db, id)?;
+        cancel_enrollment(db, id)?;
         return Ok(false);
     };
     let intent = ss::PendingJoin {
@@ -1568,7 +1643,7 @@ pub(super) fn send_pending_join(
         .as_ref()
         .is_some_and(|probe| probe.github == intent.github && probe.request == intent.request);
     if !explicit && !(probe_matches || import.pending_join.as_ref() == Some(&intent)) {
-        cancel_pending_join(db, id)?;
+        cancel_enrollment(db, id)?;
         return Ok(false);
     }
     if !pass.fetched {

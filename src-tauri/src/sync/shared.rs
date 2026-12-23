@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 mod activation_retry;
 mod maintenance;
+pub(super) use maintenance::verify_bound_origin;
 pub(super) mod req_lanes;
 #[cfg(test)]
 pub(super) use maintenance::queue_approval as fixture_queue_chronology_approval;
@@ -359,7 +360,7 @@ fn foreign_state_cleanup_locked(db: &AppDb, repo_id: i64, root: &Path, expected:
     let Some(st) = st else { return 0 };
     let mut bumps = 0;
     if st.shared_role.is_some() {
-        let _ = maintenance::cancel_pending_join(db, repo_id);
+        let _ = maintenance::cancel_enrollment(db, repo_id);
         let _ = db.set_shared_role(repo_id, None);
         bump_lifecycle_generation(repo_id, root);
         bumps += 1;
@@ -401,10 +402,12 @@ pub fn rebind_local_path(
         if import.last_probe_unix.is_some()
             || import.pending_join.is_some()
             || import.pending_join_probe.is_some()
+            || import.first_project_sync.is_some()
         {
             import.last_probe_unix = None;
             import.pending_join = None;
             import.pending_join_probe = None;
+            import.first_project_sync = None;
             ss::write_shared_import(db, repo_id, &import)?;
         }
     }
@@ -431,7 +434,7 @@ pub fn set_autocommit_branch_guarded(
         if let Some(p) = db.get_repository(repo_id).ok().and_then(|r| r.local_path) {
             bump_lifecycle_generation(repo_id, Path::new(&p));
         }
-        maintenance::cancel_pending_join(db, repo_id)?;
+        maintenance::cancel_enrollment(db, repo_id)?;
         if db.get_shared_state(repo_id).is_ok_and(|s| {
             s.shared_status.as_deref() == Some(SharedStatus::PendingApproval.as_str())
         }) {
@@ -6514,7 +6517,7 @@ fn phase_a_foreign(
                 {
                     expected += foreign_state_cleanup_locked(db, repo.id, root, expected);
                     if pass.fetched {
-                        let _ = maintenance::cancel_pending_join(db, repo.id);
+                        let _ = maintenance::cancel_enrollment(db, repo.id);
                     }
                 }
             }
@@ -6617,8 +6620,15 @@ fn phase_a_foreign(
                     };
                     if let Err(e) = result {
                         let _ = super::topology::unavailable(db, repo.id, &e);
+                        let code = if e.starts_with(super::topology::ANCHOR_FETCH_FAILED)
+                            || e == super::topology::SOURCE_ADVANCED
+                        {
+                            Code::SharedFetchFailed
+                        } else {
+                            Code::ManagedFileFailed
+                        };
                         pass.issue(
-                            repo_issue(Code::ManagedFileFailed, repo)
+                            repo_issue(code, repo)
                                 .target(super::topology::PATH)
                                 .detail(e),
                         );
@@ -10183,6 +10193,13 @@ impl SharedSync {
                         maintenance::defer_project(&pass, project);
                     } else if !pass.halt && pass.fetched {
                         maintenance::forget_project(pass.repo.id, project);
+                        if issues.is_empty()
+                            && pass.notes.is_empty()
+                            && pass.role == Some(Role::Contributor)
+                            && pass.repo.project_id == Some(project)
+                        {
+                            maintenance::complete_first_sync(db, &pass);
+                        }
                     }
                 }
             }

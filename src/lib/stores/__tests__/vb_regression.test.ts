@@ -41,7 +41,8 @@ vi.mock('$lib/i18n', () => ({
 }));
 
 import { allRepos, loadAllRepos, assignRepo } from '../repos';
-import { projects, removeProject } from '../projects';
+import { projects, loadProjects, removeProject } from '../projects';
+import { listAllRepos, listProjects } from '$lib/api/tauri-commands';
 
 // Helper to reset store state between tests
 function resetStores() {
@@ -50,6 +51,27 @@ function resetStores() {
   mockRepos.length = 0;
   mockProjects.length = 0;
 }
+
+it('keeps the recovered project and server when the startup reads finish last', async () => {
+  resetStores();
+  let finishProjects!: () => void;
+  let finishRepos!: () => void;
+  vi.mocked(listProjects).mockReturnValueOnce(new Promise(resolve => {
+    finishProjects = () => resolve([]);
+  }));
+  vi.mocked(listAllRepos).mockReturnValueOnce(new Promise(resolve => {
+    finishRepos = () => resolve([{ ...mockRepos[0], project_id: null, role: null }]);
+  }));
+  const startup = Promise.all([loadProjects(), loadAllRepos()]);
+  mockProjects.push({ id: 7, name: 'Info', auto_sync_enabled: false });
+  mockRepos.push({ id: 8, project_id: 7, role: 'server' });
+  await Promise.all([loadProjects(), loadAllRepos()]);
+  finishRepos();
+  finishProjects();
+  await startup;
+  expect(get(projects)).toEqual([{ id: 7, name: 'Info', auto_sync_enabled: false }]);
+  expect(get(allRepos)).toEqual([{ id: 8, project_id: 7, role: 'server' }]);
+});
 
 // -------------------------------------------------------------------
 // VB-002: removeProject must call loadAllRepos so unassigned repos reappear

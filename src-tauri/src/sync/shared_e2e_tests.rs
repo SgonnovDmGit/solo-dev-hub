@@ -129,6 +129,183 @@ fn explicit_join_survives_failure_of_first_owner_fetch() {
 
 #[test]
 #[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn info_recovers_in_maintenance_and_completes_the_card_sync_once() {
+    use super::topology::{Part, Payload, Pointer, PATH, TEST_ORIGINS};
+
+    let w = World::new();
+    let fx = &w.fx;
+    let git = gb();
+    let db = &fx.helper_db;
+    let id = fx.helper_repo;
+    fx.main_db
+        .update_project_type(fx.project_id, "microservice")
+        .unwrap();
+    fx.main_db
+        .update_project(fx.project_id, "Info", None)
+        .unwrap();
+    configure_shared_mode(&fx.main_db, &git, fx.main_repo, true, true).unwrap();
+    let branch = "helper/dev";
+    g(&fx.helper_dir, &["branch", "-m", branch]);
+    db.set_autocommit_branch(id, Some(branch)).unwrap();
+    let mut structure = ss::build_structure(&fx.main_db, fx.main_repo, "Owner", None).unwrap();
+    structure = ss::approve_request(
+        &structure,
+        &ss::JoinRequest {
+            login: "helper".into(),
+            branch: branch.into(),
+        },
+    )
+    .unwrap();
+    let uuid = uuid::Uuid::new_v4();
+    structure.topology = Some(Pointer {
+        format: 1,
+        project_uuid: uuid,
+        anchor: "owner/api".into(),
+        dev_ref: "dev".into(),
+    });
+    let graph = Payload {
+        format: 1,
+        project_uuid: uuid,
+        name: "Info".into(),
+        project_type: "microservice".into(),
+        parts: vec![Part {
+            github: "owner/api".into(),
+            role: "server".into(),
+        }],
+        routes: vec![],
+        connections: vec![],
+        handover: None,
+    };
+    write(
+        &fx.main_dir,
+        ss::STRUCTURE_REL_PATH,
+        &ss::serialize_structure(&structure),
+    );
+    write(&fx.main_dir, PATH, &serde_json::to_string(&graph).unwrap());
+    // Commit the owner's shared-mode ignore policy as well as the roster:
+    // a clone with the original private .gitignore cannot send task files.
+    write(
+        &fx.main_dir,
+        "docs/todo.md",
+        &task_line("T-000001", "first", "open"),
+    );
+    g(
+        &fx.main_dir,
+        &[
+            "add",
+            "-f",
+            "--",
+            ".gitignore",
+            "docs/todo.md",
+            ss::STRUCTURE_REL_PATH,
+            PATH,
+        ],
+    );
+    g(&fx.main_dir, &["commit", "-qm", "already enrolled"]);
+    g(
+        &fx.main_dir,
+        &["push", "-q", "origin", "dev", "HEAD:refs/heads/helper/dev"],
+    );
+    g(&fx.helper_dir, &["fetch", "-q", "origin"]);
+    g(
+        &fx.helper_dir,
+        &["merge", "-q", "--ff-only", "origin/helper/dev"],
+    );
+    db.set_shared_role(id, Some("contributor")).unwrap();
+    ss::pin_after_accept(db, id, &structure).unwrap();
+    let _writer = fixture_writer_version_guard(env!("CARGO_PKG_VERSION"));
+    let helper = || maintain_chronology(db, &git, id);
+    let owner = || maintain_chronology(&fx.main_db, &git, fx.main_repo);
+    let home = || Some(w.helper_home.path().to_path_buf());
+    let resume = || resume_verified_projects(db, id, home());
+    let request = ".sdh/requests/helper.json";
+
+    // First click cannot verify the independent anchor. No request or fake project.
+    let deferred =
+        crate::sync::project_sync::probe_shared_repos_scope(db, home(), Some(id)).unwrap();
+    assert!(
+        deferred
+            .errors
+            .iter()
+            .any(|issue| issue.target.as_deref() == Some(PATH)
+                && issue.code == crate::models::SyncIssueCode::SharedFetchFailed),
+        "{deferred:?}"
+    );
+    assert!(db.get_repository(id).unwrap().project_id.is_none());
+    assert!(ss::read_shared_import(db, id).first_project_sync.is_some());
+    assert!(fx.remote_file("dev", request).is_none());
+    TEST_ORIGINS.with(|urls| {
+        urls.borrow_mut()
+            .insert("owner/api".into(), fx.origin.to_string_lossy().into_owned())
+    });
+    helper();
+    let recovered = db.get_repository(id).unwrap();
+    let project = db
+        .get_project(recovered.project_id.expect("background project"))
+        .unwrap();
+    assert_eq!(project.name, "Info");
+    assert_eq!(project.project_type, "microservice");
+    assert_eq!(recovered.role.as_deref(), Some("server"));
+    assert!(!project.auto_sync_enabled);
+    assert_eq!(structure.participants[0].band_start, 500_000);
+    for _ in 0..4 {
+        owner();
+        helper();
+        if maintenance_status(db, id).state == "verified"
+            && maintenance_status(&fx.main_db, fx.main_repo).state == "verified"
+        {
+            break;
+        }
+    }
+    assert!(fx
+        .remote_file(branch, ".sdh/app-versions/helper.json")
+        .is_some());
+    let owner_status = maintenance_status(&fx.main_db, fx.main_repo);
+    assert_eq!(owner_status.state, "verified", "{owner_status:?}");
+    assert!(resume(), "one card click: {:?}", maintenance_status(db, id));
+    assert!(ss::read_shared_import(db, id).first_project_sync.is_none());
+    assert!(
+        !resume(),
+        "the same click cannot start another project sync"
+    );
+    assert!(fx.remote_file("dev", request).is_none());
+    assert_eq!(
+        db.list_projects().unwrap().len(),
+        2,
+        "only Scratch and Info"
+    );
+    assert_eq!(db.get_repository(id).unwrap().project_id, Some(project.id));
+    append(
+        &fx.helper_dir,
+        "docs/todo.md",
+        &task_line("T-500001", "from helper", "open"),
+    );
+    let sent = w.sync_helper();
+    assert!(
+        fx.remote_file(branch, "docs/todo.md")
+            .unwrap()
+            .contains("from helper"),
+        "{sent:?}"
+    );
+    owner();
+    assert!(w.owner_file("docs/todo.md").contains("from helper"));
+    edit_line(&fx.main_dir, "docs/todo.md", "T-500001", |line| {
+        line.replace("from helper", "from owner")
+    });
+    let sent = w.sync_owner();
+    assert!(
+        fx.remote_file("dev", "docs/todo.md")
+            .unwrap()
+            .contains("from owner"),
+        "{sent:?}"
+    );
+    helper();
+    assert!(w.helper_file("docs/todo.md").contains("from owner"));
+    w.check_origin();
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
 fn discovered_pending_helper_retries_without_a_local_project() {
     let mut w = World::new();
     w.auto_activate = false;
@@ -204,6 +381,9 @@ fn discovered_pending_helper_retries_without_a_local_project() {
     set_autocommit_branch_guarded(&fx.helper_db, fx.helper_repo, Some("another/dev")).unwrap();
     set_autocommit_branch_guarded(&fx.helper_db, fx.helper_repo, Some("helper-dev")).unwrap();
     assert!(queued().is_none());
+    assert!(ss::read_shared_import(&fx.helper_db, fx.helper_repo)
+        .first_project_sync
+        .is_none());
     fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
     maintain_chronology(&fx.helper_db, &git, fx.helper_repo);
     assert!(fx.remote_file("dev", path).is_none());

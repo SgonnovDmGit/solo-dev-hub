@@ -6,6 +6,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 
 ### Fixed
 - Restore an enrolled contributor's unassigned repository to its verified project and role, even after restart. Keep existing assignments and unrelated projects with the same name (T-000316).
+- Refresh the open repository and sidebar after recovery. Continue the requested sync when the project is ready, without enabling automatic sync (T-000317).
 
 ### Changed
 - Move release builds to Gitea Actions. Keep GitHub Releases and the existing update channel; verify the complete signed package set before publication (T-000326).

@@ -314,6 +314,18 @@ impl AppDb {
         Ok(true)
     }
 
+    pub(crate) fn verified_contributor_assignment(&self, repo: i64, project: i64) -> Result<bool> {
+        self.conn.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM shared_topology_sources s
+             JOIN shared_contributor_projects c USING (owner, project_uuid)
+             JOIN repositories r ON r.id=s.repo_id AND r.project_id=c.project_id
+             WHERE s.repo_id=?1 AND c.project_id=?2 AND s.unavailable_reason IS NULL
+               AND s.source_repo=lower(r.github_name))",
+            params![repo, project],
+            |row| row.get(0),
+        )
+    }
+
     /// The stored snapshot is for display, not evidence that a remote is
     /// available now. Source/role labels are resolved without enrolling clones.
     pub fn list_topology_views(
