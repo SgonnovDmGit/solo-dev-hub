@@ -1,8 +1,9 @@
 //! Installation-local anchor bindings and last verified graph snapshots.
 use super::AppDb;
+use crate::models::Repository;
 use crate::sync::shared_structure::{AdminVerified, ADMIN_VERIFIED_SETTING};
 use crate::sync::topology::{Identity, Pointer, ProjectionView, VerifiedAnchor};
-use rusqlite::{params, OptionalExtension, Result, Row};
+use rusqlite::{params, Connection, OptionalExtension, Result, Row};
 use uuid::Uuid;
 
 fn identity(row: &Row<'_>, offset: usize) -> Result<Identity> {
@@ -133,14 +134,20 @@ impl AppDb {
         Ok(())
     }
 
-    pub fn save_topology_projection(
+    pub(crate) fn save_topology_projection(
         &self,
-        repo_id: i64,
-        source_repo: &str,
+        repo: &Repository,
+        login: &str,
         source_revision: &str,
         anchor: &VerifiedAnchor,
         admins: &AdminVerified,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let repo_id = repo.id;
+        let source_repo = repo
+            .github_name
+            .as_deref()
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?
+            .to_ascii_lowercase();
         let payload = serde_json::to_string(&anchor.payload)
             .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
         let id = &anchor.identity;
@@ -154,9 +161,25 @@ impl AppDb {
                 |r| r.get(0),
             )
             .optional()?;
-        if AdminVerified::parse(current_admins.as_deref()) != *admins {
+        let current = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM repositories WHERE id=?1 AND github_name=?2
+                AND local_path=?3 AND github_id IS ?4 AND shared_mode=0
+                AND project_id IS ?5 AND role IS ?6)
+             AND (SELECT trim(value) FROM settings WHERE key='github_login') IS ?7",
+            params![
+                repo.id,
+                repo.github_name,
+                repo.local_path,
+                repo.github_id,
+                repo.project_id,
+                repo.role,
+                login
+            ],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !current || AdminVerified::parse(current_admins.as_deref()) != *admins {
             return Err(rusqlite::Error::InvalidParameterName(
-                "administrator verification changed during projection read".into(),
+                "source or account changed during projection read".into(),
             ));
         }
         // Across source repos, competing anchors for an identical owner/UUID
@@ -207,7 +230,88 @@ impl AppDb {
                unavailable_reason=NULL",
             params![repo_id, source_repo, id.owner, uuid, source_revision],
         )?;
-        tx.commit()
+        let assigned = repo.project_id.is_none()
+            && Self::bind_verified_contributor_project(&tx, repo, &source_repo, anchor)?;
+        tx.commit()?;
+        Ok(assigned)
+    }
+
+    fn bind_verified_contributor_project(
+        conn: &Connection,
+        repo: &Repository,
+        github: &str,
+        anchor: &VerifiedAnchor,
+    ) -> Result<bool> {
+        let graph = &anchor.payload;
+        let owner = &anchor.identity.owner;
+        let uuid = graph.project_uuid.to_string();
+        let Some(part) = graph.parts.iter().find(|p| p.github == github) else {
+            return Ok(false);
+        };
+        let role = part.role.as_str();
+        if repo.role.as_deref().is_some_and(|old| old != role)
+            || (graph.project_type == "codex" && !matches!(role, "server" | "admin_client"))
+        {
+            return Ok(false);
+        }
+        let binding: Option<i64> = conn.query_row(
+            "SELECT project_id FROM shared_contributor_projects WHERE owner=?1 AND project_uuid=?2",
+            params![owner, uuid], |row| row.get(0),
+        ).optional()?;
+        let project = if let Some(pid) = binding {
+            // Local edits win. A conflict must not invalidate the read-only projection.
+            if super::projects::project_type(conn, pid)? != graph.project_type
+                || (graph.project_type == "codex"
+                    && Self::check_codex_repo_slot(conn, pid, Some(role), repo.id).is_err())
+                || (matches!(role, "server" | "center")
+                    && conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM repositories WHERE project_id=?1
+                        AND (role=?2 OR ?2='center'))",
+                        params![pid, role],
+                        |row| row.get::<_, bool>(0),
+                    )?)
+            {
+                return Ok(false);
+            }
+            pid
+        } else {
+            let taken = |name: &str| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM projects WHERE name=?1 COLLATE NOCASE)",
+                    [name],
+                    |row| row.get::<_, bool>(0),
+                )
+            };
+            let mut name = graph.name.clone();
+            if taken(&name)? {
+                name = format!("{} ({owner})", graph.name);
+                if taken(&name)? {
+                    name = format!("{} ({owner}, {uuid})", graph.name);
+                    if taken(&name)? {
+                        return Ok(false);
+                    }
+                }
+            }
+            conn.execute(
+                "INSERT INTO projects(name,project_type,sort_order)
+                 VALUES (?1,?2,(SELECT COALESCE(MIN(sort_order),0)-10 FROM projects))",
+                params![name, graph.project_type],
+            )?;
+            let pid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO shared_contributor_projects(owner,project_uuid,project_id)
+                 VALUES (?1,?2,?3)",
+                params![owner, uuid, pid],
+            )?;
+            pid
+        };
+        conn.execute(
+            "UPDATE repositories SET project_id=?1, role=?2, updated_at=CURRENT_TIMESTAMP,
+             sort_order=(SELECT COALESCE(MAX(sort_order),0)+10 FROM repositories WHERE project_id=?1)
+             WHERE id=?3 AND project_id IS NULL",
+            params![project, role, repo.id],
+        )?;
+        Ok(true)
     }
 
     /// The stored snapshot is for display, not evidence that a remote is

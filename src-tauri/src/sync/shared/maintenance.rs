@@ -562,6 +562,8 @@ fn run(
             "origin/{dev}: owner authority does not match this binding"
         ))));
     }
+    let recovered;
+    let mut repo = repo;
     if owner {
         // Independent of chronology or writer-version readiness. Topology
         // does not enrol a writer, nor does a failure downgrade chronology.
@@ -601,7 +603,14 @@ fn run(
     } else if structure.topology.is_some() && role == Role::Contributor
         || super::super::topology::has_source(db, id).unwrap_or(false)
     {
-        let _ = super::super::topology::observe(db, git, repo, root, &dev, &tip);
+        if let Ok(true) = super::super::topology::observe(db, git, repo, root, &dev, &tip, login) {
+            bump_lifecycle_generation(id, root);
+            *generation += 1;
+            recovered = db
+                .get_repository(id)
+                .map_err(|e| authority(e.to_string()))?;
+            repo = &recovered;
+        }
     }
     if owner
         && !import.chronology_approvals.is_empty()

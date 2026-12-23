@@ -6596,7 +6596,21 @@ fn phase_a_foreign(
                             let tip =
                                 git_sync::rev_parse(git, root, &remote_ref(&s.main.dev_branch))?
                                     .ok_or("the source owner ref is absent")?;
-                            super::topology::observe(db, git, repo, root, &s.main.dev_branch, &tip)
+                            if super::topology::observe(
+                                db,
+                                git,
+                                repo,
+                                root,
+                                &s.main.dev_branch,
+                                &tip,
+                                login,
+                            )? {
+                                bump_lifecycle_generation(repo.id, root);
+                                pass.own_bumps += 1;
+                                pass.repo =
+                                    db.get_repository(repo.id).map_err(|e| e.to_string())?;
+                            }
+                            Ok::<(), String>(())
                         })()
                     } else {
                         Ok(())

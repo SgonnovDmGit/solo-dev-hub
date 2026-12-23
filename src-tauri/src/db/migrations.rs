@@ -110,7 +110,22 @@ const MIGRATIONS: &[(i32, &str, MigrationFn)] = &[
         "rule_acceptance_binding",
         mig_v43_rule_acceptance_binding,
     ),
+    (44, "contributor_projects", mig_v44_contributor_projects),
 ];
+
+fn mig_v44_contributor_projects(conn: &Connection) -> SqlResult<()> {
+    conn.execute_batch(
+        "BEGIN;
+         CREATE TABLE shared_contributor_projects (
+            owner TEXT NOT NULL,
+            project_uuid TEXT NOT NULL,
+            project_id INTEGER NOT NULL UNIQUE REFERENCES projects(id) ON DELETE CASCADE,
+            PRIMARY KEY (owner, project_uuid)
+         );
+         PRAGMA user_version = 44;
+         COMMIT;",
+    )
+}
 
 fn mig_v43_rule_acceptance_binding(conn: &Connection) -> SqlResult<()> {
     conn.execute_batch(
@@ -1530,6 +1545,45 @@ mod tests {
     }
 
     #[test]
+    fn v44_does_not_infer_a_binding_from_a_local_project_or_cached_graph() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("upgrade.db");
+        let conn = Connection::open(&path).unwrap();
+        for &(v, _, migrate) in MIGRATIONS {
+            if v <= 43 {
+                migrate(&conn).unwrap();
+            }
+        }
+        conn.execute_batch(
+            "INSERT INTO projects(id,name,project_type) VALUES(1,'Info','microservice');
+             INSERT INTO repositories(id,github_name,shared_role) VALUES(1,'owner/info','contributor');
+             INSERT INTO shared_topology_projections VALUES('owner','uuid','owner/info','dev','oid','{}');
+             INSERT INTO shared_topology_sources VALUES(1,'owner/info','owner','uuid','oid',NULL);"
+        ).unwrap();
+        drop(conn);
+        let db = AppDb::new(path).unwrap();
+        assert_eq!(db.get_repository(1).unwrap().project_id, None);
+        let conn = db.conn.lock().unwrap();
+        let count = || {
+            conn.query_row(
+                "SELECT COUNT(*) FROM shared_contributor_projects",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count(), 0);
+        conn.execute(
+            "INSERT INTO shared_contributor_projects VALUES('owner','uuid',1)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(count(), 1);
+        conn.execute("DELETE FROM projects WHERE id=1", []).unwrap();
+        assert_eq!(count(), 0);
+    }
+
+    #[test]
     fn test_db_init_creates_tables() {
         let db = make_db();
         let conn = db.conn.lock().unwrap();
@@ -1834,7 +1888,7 @@ mod tests {
             let version: i32 = conn
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .unwrap();
-            assert_eq!(version, 43);
+            assert_eq!(version, 44);
         }
 
         // Upgrade path: a v34-shaped DB keeps its rows and they default to 1.
@@ -2253,7 +2307,7 @@ mod tests {
         let version: i32 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 43);
+        assert_eq!(version, 44);
 
         drop(conn);
         let _ = repo;
@@ -2320,7 +2374,7 @@ mod tests {
         let version: i32 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 43);
+        assert_eq!(version, 44);
     }
 
     #[test]
