@@ -1,0 +1,28 @@
+#!/bin/bash
+# Only install into the disposable job container, never on the runner host.
+set -euo pipefail
+[[ "$(uname -m)" == x86_64 && -f /.dockerenv && "$EUID" == 0 && -n "${GITHUB_PATH:-}" ]] || {
+  echo "Expected the x86_64 Linux CI container" >&2
+  exit 1
+}
+export DEBIAN_FRONTEND=noninteractive
+case "${1:-}" in
+  build)
+    apt-get install -y --no-install-recommends build-essential file wget pkg-config \
+      libssl-dev libxdo-dev libwebkit2gtk-4.1-dev libappindicator3-dev \
+      librsvg2-dev patchelf libdbus-1-dev
+    ;;
+  assemble)
+    curl -fsSL --retry 3 https://github.com/cli/cli/releases/download/v2.108.0/gh_2.108.0_linux_amd64.tar.gz -o /tmp/gh.tar.gz
+    echo '09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e  /tmp/gh.tar.gz' | sha256sum -c -
+    tar -xzf /tmp/gh.tar.gz -C /usr/local --strip-components=1 gh_2.108.0_linux_amd64/bin/gh
+    gh --version
+    ;;
+  *) echo 'Expected build or assemble' >&2; exit 1 ;;
+esac
+curl -fsSL --retry 3 https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-unknown-linux-gnu/rustup-init -o /tmp/rustup-init
+echo 'dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13  /tmp/rustup-init' | sha256sum -c -
+chmod +x /tmp/rustup-init
+/tmp/rustup-init -y --profile minimal --default-toolchain 1.94.1 --no-modify-path
+echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+"$HOME/.cargo/bin/rustc" --version

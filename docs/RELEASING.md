@@ -5,26 +5,43 @@
 ## Подключение один раз
 
 1. `origin` — `SgonnovDmGit/solo-dev-hub` на GitHub. В Gitea нужен пустой **приватный** `solo-dev-hub` с Actions, без pull mirror или инициализации README. Доступ к push — только у доверенных авторов. Не переносить запросы из форков на host-раннеры. Защитить `dev`, `master` и `v*` от посторонней записи. Не импортировать все старые теги: они могут запустить сборки.
-2. В окружении PowerShell владельца: `GT_HOST` — базовый HTTPS URL Gitea, `GT_USER` — владелец репозитория. `GT_TOKEN` с доступом к чтению списка раннеров передавать из хранилища секретов только на время проверки/выпуска. Не сохранять токен в URL, `.env`, профиле или истории команд. Git для обоих remote использует системное хранилище учётных данных. Для существующего клона:
+2. На машине владельца (Node.js 22+): `GT_HOST` — базовый HTTPS URL Gitea, `GT_USER` — владелец репозитория, `GT_TOKEN` — доступ к репозиторию и спискам раннеров. Установщик Windows требует прав администратора **репозитория**. Скрипты читают три значения из окружения или из локального `.env` при отсутствии `GT_TOKEN` в окружении. Образец без значений — `.env.example`. Ограничить доступ к `.env` текущим пользователем и проверить `git check-ignore .env`. Не переносить его на раннер. Для подключения remote из PowerShell при заданных переменных адреса и владельца:
 
    ```powershell
    git remote add gitea "$($env:GT_HOST.TrimEnd('/'))/$env:GT_USER/solo-dev-hub.git"
-   git ls-remote gitea
    ```
 
 3. В Gitea, Settings → Actions → Secrets: `TAURI_SIGNING_PRIVATE_KEY` — действующий ключ обновлений SDH из резервной копии (не генерировать новый); `GH_RELEASE_TOKEN` — отдельный fine-grained GitHub token только для этого репозитория с Contents: Read and write. Не использовать токен приложения. Подпись обновлений Tauri не заменяет Authenticode или нотарификацию.
-4. Зарегистрировать на уровне репозитория три [Gitea Runner](https://docs.gitea.com/runner/installation/binary/) с уникальными метками ниже. Нужна передача артефактов v4 между заданиями (runner 3+ с поддержкой cache v2 и совместимый сервер). У всех — Git, Node.js 22 LTS, npm, стабильный Rust, доступ к Gitea, GitHub, npm, crates.io и загрузкам Tauri. Кеши Cargo/npm держать в домашней папке выделенного пользователя, не в общей рабочей директории. Не задавать общий изменяемый `CARGO_TARGET_DIR` для разных сборок.
+4. Windows и Mac используют [Gitea Runner](https://docs.gitea.com/runner/installation/binary/) уровня репозитория. Linux — Docker-раннер владельца. Нужна передача артефактов v4 (runner 3+ с поддержкой cache v2 и совместимый сервер). Не задавать общий изменяемый `CARGO_TARGET_DIR` для разных сборок.
 5. При первичном подключении владелец отправляет актуальный `master` без тегов в пустую Gitea. Отправить проверенный `dev` в оба remote; для первого ручного запуска выбрать `dev`, где уже есть `.gitea/workflows/build.yml`. Если Gitea показывает workflow только из основной ветки, назначить `dev` основной веткой этой сборочной копии. Основная ветка GitHub не меняется.
 
 ### Раннеры
 
 | Метка | Среда |
 |---|---|
-| `sdh-linux` | x86_64 Ubuntu 22.04, системные зависимости ниже, `gh` с поддержкой release assets и их digest. Собирает AppImage и `.deb`, выполняет полный набор тестов и финальную проверку. |
+| `ubuntu-latest` | Linux x64, Docker. Тесты и сборка AppImage и `.deb` в Ubuntu 22.04. Финальная проверка в отдельном контейнере. |
 | `sdh-windows` | Windows x64, PowerShell, MSVC Build Tools с C++ и Windows SDK, WebView2, Rust `x86_64-pc-windows-msvc`. |
 | `sdh-macos` | macOS с Xcode, Command Line Tools, рабочим `xcrun --sdk macosx --show-sdk-path`, двумя целями Rust. Intel и ARM собираются последовательно. |
 
-На выделенной машине или в подготовленном образе Linux установить `build-essential curl wget file libssl-dev libxdo-dev libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libdbus-1-dev pkg-config`. Для Windows и Linux запустить `gitea-runner register` от выделенного пользователя, выбрать URL сервера и токен регистрации из Settings → Actions → Runners, указать `<метка>:host` для подготовленной машины. Запустить `gitea-runner daemon` как службу с тем же рабочим каталогом. У контейнерного раннера метка указывает на готовый образ с перечисленными инструментами.
+В Linux системные пакеты ставятся только в контейнер задания. Скрипт `scripts/setup-linux-ci.sh` проверяет загруженные инструменты по SHA-256. Конфигурация общего раннера не меняется.
+
+Для Windows на доверенной машине с Git, Node.js 22+, npm, Rust и MSVC:
+
+```powershell
+& ".\scripts\setup-windows-runner.ps1"           # только проверка
+& ".\scripts\setup-windows-runner.ps1" -Install  # регистрация и запуск
+```
+
+`-Install` проверяет SHA-256 Gitea Runner, регистрирует `sdh-windows:host` для приватного SDH и запускает задачу `SoloDevHub-Gitea` при входе текущего пользователя без повышения прав. Каталог: `%LOCALAPPDATA%\Programs\SoloDevHubRunner`. Файл `.runner` содержит учётные данные, не копировать его. Host-задания имеют доступ к файлам пользователя, поэтому не допускать в репозиторий недоверенные workflow. Остановить задачу: `Stop-ScheduledTask -TaskName SoloDevHub-Gitea`.
+
+Для прогона Windows и Linux **до подключения Mac**:
+
+```powershell
+node scripts/release.mjs --check-pair
+node scripts/release.mjs --push-check
+```
+
+Вторая команда отправляет текущий чистый `dev` только в `ci/runner-check` на Gitea. Проверить оба задания и артефакты `windows` и `linux` для этого SHA. Пакеты проверочные: без подписи обновлений, без публикации и без `latest.json`. Это не приёмка полного релиза.
 
 На Mac войти под отдельным пользователем, установить Gitea Runner и инструменты из таблицы, затем выполнить:
 

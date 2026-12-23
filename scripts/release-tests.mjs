@@ -23,10 +23,11 @@ test('Gitea credentials cannot follow a different server, owner or path', () => 
 });
 
 test('assembly rejects mixed commits, changed bytes and a missing Linux deb', () => {
-  for (const fault of ['commit', 'changed', 'missing']) {
+  for (const fault of ['commit', 'changed', 'missing', 'runnerCheck']) {
     const root = tempForAssembly(fault);
     try {
-      assert.throws(() => collect(root, build), fault === 'commit' ? /Wrong macos/ : fault === 'changed' ? /Changed/ : /deep-equal/);
+      const expected = { commit: /Wrong macos/, changed: /Changed/, missing: /deep-equal/, runnerCheck: /never release/ };
+      assert.throws(() => collect(root, build), expected[fault]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -47,7 +48,7 @@ function tempForAssembly(fault) {
       if (fault === 'changed' && name.endsWith('.AppImage')) writeFileSync(path, 'other');
     }
     const commit = fault === 'commit' && platform === 'macos' ? 'old' : build.commit;
-    writeFileSync(join(dir, 'build.json'), JSON.stringify({ commit, version: build.version, files: assets }));
+    writeFileSync(join(dir, 'build.json'), JSON.stringify({ commit, version: build.version, files: assets, runnerCheck: fault === 'runnerCheck' }));
   }
   return root;
 }
@@ -139,13 +140,23 @@ function checkout(t) {
   }
 }
 
-const runners = ['windows', 'linux', 'macos'].map(os => ({ status: 'online', labels: [{ name: `sdh-${os}` }] }));
-const run = (pool = runners) => release(build.version, 'test', () => checkRunners(pool));
+const runners = ['windows', 'macos'].map(os => ({ status: 'online', labels: [{ name: `sdh-${os}` }] }));
+const account = [{ status: 'online', labels: [{ name: 'ubuntu-latest' }] }];
+const run = (pool = runners) => release(build.version, 'test', () => checkRunners(pool, account));
+
+test('the Linux job uses the owner runner, Windows and Mac must be repo-scoped', () => {
+  checkRunners([runners[0]], account, ['windows', 'linux']);
+  assert.throws(() => checkRunners([runners[0]], account), /macos/);
+  assert.throws(() => checkRunners([runners[1]], [...account, runners[0]]), /windows/);
+  assert.throws(() => checkRunners(runners, [{ ...account[0], disabled: true }]), /linux/);
+  assert.throws(() => checkRunners(runners, [{ ...account[0], status: 'offline' }]), /linux/);
+  assert.throws(() => checkRunners([...runners, ...account], []), /linux/);
+});
 
 test('offline Mac prevents tagging; a normal release sends identical annotated tags', async t => {
   checkout(t);
   const before = git('rev-parse', 'master');
-  await assert.rejects(run([...runners.slice(0, 2), { ...runners[2], status: 'offline' }]), /macos/);
+  await assert.rejects(run([runners[0], { ...runners[1], status: 'offline' }]), /macos/);
   assert.equal(git('rev-parse', 'master'), before);
   assert.equal(git('tag'), '');
   await run();

@@ -45,7 +45,7 @@ const github = {
 };
 
 export function publish(build, files, notes, client = github) {
-  assert(build.publish, 'Only a tag push can publish');
+  assert(build.publish && !build.runnerCheck, 'Only a tag push can publish');
   const { tag, commit, version } = build;
   const expected = [...filesFor(Object.values(bundles(version)).flat()), 'latest.json'].sort();
   assert.deepEqual(Object.keys(files).sort(), expected);

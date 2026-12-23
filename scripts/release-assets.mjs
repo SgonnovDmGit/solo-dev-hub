@@ -52,8 +52,9 @@ export function identity() {
   const tag = `v${version}`;
   assert(['workflow_dispatch', 'push'].includes(event), 'Unsupported trigger');
   const manualMaster = event === 'workflow_dispatch' && ref === 'refs/heads/master';
-  assert(manualMaster || ref === 'refs/heads/dev' || ref === `refs/tags/${tag}`, 'Expected dev or the matching release tag');
-  return { commit, version, tag, publish: event === 'push' && ref === `refs/tags/${tag}` };
+  const runnerCheck = event === 'push' && ref === 'refs/heads/ci/runner-check';
+  assert(manualMaster || runnerCheck || ref === 'refs/heads/dev' || ref === `refs/tags/${tag}`, 'Unexpected build ref');
+  return { commit, version, tag, runnerCheck, publish: event === 'push' && ref === `refs/tags/${tag}` };
 }
 
 export function collect(root, { commit, version }) {
@@ -62,6 +63,7 @@ export function collect(root, { commit, version }) {
   for (const [platform, entries] of Object.entries(bundles(version))) {
     const dir = join(root, platform);
     const record = readJson(join(dir, 'build.json'));
+    assert(!record.runnerCheck, 'Runner checks are never release candidates');
     const names = filesFor(entries);
     assert.deepEqual(readdirSync(dir).sort(), [...names, 'build.json'].sort());
     assert.equal(record.commit, commit, `Wrong ${platform} commit`);

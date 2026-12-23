@@ -5,23 +5,29 @@ import { join } from 'node:path';
 import { bundles, digest, filesFor, identity } from './release-assets.mjs';
 
 const platform = process.argv[2];
-const { commit, version } = identity();
+const { commit, version, runnerCheck } = identity();
 const targets = {
   linux: ['x86_64-unknown-linux-gnu', 'appimage,deb'],
   windows: ['x86_64-pc-windows-msvc', 'nsis'],
   macos: ['x86_64-apple-darwin', 'app,dmg'],
 };
 assert.equal({ linux: 'linux', darwin: 'macos', win32: 'windows' }[process.platform], platform);
-assert(process.env.TAURI_SIGNING_PRIVATE_KEY, 'Missing TAURI_SIGNING_PRIVATE_KEY');
+if (runnerCheck) {
+  assert(platform !== 'macos' && !process.env.TAURI_SIGNING_PRIVATE_KEY, 'Runner checks must not receive signing credentials');
+} else {
+  assert(process.env.TAURI_SIGNING_PRIVATE_KEY, 'Missing TAURI_SIGNING_PRIVATE_KEY');
+}
 const out = join('dist-ci', platform);
 mkdirSync(out, { recursive: true });
-const entries = bundles(version)[platform];
+const entries = bundles(version)[platform].map(([name, keys]) => [name, runnerCheck ? [] : keys]);
 const files = {};
 
 function build(target, formats) {
   execFileSync(process.execPath, [
     'node_modules/@tauri-apps/cli/tauri.js', 'build', '--ci', '--target', target,
-    '--bundles', formats, '--', '--locked',
+    '--bundles', formats,
+    ...(runnerCheck ? ['--config', '{"bundle":{"createUpdaterArtifacts":false}}'] : []),
+    '--', '--locked',
   ], { stdio: 'inherit' });
   return join(process.env.CARGO_TARGET_DIR || 'src-tauri/target', target, 'release/bundle');
 }
@@ -57,4 +63,4 @@ if (platform === 'macos') {
   }
   assert.deepEqual(Object.keys(files), filesFor(entries));
 }
-writeFileSync(join(out, 'build.json'), JSON.stringify({ version, commit, files }));
+writeFileSync(join(out, 'build.json'), JSON.stringify({ version, commit, files, runnerCheck }));
