@@ -30,7 +30,8 @@ def sample(stage):
             live += 1
             threads += int(fields[17])
     metrics = {}
-    for key in ("pids.current", "pids.max", "pids.events", "memory.events"):
+    for key in ("pids.current", "pids.max", "pids.events", "memory.current",
+                "memory.max", "memory.peak", "memory.events"):
         metrics[key] = read("/sys/fs/cgroup/" + key).replace("\n", ",")
     print("SDH_PROC", stage, "pid1", read("/proc/1/comm"), "live", live,
           "threads", threads, "Z", sum(zombies.values()), "name/ppid",
@@ -74,10 +75,6 @@ if __name__ == "__main__":
     if os.environ.get("TAURI_SIGNING_PRIVATE_KEY"):
         raise SystemExit("Diagnostic must be unsigned")
     sample("start")
-    if os.environ.get("SDH_EXPECT_INIT") and read("/proc/1/comm") not in ("docker-init", "tini"):
-        print("SDH_PROC no container init detected; using tini subreaper", flush=True)
-        os.environ.pop("SDH_EXPECT_INIT")
-        os.execlp("tini", "tini", "-s", "--", "python3", __file__)
     git_probe()
     run("tests", ["setpriv", "--bounding-set=-dac_override,-dac_read_search", "cargo",
                   "test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "--lib",

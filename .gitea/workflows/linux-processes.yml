@@ -31,15 +31,11 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - run: bash scripts/setup-linux-ci.sh diagnostics
       - run: python3 scripts/ci-processes.py
-  with-init:
+  with-tini:
     needs: baseline
     if: always()
     runs-on: ubuntu-latest
-    container:
-      image: public.ecr.aws/docker/library/ubuntu:22.04
-      options: --init
-    env:
-      SDH_EXPECT_INIT: "1"
+    container: public.ecr.aws/docker/library/ubuntu:22.04
     steps:
       - name: Prepare Ubuntu and fetch the exact diagnostic revision
         shell: bash
@@ -60,4 +56,4 @@ jobs:
           git checkout --quiet --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - run: bash scripts/setup-linux-ci.sh diagnostics
-      - run: python3 scripts/ci-processes.py
+      - run: tini -s -- python3 scripts/ci-processes.py

@@ -23,10 +23,10 @@ case "${1:-}" in
     apt-get -o APT::Sandbox::User=root install -y --no-install-recommends build-essential file wget pkg-config \
       libssl-dev libxdo-dev libwebkit2gtk-4.1-dev libappindicator3-dev \
       librsvg2-dev patchelf libdbus-1-dev libfuse2 libglib2.0-bin \
-      util-linux libcurl4-openssl-dev libexpat1-dev zlib1g-dev \
+      util-linux tini libcurl4-openssl-dev libexpat1-dev zlib1g-dev \
       xdg-utils desktop-file-utils libgtk-3-bin
     # Tauri copies these by absolute path when creating the AppImage.
-    for tool in /usr/bin/xdg-open /usr/bin/xdg-mime; do
+    for tool in /usr/bin/xdg-open /usr/bin/xdg-mime /usr/bin/tini; do
       [[ -x "$tool" ]] || { echo "Missing $tool" >&2; exit 1; }
     done
     # Shared Sync needs both NUL-delimited worktrees and attributes from a pinned tree.
