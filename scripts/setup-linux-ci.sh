@@ -1,18 +1,23 @@
 #!/bin/bash
 # Only install into the disposable job container, never on the runner host.
 set -euo pipefail
-[[ "$(uname -m)" == x86_64 && -f /.dockerenv && "$EUID" == 0 && -n "${GITHUB_PATH:-}" ]] || {
-  echo "Expected the x86_64 Linux CI container" >&2
-  exit 1
-}
+# Gitea's job container need not expose Docker's optional /.dockerenv marker.
+[[ "${GITHUB_ACTIONS:-}" == true ]] || { echo "Expected an Actions job" >&2; exit 1; }
+[[ "$(uname -m)" == x86_64 ]] || { echo "Expected x86_64" >&2; exit 1; }
+[[ "$EUID" == 0 ]] || { echo "Expected root in the job container" >&2; exit 1; }
+: "${GITHUB_PATH:?Missing Actions path file}"
+. /etc/os-release
+echo "Build environment: $ID $VERSION_ID, $(uname -m), node $(node --version)"
 export DEBIAN_FRONTEND=noninteractive
 case "${1:-}" in
   build)
+    [[ "$ID:$VERSION_ID" == ubuntu:22.04 ]] || { echo "Expected Ubuntu 22.04" >&2; exit 1; }
     apt-get -o APT::Sandbox::User=root install -y --no-install-recommends build-essential file wget pkg-config \
       libssl-dev libxdo-dev libwebkit2gtk-4.1-dev libappindicator3-dev \
       librsvg2-dev patchelf libdbus-1-dev libfuse2 libglib2.0-bin
     ;;
   assemble)
+    [[ "$ID:$VERSION_CODENAME" == debian:bookworm ]] || { echo "Expected Debian bookworm" >&2; exit 1; }
     if ! command -v python3 >/dev/null; then
       apt-get -o APT::Sandbox::User=root update -qq
       apt-get -o APT::Sandbox::User=root install -y --no-install-recommends python3
