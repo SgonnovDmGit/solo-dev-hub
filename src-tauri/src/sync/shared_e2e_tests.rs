@@ -364,30 +364,48 @@ fn pending_helper_publishes_from_a_detached_checkout_without_touching_it() {
         .set_shared_status_with_detail(fx.helper_repo, Some("pending_approval"), None)
         .unwrap();
     let writer = fixture_writer_version_guard(env!("CARGO_PKG_VERSION"));
-    let refused = w.sync_helper();
+    // Discovery on an unrelated project must not turn a stale status into consent.
+    w.sync_helper();
+    assert!(ss::read_shared_import(&fx.helper_db, fx.helper_repo)
+        .pending_join
+        .is_none());
+    assert!(fx.remote_file("dev", request).is_none());
+
+    let refused = crate::sync::project_sync::probe_shared_repos_scope(
+        &fx.helper_db,
+        Some(w.helper_home.path().to_path_buf()),
+        Some(fx.helper_repo),
+    )
+    .unwrap();
     assert!(fx.remote_file("dev", request).is_none());
     assert_ne!(
         fx.helper_status().as_deref(),
         Some("pending_approval"),
         "{refused:?}"
     );
-    assert!(refused
-        .errors
-        .iter()
-        .any(|issue| issue.target.as_deref() == Some(".sdh/requests")));
+    assert!(
+        refused
+            .errors
+            .iter()
+            .any(|issue| issue.target.as_deref() == Some(".sdh/requests")),
+        "{refused:?}"
+    );
+    assert_eq!(g(&fx.helper_dir, &["rev-parse", "HEAD"]), head);
+    assert!(g(&fx.helper_dir, &["branch", "--show-current"]).is_empty());
 
     fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
-    let result = w.sync_helper();
+    maintain_chronology(&fx.helper_db, &gb(), fx.helper_repo);
     let published = fx.remote_file("dev", request);
     assert_eq!(
         published.is_some(),
         fx.helper_status().as_deref() == Some("pending_approval"),
-        "the sender must not report a sent request before publication: {result:?}"
+        "the sender must not report a sent request before publication"
     );
     let request: ss::JoinRequest =
         serde_json::from_str(&published.expect("published request")).unwrap();
     assert_eq!(request.branch, "helper-dev");
     assert_eq!(g(&fx.helper_dir, &["rev-parse", "HEAD"]), head);
+    assert!(g(&fx.helper_dir, &["branch", "--show-current"]).is_empty());
     assert_eq!(fx.remote_rev("helper-dev"), None);
     drop(writer);
 
