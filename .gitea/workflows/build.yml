@@ -46,7 +46,17 @@ jobs:
       - run: npm run check
       - run: npm test
       - run: node --test scripts/release-tests.mjs
-      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- --include-ignored --skip db::migrations::tests::export_fresh_schema_db
+      - name: Rust tests with filesystem permissions enforced
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Container root otherwise reads even mode-000 directories in clone tests.
+          restricted=(setpriv --bounding-set=-dac_override,-dac_read_search)
+          probe=$(mktemp -d)
+          chmod 000 "$probe"
+          "${restricted[@]}" test ! -r "$probe"
+          rmdir "$probe"
+          "${restricted[@]}" cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- --include-ignored --skip db::migrations::tests::export_fresh_schema_db
       - run: node scripts/build-bundles.mjs linux
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ github.ref != 'refs/heads/ci/runner-check' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}

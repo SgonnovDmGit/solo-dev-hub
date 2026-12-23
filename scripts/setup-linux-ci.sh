@@ -14,7 +14,18 @@ case "${1:-}" in
     [[ "$ID:$VERSION_ID" == ubuntu:22.04 ]] || { echo "Expected Ubuntu 22.04" >&2; exit 1; }
     apt-get -o APT::Sandbox::User=root install -y --no-install-recommends build-essential file wget pkg-config \
       libssl-dev libxdo-dev libwebkit2gtk-4.1-dev libappindicator3-dev \
-      librsvg2-dev patchelf libdbus-1-dev libfuse2 libglib2.0-bin
+      librsvg2-dev patchelf libdbus-1-dev libfuse2 libglib2.0-bin \
+      util-linux libcurl4-openssl-dev libexpat1-dev zlib1g-dev
+    # Keep the Jammy ABI for Tauri, but its stock Git predates NUL-delimited worktrees.
+    if ! git worktree list --porcelain -z >/dev/null 2>&1; then
+      curl -fsSL --retry 3 https://www.kernel.org/pub/software/scm/git/git-2.56.1.tar.xz -o /tmp/git.tar.xz
+      echo 'f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f  /tmp/git.tar.xz' | sha256sum -c -
+      tar -xJf /tmp/git.tar.xz -C /tmp
+      make -s -C /tmp/git-2.56.1 -j4 prefix=/usr/local NO_RUST=1 NO_TCLTK=1 NO_GETTEXT=1 NO_PERL=1 install
+      hash -r
+    fi
+    git --version
+    git worktree list --porcelain -z >/dev/null
     ;;
   assemble)
     [[ "$ID:$VERSION_CODENAME" == debian:bookworm ]] || { echo "Expected Debian bookworm" >&2; exit 1; }
