@@ -13,10 +13,10 @@ work="$HOME/.sdh-gitea-runner"
 agent="$HOME/Library/LaunchAgents/$label.plist"
 domain="gui/$UID"
 case "${1:-}" in
-  --prepare|--install|'') ;;
-  *) echo "Usage: bash $0 [--prepare|--install]" >&2; exit 1 ;;
+  --prepare-git|--prepare|--install|'') ;;
+  *) echo "Usage: bash $0 [--prepare-git|--prepare|--install]" >&2; exit 1 ;;
 esac
-if [[ -e "$agent" && "${1:-}" != --prepare ]]; then
+if [[ -e "$agent" && "${1:-}" != --prepare* ]]; then
   if ! launchctl print "$domain/$label" >/dev/null 2>&1; then
     launchctl bootstrap "$domain" "$agent"
   fi
@@ -41,12 +41,39 @@ download() {
   printf '%s  %s\n' "$3" "$stage/$2" | shasum -a 256 -c -
 }
 
+check_git() {
+  local tree
+  "$1" -C "$stage/test-repo" worktree list --porcelain -z >/dev/null || return 1
+  tree=$("$1" -C "$stage/test-repo" mktree </dev/null) || return 1
+  "$1" -C "$stage/test-repo" check-attr --source="$tree" merge -- docs/todo.md >/dev/null
+}
+
+git init -q "$stage/test-repo"
 if [[ -n "${1:-}" ]]; then
   [[ $(uname -m) == x86_64 ]] || { echo "Automatic install is for Intel Macs only." >&2; exit 1; }
   # Keep the VM user's existing Node, rustup, Cargo settings and shell profiles intact.
   export CARGO_HOME="$work/cargo" RUSTUP_HOME="$work/rustup"
   export PATH="$work/bin:$work/node/bin:$CARGO_HOME/bin:/usr/bin:/bin:/usr/sbin:/sbin"
   mkdir -p "$work/bin" "$work/node"
+  # Xcode 16.1 ships Git 2.39.5, which cannot read attributes from a pinned tree.
+  if ! check_git git 2>/dev/null; then
+    git --version
+    prefix="$work/git-2.56.1"
+    download 'https://www.kernel.org/pub/software/scm/git/git-2.56.1.tar.xz' git.tar.xz \
+      f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f
+    tar -xJf "$stage/git.tar.xz" -C "$stage"
+    make -s -C "$stage/git-2.56.1" -j2 prefix="$prefix" NO_HOMEBREW=1 \
+      NO_RUST=1 NO_TCLTK=1 NO_GETTEXT=1 NO_PERL=1 install
+    check_git "$prefix/bin/git"
+    ln -s "$prefix/bin/git" "$work/bin/git"
+    hash -r
+  fi
+fi
+git --version
+check_git git
+if [[ "${1:-}" == --prepare-git ]]; then exit 0; fi
+
+if [[ -n "${1:-}" ]]; then
   if [[ ! -x "$work/bin/gitea-runner" ]]; then
     download 'https://gitea.com/gitea/runner/releases/download/v6.2.1/gitea-runner-6.2.1-darwin-amd64' gitea-runner \
       a1ee6b69f8aeb05cd17c5189a9a9f013d533e6526d50ce7d59e863b95b8ef007
@@ -68,9 +95,6 @@ if [[ -n "${1:-}" ]]; then
 fi
 
 gitea-runner --version
-git --version
-git init -q "$stage/test-repo"
-git -C "$stage/test-repo" worktree list --porcelain -z >/dev/null
 node --version
 npm --version
 cargo --version

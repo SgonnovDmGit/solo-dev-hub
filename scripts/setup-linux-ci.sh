@@ -21,8 +21,9 @@ case "${1:-}" in
     for tool in /usr/bin/xdg-open /usr/bin/xdg-mime; do
       [[ -x "$tool" ]] || { echo "Missing $tool" >&2; exit 1; }
     done
-    # Keep the Jammy ABI for Tauri, but its stock Git predates NUL-delimited worktrees.
-    if ! git worktree list --porcelain -z >/dev/null 2>&1; then
+    # Shared Sync needs both NUL-delimited worktrees and attributes from a pinned tree.
+    if ! git worktree list --porcelain -z >/dev/null 2>&1 ||
+       ! git check-attr --source=HEAD merge -- docs/todo.md >/dev/null 2>&1; then
       curl -fsSL --retry 3 https://www.kernel.org/pub/software/scm/git/git-2.56.1.tar.xz -o /tmp/git.tar.xz
       echo 'f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f  /tmp/git.tar.xz' | sha256sum -c -
       tar -xJf /tmp/git.tar.xz -C /tmp
@@ -31,6 +32,7 @@ case "${1:-}" in
     fi
     git --version
     git worktree list --porcelain -z >/dev/null
+    git check-attr --source=HEAD merge -- docs/todo.md >/dev/null
     ;;
   assemble)
     [[ "$ID:$VERSION_CODENAME" == debian:bookworm ]] || { echo "Expected Debian bookworm" >&2; exit 1; }
