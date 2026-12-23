@@ -8,11 +8,15 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 case "${1:-}" in
   build)
-    apt-get install -y --no-install-recommends build-essential file wget pkg-config \
+    apt-get -o APT::Sandbox::User=root install -y --no-install-recommends build-essential file wget pkg-config \
       libssl-dev libxdo-dev libwebkit2gtk-4.1-dev libappindicator3-dev \
-      librsvg2-dev patchelf libdbus-1-dev
+      librsvg2-dev patchelf libdbus-1-dev libfuse2 libglib2.0-bin
     ;;
   assemble)
+    if ! command -v python3 >/dev/null; then
+      apt-get -o APT::Sandbox::User=root update -qq
+      apt-get -o APT::Sandbox::User=root install -y --no-install-recommends python3
+    fi
     curl -fsSL --retry 3 https://github.com/cli/cli/releases/download/v2.108.0/gh_2.108.0_linux_amd64.tar.gz -o /tmp/gh.tar.gz
     echo '09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e  /tmp/gh.tar.gz' | sha256sum -c -
     tar -xzf /tmp/gh.tar.gz -C /usr/local --strip-components=1 gh_2.108.0_linux_amd64/bin/gh

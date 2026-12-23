@@ -23,7 +23,7 @@
 | `sdh-windows` | Windows x64, PowerShell, MSVC Build Tools с C++ и Windows SDK, WebView2, Rust `x86_64-pc-windows-msvc`. |
 | `sdh-macos` | macOS с Xcode, Command Line Tools, рабочим `xcrun --sdk macosx --show-sdk-path`, двумя целями Rust. Intel и ARM собираются последовательно. |
 
-В Linux системные пакеты ставятся только в контейнер задания. Скрипт `scripts/setup-linux-ci.sh` проверяет загруженные инструменты по SHA-256. Конфигурация общего раннера не меняется.
+В Linux системные пакеты ставятся только в контейнер задания. Скрипт `scripts/setup-linux-ci.sh` проверяет загруженные инструменты по SHA-256. Общий раннер не может создать `/.cache` при подготовке внешних Actions до первого шага. Поэтому задания Linux используют Git с токеном задания и встроенный ArtifactService v4 Gitea. Для проверки транспорта локально — `python -B scripts/test_gitea_artifacts.py`; на сервере проверить скачивание архивов по номеру запуска.
 
 Для Windows на доверенной машине с Git, Node.js 22+, npm, Rust и MSVC:
 
