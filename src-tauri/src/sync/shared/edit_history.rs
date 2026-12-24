@@ -1903,6 +1903,50 @@ fn historical_values<'a>(
     }
 }
 
+/// A read-only projection needs both halves of the winning decision, even
+/// when neither would change on the owner branch. `None` in the map is a
+/// hold, not absence. Never materialize a historic-only blob as a live file.
+pub(super) struct PublishedFile {
+    pub(super) clock: ClockEntry,
+    pub(super) content: Option<(String, Vec<u8>)>,
+    pub(super) introduction: Option<String>,
+}
+
+type PublishedFiles = BTreeMap<String, Option<PublishedFile>>;
+
+/// Same evidence as `verify_snapshot`, but replay the union of the pinned
+/// histories up front. A published manual edit can precede its clock repair;
+/// requiring an empty repair plan on each tip would discard that edit.
+pub(super) fn published_files(
+    git: &GitBinary,
+    root: &Path,
+    dev: &str,
+    tips: BTreeSet<String>,
+    mut scope: Vec<String>,
+    enrolled: BTreeSet<String>,
+    origin: &ActivationOrigin,
+) -> Result<PublishedFiles, String> {
+    scope.push(crate::sync::edit_clocks::CLOCKS_DIR.into());
+    let mut files = BTreeMap::new();
+    recovery_plan_with_files(
+        git,
+        root,
+        dev,
+        tips,
+        scope,
+        enrolled,
+        true,
+        super::unix_now(),
+        Some(origin),
+        origin.transition.is_some() || origin.independent(),
+        false,
+        false,
+        None,
+        Some(&mut files),
+    )?;
+    Ok(files)
+}
+
 fn recovery_plan(
     git: &GitBinary,
     root: &Path,
@@ -1917,6 +1961,40 @@ fn recovery_plan(
     write_objects: bool,
     compact_output: bool,
     local_writer: Option<&OwnerPrimaries<'_>>,
+) -> Result<HistoryPlan, String> {
+    recovery_plan_with_files(
+        git,
+        root,
+        dev,
+        tips,
+        scope,
+        enrolled,
+        migrate,
+        now,
+        activation,
+        allow_seed_suppression,
+        write_objects,
+        compact_output,
+        local_writer,
+        None,
+    )
+}
+
+fn recovery_plan_with_files(
+    git: &GitBinary,
+    root: &Path,
+    dev: &str,
+    tips: BTreeSet<String>,
+    scope: Vec<String>,
+    enrolled: BTreeSet<String>,
+    migrate: bool,
+    now: i64,
+    activation: Option<&ActivationOrigin>,
+    allow_seed_suppression: bool,
+    write_objects: bool,
+    compact_output: bool,
+    local_writer: Option<&OwnerPrimaries<'_>>,
+    mut files: Option<&mut PublishedFiles>,
 ) -> Result<HistoryPlan, String> {
     // Read-only validation must not evict progress on the published union.
     let cache = replay_cache(
@@ -1936,6 +2014,9 @@ fn recovery_plan(
     };
     let (key, replay) = advance_replay(git, root, &mut state, key, write_objects)?;
     let paths = replay.complete()?;
+    if let Some(files) = &mut files {
+        files.extend(paths.keys().map(|path| (path.clone(), None)));
+    }
     let task_closures = replay.apply_task_closures(git, root)?;
     let resolved = |path: &str| -> Result<&RecoveredPath, String> {
         match task_closures.get(path) {
@@ -2498,6 +2579,46 @@ fn recovery_plan(
                     tips[0]
                 ));
             }
+        }
+        if let Some(files) = &mut files {
+            let winner = union.get(FILE_KEY).ok_or("missing file clock")?;
+            for tree in &trees {
+                if let Some(ledger) = read_pair(tree, path, compact)? {
+                    if ledger.get(FILE_KEY).is_some_and(|entry| {
+                        !winner.same_decision(entry) && pick_winner(winner, entry) != winner
+                    }) {
+                        return Err(format!("{path}: unproven newer published clock"));
+                    }
+                }
+            }
+            let introduction = evidence
+                .winners
+                .get(FILE_KEY)
+                .filter(|event| event.entry == *winner)
+                .map(|event| event.commit.clone());
+            let content = match paired {
+                Some(bytes) => {
+                    let mut live = None;
+                    for oid in oids.iter().flatten() {
+                        if load(oid)?.as_ref() == bytes {
+                            live = Some((*oid).to_owned());
+                            break;
+                        }
+                    }
+                    Some((live.ok_or("winning blob is not published")?, bytes))
+                }
+                None if winner.del && winner.h.is_empty() && introduction.is_some() => None,
+                None => return Err(format!("{path}: missing deletion evidence")),
+            };
+            files.insert(
+                path.to_owned(),
+                Some(PublishedFile {
+                    clock: winner.clone(),
+                    content,
+                    introduction,
+                }),
+            );
+            return Ok(changes);
         }
         if compact_output && write_objects {
             for old in ledger_locations(path).filter(|old| old != &clock) {

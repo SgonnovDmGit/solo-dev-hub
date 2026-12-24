@@ -4,6 +4,7 @@
 
 use super::edit_clocks::{read_worktree_file, value_hash, ClockEntry, MAX_BYTES};
 use super::requirements::{local_legacy_dirs, ReqName};
+use super::shared::inoutbox::Snapshot;
 use super::{inbox_dir, outbox_dir, shared, PeerChannelOutcome};
 use crate::{
     db::AppDb,
@@ -12,11 +13,31 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
 const PREFIX: &str = "req-close/v1/";
+
+/// A REQ marker needs a direct sender commit, not SDH's worktree commit.
+/// Never apply the rule to the similarly named PACT marker.
+pub(super) fn is_req_marker(rel: &str) -> bool {
+    let Some((dir, name)) = rel.rsplit_once('/') else {
+        return false;
+    };
+    ReqName::from_marker(name).is_some()
+        && (dir == "docs/backend-requirements"
+            || [
+                "docs/InOutBox/outbox/",
+                "docs/InOutBox/inbox/",
+                "docs/client-requirements/",
+                "docs/microservice-requirements/",
+                "docs/server-requirements/",
+            ]
+            .iter()
+            .any(|prefix| dir.strip_prefix(prefix).is_some_and(safe_component)))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Endpoint {
@@ -122,11 +143,174 @@ pub enum ConfirmOutcome {
 }
 
 pub(crate) fn is_shared(db: Option<&AppDb>, repo: &Repository) -> bool {
-    db.is_some_and(|db| shared::is_shared_repo(db, repo.id))
-        || repo
-            .local_path
-            .as_deref()
-            .is_some_and(|p| Path::new(p).join(".sdh/project.json").exists())
+    db.is_some_and(|db| {
+        db.get_shared_state(repo.id)
+            .map(|s| shared::is_shared_state(&s))
+            .unwrap_or(true)
+            || super::shared_structure::read_shared_import_strict(db, repo.id)
+                .map(|s| s.pinned_dev_branch.is_some())
+                .unwrap_or(true)
+    }) || repo
+        .local_path
+        .as_deref()
+        .is_some_and(|p| Path::new(p).join(".sdh/project.json").exists())
+}
+
+/// Persist observations, never document bytes. One slot per route/path (not
+/// per revision): A -> B -> A must not recover an old positive observation.
+#[derive(Serialize, Deserialize)]
+struct ReplyObservation {
+    binding: String,
+    revision: String,
+    body: Option<String>,
+    answer: Option<String>,
+    proven: bool,
+}
+
+pub(crate) fn reply_revision(clock: &ClockEntry) -> String {
+    serde_json::to_string(clock).expect("serializable file clock")
+}
+
+fn reply_key(sender: &Repository, recipient: &Repository, rel: &str) -> String {
+    format!(
+        "inoutbox_reply/v1/{}/{}/{}",
+        sender.id,
+        recipient.id,
+        value_hash(rel.as_bytes())
+    )
+}
+
+fn reply_binding(
+    db: &AppDb,
+    sender: &Repository,
+    recipient: &Repository,
+) -> Result<String, String> {
+    let mut bindings = Vec::new();
+    for repo in [sender, recipient] {
+        let fresh = db.get_repository(repo.id).map_err(|e| e.to_string())?;
+        let identity = |r: &Repository| {
+            serde_json::json!([
+                r.id,
+                r.github_id,
+                r.github_name,
+                r.added_at,
+                r.local_path,
+                r.project_id,
+                r.role,
+                r.canonical_folder_name(),
+            ])
+        };
+        if identity(repo) != identity(&fresh) {
+            return Err(shared::chronology_wait("REQ endpoint changed"));
+        }
+        let import = super::shared_structure::read_shared_import_strict(db, repo.id)?;
+        bindings.push((identity(repo), import.pinned_dev_branch));
+    }
+    Ok(value_hash(
+        &serde_json::to_vec(&bindings).map_err(|e| e.to_string())?,
+    ))
+}
+
+fn reply_observation(db: &AppDb, key: &str) -> Result<Option<ReplyObservation>, String> {
+    db.get_setting(key)
+        .map_err(|e| e.to_string())?
+        .map(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
+        .transpose()
+}
+
+/// Call with `delivering` before replacing the body, and again without it
+/// after verifying delivery. A failed delivery or metadata write cannot
+/// preserve a previous positive proof. The caller holds the route guards.
+pub(crate) fn observe_reply(
+    db: &AppDb,
+    sender: &Repository,
+    recipient: &Repository,
+    rel: &str,
+    revision: &str,
+    answer: Option<&[u8]>,
+    delivering: bool,
+) -> Result<bool, String> {
+    reply_state(
+        db,
+        sender,
+        recipient,
+        rel,
+        revision,
+        answer,
+        Some(delivering),
+    )
+}
+
+/// Status and confirmation checks may consult the transition, but must
+/// never advance its baseline. Only delivery records observations.
+pub(crate) fn check_reply(
+    db: &AppDb,
+    sender: &Repository,
+    recipient: &Repository,
+    rel: &str,
+    revision: &str,
+    answer: Option<&[u8]>,
+) -> Result<bool, String> {
+    reply_state(db, sender, recipient, rel, revision, answer, None)
+}
+
+fn reply_state(
+    db: &AppDb,
+    sender: &Repository,
+    recipient: &Repository,
+    rel: &str,
+    revision: &str,
+    answer: Option<&[u8]>,
+    delivering: Option<bool>,
+) -> Result<bool, String> {
+    let lane = Lane::new(Some(db), sender, recipient, false).ok_or("invalid REQ route")?;
+    let name = ReqName::parse(rel.rsplit('/').next().unwrap_or_default())
+        .ok_or("invalid REQ observation")?;
+    let paths = lane.recipient.paths(&name);
+    if !lane.sender.shared || lane.recipient.shared || rel != paths[0] || revision.is_empty() {
+        return Err("unexpected REQ observation route".into());
+    }
+    let key = reply_key(sender, recipient, rel);
+    let binding = reply_binding(db, sender, recipient)?;
+    let prior = reply_observation(db, &key)?;
+    let body = lane.recipient.read(rel)?.map(|b| value_hash(&b));
+    let current = lane.recipient.read(&paths[1])?;
+    if current.as_deref() != answer {
+        return Err(shared::chronology_wait(
+            "REQ answer changed during delivery",
+        ));
+    }
+    let answer = answer.map(value_hash);
+    let expected = serde_json::from_str::<ClockEntry>(revision).ok();
+    let matches = body.is_some()
+        && expected
+            .as_ref()
+            .is_none_or(|e| !e.del && Some(&e.h) == body.as_ref());
+    let proven = delivering != Some(true)
+        && matches
+        && answer.is_some()
+        && prior.is_some_and(|prior| {
+            prior.binding == binding
+                && prior.revision == revision
+                && prior.body == body
+                && (prior.proven || prior.answer != answer)
+        });
+    if delivering.is_none() {
+        return Ok(proven);
+    }
+    let observation = ReplyObservation {
+        binding,
+        revision: revision.to_owned(),
+        body: if matches { body } else { None },
+        answer,
+        proven,
+    };
+    db.set_setting(
+        &key,
+        &serde_json::to_string(&observation).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(proven)
 }
 
 struct Side<'a> {
@@ -134,6 +318,7 @@ struct Side<'a> {
     root: &'a Path,
     dirs: Vec<PathBuf>,
     shared: bool,
+    view: Option<&'a Snapshot>,
 }
 
 struct Lane<'a> {
@@ -175,12 +360,14 @@ impl<'a> Lane<'a> {
                 root: src,
                 dirs: sender_dirs,
                 shared: is_shared(db, sender),
+                view: None,
             },
             recipient: Side {
                 repo: recipient,
                 root: dst,
                 dirs: recipient_dirs,
                 shared: is_shared(db, recipient),
+                view: None,
             },
             legacy,
         })
@@ -213,6 +400,22 @@ fn safe_component(n: &str) -> bool {
 }
 
 impl Side<'_> {
+    fn published(&self, db: &AppDb) -> Result<Cow<'_, Snapshot>, String> {
+        if let Some(view) = self.view {
+            return Ok(Cow::Borrowed(view));
+        }
+        let git = git_ops::cached_git().ok_or("Git unavailable for REQ closure")?;
+        shared::inoutbox::snapshot(db, &git, self.repo, self.root).map(Cow::Owned)
+    }
+
+    fn staged(&self, paths: &[String]) -> Result<bool, String> {
+        if !self.shared && !git_ops::is_git_repo(self.root) {
+            return Ok(false);
+        }
+        let git = git_ops::cached_git().ok_or("cannot verify REQ index: Git unavailable")?;
+        Ok(!staged_artifacts(&git, self.root, paths)?.is_empty())
+    }
+
     fn paths(&self, name: &ReqName) -> Vec<String> {
         self.dirs
             .iter()
@@ -237,9 +440,26 @@ impl Side<'_> {
         db: &AppDb,
         paths: &[String],
     ) -> Result<Option<shared::ReqClosureSnapshot>, String> {
-        self.shared
+        let checked = self
+            .shared
             .then(|| shared::req_closure_snapshot(db, self.repo, self.root, paths))
-            .transpose()
+            .transpose()?;
+        if let (Some(s), Some(view)) = (&checked, self.view) {
+            self.check_view(db, s, view)?;
+        }
+        Ok(checked)
+    }
+
+    fn check_view(
+        &self,
+        db: &AppDb,
+        s: &shared::ReqClosureSnapshot,
+        view: &Snapshot,
+    ) -> Result<(), String> {
+        if s.tips != view.tips {
+            return Err(shared::chronology_wait("REQ publication changed"));
+        }
+        view.recheck(db, &s.git, self.repo, self.root)
     }
 }
 
@@ -275,6 +495,9 @@ fn check_binding(db: &AppDb, lane: &Lane<'_>) -> Result<(), String> {
         // If two enrolled counterparts really address that label on this
         // host, there is no way to attribute its marker to either endpoint.
         let label = peer.canonical_folder_name();
+        if !shared::inoutbox::allows_address(db, host, &label) {
+            return Err(shared::chronology_wait("ambiguous local REQ address"));
+        }
         let peer_ids = db.peers_of_repo(host.id).map_err(|e| e.to_string())?;
         for other in repos.iter().filter(|r| {
             r.id != host.id
@@ -330,7 +553,6 @@ pub(super) fn staged(
         "--name-only",
         "--no-renames",
         "-z",
-        "HEAD",
         "--",
     ];
     args.extend(paths.iter().map(String::as_str));
@@ -350,7 +572,7 @@ fn checked_file(
     snapshot.file_clock(&snapshot.head, rel)
 }
 
-fn staged_artifacts(
+pub(super) fn staged_artifacts(
     git: &git_ops::GitBinary,
     root: &Path,
     paths: &[String],
@@ -372,17 +594,65 @@ fn staged_artifacts(
         .collect())
 }
 
+/// Reading a receipt or checking a deletion must never *create* a new
+/// answer binding. A new observation belongs to normal delivery only.
+fn confirmed_reply(
+    db: &AppDb,
+    lane: &Lane<'_>,
+    name: &ReqName,
+    body_clock: &ClockEntry,
+) -> Result<Option<String>, String> {
+    let paths = lane.recipient.paths(name);
+    let Some(answer) = lane.recipient.read(&paths[1])? else {
+        return Ok(None);
+    };
+    let proven = check_reply(
+        db,
+        lane.sender.repo,
+        lane.recipient.repo,
+        &paths[0],
+        &reply_revision(body_clock),
+        Some(&answer),
+    )?;
+    Ok(proven.then(|| value_hash(&answer)))
+}
+
+fn restrict_replies(copies: &mut Vec<CopyFence>, reply: &str, allowed: Option<&String>) {
+    copies.retain(|c| {
+        !c.rel.ends_with(".response.md")
+            || (c.rel == reply
+                && c.hashes.len() == 1
+                && allowed.is_some_and(|h| c.hashes.contains(h)))
+    });
+}
+
+fn published_pair(
+    held: &BTreeSet<String>,
+    clocks: &BTreeMap<String, ClockEntry>,
+    body: &str,
+    reply: &str,
+    body_clock: &ClockEntry,
+    reply_clock: &ClockEntry,
+) -> bool {
+    !held.contains(body)
+        && !held.contains(reply)
+        && clocks.get(body) == Some(body_clock)
+        && clocks.get(reply) == Some(reply_clock)
+}
+
 fn capture(
     side: &Side<'_>,
     paths: &[String],
     snapshot: Option<&shared::ReqClosureSnapshot>,
+    published: Option<&Snapshot>,
     body_hash: &str,
     t: i64,
 ) -> Result<Vec<CopyFence>, String> {
-    let staged = snapshot
-        .map(|s| staged_artifacts(&s.git, side.root, paths))
-        .transpose()?
-        .unwrap_or_default();
+    if side.staged(paths)? {
+        return Err(shared::chronology_wait(
+            "staged REQ artifact; closure deferred",
+        ));
+    }
     let now = chrono::Utc::now().timestamp();
     let mut copies = Vec::new();
     for rel in paths {
@@ -391,10 +661,18 @@ fn capture(
         let mut branches_with_copies = BTreeSet::new();
         let body = body_for_copy(rel).ok_or("invalid REQ copy path")?;
         if let Some(s) = snapshot {
-            let mut conflicting_copy = false;
-            for (branch, tip) in std::iter::once((None, &s.head))
-                .chain(s.tips.iter().map(|(branch, tip)| (Some(branch), tip)))
+            if rel.ends_with(".response.md")
+                && !published.is_some_and(|v| {
+                    s.tips == v.tips
+                        && ((v.files.contains_key(rel) && v.files.contains_key(&body))
+                            || (v.legacy_clocks.contains_key(rel)
+                                && v.legacy_clocks.contains_key(&body)))
+                })
             {
+                continue;
+            }
+            let mut conflicting_copy = false;
+            for (branch, tip) in &s.tips {
                 let body_clock = s.file_clock(tip, &body)?;
                 let artifact = if &body == rel {
                     body_clock.clone()
@@ -410,7 +688,24 @@ fn capture(
                     conflicting_copy = true;
                     break;
                 };
-                if e.t == t || e.is_quarantined(now) {
+                if e.t == t
+                    || e.is_quarantined(now)
+                    || (rel.ends_with(".response.md")
+                        && !published.is_some_and(|v| {
+                            published_pair(&v.held, &v.clocks, &body, rel, &bound_body, &e)
+                                || published_pair(
+                                    &v.held,
+                                    &v.legacy_clocks,
+                                    &body,
+                                    rel,
+                                    &bound_body,
+                                    &e,
+                                )
+                        }))
+                    || body_bindings
+                        .iter()
+                        .any(|(a, b)| a != &e || b != &bound_body)
+                {
                     conflicting_copy = true;
                     break;
                 }
@@ -419,9 +714,7 @@ fn capture(
                 if !body_bindings.contains(&binding) {
                     body_bindings.push(binding);
                 }
-                if let Some(branch) = branch {
-                    branches_with_copies.insert(branch.clone());
-                }
+                branches_with_copies.insert(branch.clone());
             }
             if conflicting_copy {
                 // A FILE_KEY tombstone is path-wide under shared LWW. If it
@@ -430,24 +723,17 @@ fn capture(
                 continue;
             }
         }
-        if let Some(bytes) = side.read(rel)? {
-            let hash = value_hash(&bytes);
-            // A disk-only file at a shared endpoint is not proof, but it can
-            // be a replica of one of the captured committed values.
-            if snapshot.is_none()
-                && side
+        if snapshot.is_none() {
+            if let Some(bytes) = side.read(rel)? {
+                if side
                     .read(&body)?
                     .is_some_and(|b| value_hash(&b) == body_hash)
-            {
-                hashes.insert(hash);
+                {
+                    hashes.insert(value_hash(&bytes));
+                }
             }
         }
         if !hashes.is_empty() {
-            if staged.contains(rel) || staged.contains(&body) {
-                return Err(format!(
-                    "{rel}: staged REQ artifact or body; closure deferred"
-                ));
-            }
             copies.push(CopyFence {
                 rel: rel.clone(),
                 hashes,
@@ -485,6 +771,7 @@ fn prepare_confirmation(
     lane: &Lane<'_>,
     name: &ReqName,
     explicit: bool,
+    published: Option<&Snapshot>,
 ) -> Result<Option<PreparedConfirmation>, String> {
     let source_paths = lane.sender.paths(name);
     let source = lane.sender.snapshot(db, &source_paths)?;
@@ -496,10 +783,90 @@ fn prepare_confirmation(
     if explicit && !sender_confirmation_allowed(&lane.sender, source.as_ref(), db) {
         return Err("confirm this REQ from the sender's writer checkout".into());
     }
+    let fallback = if source.is_some() && published.is_none() {
+        Some(lane.sender.published(db)?)
+    } else {
+        None
+    };
+    let published = published.or(fallback.as_deref());
+    if let (Some(s), Some(view)) = (&source, published) {
+        lane.sender.check_view(db, s, view)?;
+    }
+    let mut sender_revision = None;
     for group in source_paths.chunks_exact(3) {
         let [body, _, marker] = group else {
             unreachable!()
         };
+        if let Some(s) = &source {
+            let unified = body == &source_paths[0];
+            let Some(clock) = s.winner(body)? else {
+                continue;
+            };
+            if unified && published.is_some_and(|v| v.clocks.get(body) != Some(&clock)) {
+                return Err(shared::chronology_wait(format!(
+                    "{body}: sender revision changed"
+                )));
+            }
+            let (t, evidence) = if explicit {
+                if checked_file(s, body)?.as_ref() != Some(&clock)
+                    || lane.sender.read(body)?.as_deref().map(value_hash).as_ref() != Some(&clock.h)
+                    || !staged_artifacts(&s.git, lane.sender.root, group)?.is_empty()
+                {
+                    return Err(shared::chronology_wait(format!(
+                        "{body}: awaiting current writer"
+                    )));
+                }
+                (
+                    now,
+                    Authority::SenderConfirmation {
+                        path: body.clone(),
+                        body_sha256: clock.h.clone(),
+                    },
+                )
+            } else {
+                let Some(intent) = s.winner(marker)? else {
+                    continue;
+                };
+                if unified
+                    && !published.is_some_and(|v| {
+                        v.clocks.get(marker) == Some(&intent) && v.files.contains_key(marker)
+                    })
+                {
+                    continue;
+                }
+                let mut proof = None;
+                for tip in s.tips.values().collect::<BTreeSet<_>>() {
+                    if s.file_clock(tip, body)?.as_ref() == Some(&clock)
+                        && s.file_clock(tip, marker)?.as_ref() == Some(&intent)
+                    {
+                        proof = shared::authored_req_marker(
+                            &s.git,
+                            lane.sender.root,
+                            tip,
+                            body,
+                            marker,
+                        )?;
+                        if proof.is_some() {
+                            break;
+                        }
+                    }
+                }
+                let Some((t, commit)) = proof else { continue };
+                (
+                    t,
+                    Authority::SenderMarker {
+                        path: marker.clone(),
+                        commit,
+                        body_sha256: clock.h.clone(),
+                    },
+                )
+            };
+            source_clock = Some(clock.t);
+            sender_revision = Some(clock);
+            time = Some(t);
+            authority = Some(evidence);
+            break; // a legacy residue cannot override a unified decision
+        }
         let Some(body_bytes) = lane.sender.read(body)? else {
             continue;
         };
@@ -542,30 +909,7 @@ fn prepare_confirmation(
                 let proof =
                     shared::authored_req_marker(&git, lane.sender.root, &head, body, marker)?;
                 if let Some((t, commit)) = proof {
-                    let mut trusted =
-                        sender_confirmation_allowed(&lane.sender, source.as_ref(), db);
-                    if !trusted {
-                        // A second checkout cannot assert authorship merely
-                        // by being on a branch with the right name. Accept a
-                        // delivered proof only on an enrolled sender lineage.
-                        if let Some(s) = &source {
-                            for tip in s.tips.values().collect::<BTreeSet<_>>() {
-                                if shared::authored_req_marker(
-                                    &git,
-                                    lane.sender.root,
-                                    tip,
-                                    body,
-                                    marker,
-                                )?
-                                .is_some_and(|(_, pinned)| pinned == commit)
-                                {
-                                    trusted = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    trusted.then_some((
+                    sender_confirmation_allowed(&lane.sender, None, db).then_some((
                         t,
                         Authority::SenderMarker {
                             path: marker.clone(),
@@ -591,17 +935,6 @@ fn prepare_confirmation(
                 name.as_str()
             ));
         }
-        if let Some(s) = &source {
-            if let Some(clock) =
-                checked_file(s, body)?.filter(|e| !e.del && e.h == hash && !e.is_quarantined(now))
-            {
-                source_clock = Some(source_clock.map_or(clock.t, |prior: i64| prior.max(clock.t)));
-            } else {
-                return Err(shared::chronology_wait(format!(
-                    "{body}: awaiting committed sender body revision"
-                )));
-            }
-        }
         revision = Some(hash);
         if time.is_none_or(|prior| t >= prior) {
             time = Some(t);
@@ -620,18 +953,80 @@ fn prepare_confirmation(
     if t > now.saturating_add(super::edit_clocks::MAX_FUTURE_SKEW_SECS) {
         return Err("REQ close intent is dated too far in the future".into());
     }
-    let sender = capture(
+    let mut sender = capture(
         &lane.sender,
         &source_paths,
         source.as_ref(),
+        published,
         authority.body_hash(),
         t,
     )?;
+    if let Some(clock) = sender_revision {
+        let rel = match &authority {
+            Authority::SenderConfirmation { path, .. } => path.clone(),
+            Authority::SenderMarker { path, .. } => {
+                body_for_copy(path).ok_or("invalid REQ marker")?
+            }
+        };
+        if !sender
+            .iter()
+            .any(|c| c.rel == rel && c.binds(Some(&clock), Some(&clock)))
+        {
+            return Err(shared::chronology_wait(format!("{rel}: disputed REQ body")));
+        }
+        if !lane.recipient.shared {
+            let answer = confirmed_reply(db, lane, name, &clock)?;
+            if explicit && answer.is_none() {
+                return Err(shared::chronology_wait("no bound reply to confirm"));
+            }
+            restrict_replies(&mut sender, &source_paths[1], answer.as_ref());
+        }
+    }
     Ok(Some(PreparedConfirmation {
         t,
         authority,
         sender,
     }))
+}
+
+fn introduced_reply(
+    git: &git_ops::GitBinary,
+    root: &Path,
+    commit: &str,
+    reply: &str,
+) -> Result<Option<String>, String> {
+    // The last change must itself be an addition in the marker commit.
+    // Filtering history by A first would skip intervening revisions.
+    let change = git_sync::run_ok(
+        git,
+        root,
+        &[
+            "--literal-pathspecs",
+            "log",
+            "-1",
+            "--format=%H",
+            "--name-status",
+            "--no-renames",
+            "-z",
+            "HEAD",
+            "--",
+            reply,
+        ],
+    )?;
+    let mut fields = change.stdout.split(|b| *b == 0);
+    if fields.next() != Some(commit.as_bytes())
+        || !fields
+            .next()
+            .is_some_and(|status| status.trim_ascii() == b"A")
+        || fields.next() != Some(reply.as_bytes())
+    {
+        return Ok(None);
+    }
+    Ok(
+        git_sync::show_file_capped(git, root, commit, reply, MAX_BYTES as u64)?
+            .as_deref()
+            .map(value_hash),
+    )
 }
 
 fn complete_confirmation(
@@ -640,20 +1035,178 @@ fn complete_confirmation(
     target_paths: &[String],
     prepared: &PreparedConfirmation,
 ) -> Result<Receipt, String> {
+    let name = ReqName::parse(target_paths[0].rsplit('/').next().unwrap_or_default())
+        .ok_or("invalid REQ receipt path")?;
+    let source_paths = lane.sender.paths(&name);
+    if lane.sender.staged(&source_paths)? {
+        return Err(shared::chronology_wait("sender REQ staged before capture"));
+    }
     let target = lane.recipient.snapshot(db, target_paths)?;
-    let recipient = capture(
+    let published = target
+        .as_ref()
+        .map(|s| {
+            let view = lane.recipient.published(db)?;
+            lane.recipient.check_view(db, s, &view)?;
+            Ok::<_, String>(view)
+        })
+        .transpose()?;
+    let mut recipient = capture(
         &lane.recipient,
         target_paths,
         target.as_ref(),
+        published.as_deref(),
         prepared.authority.body_hash(),
         prepared.t,
     )?;
+    let mut sender = prepared.sender.clone();
+    let answer = if let Some(view) = published.as_deref() {
+        // The inbox is the authority for a reply. Neither an outbox replica
+        // nor a same-name file next to a reverted body establishes causality.
+        let sender_clock = fenced_body(&sender, &source_paths[0]);
+        let body_clock = view.clocks.get(&target_paths[0]);
+        let reply_clock = view.clocks.get(&target_paths[1]);
+        let verified = view.files.get(&target_paths[0]).is_some_and(|body| {
+            value_hash(body) == prepared.authority.body_hash()
+                && (!lane.sender.shared || sender_clock.is_some())
+                && recipient
+                    .iter()
+                    .any(|copy| copy.rel == target_paths[1] && copy.binds(reply_clock, body_clock))
+                && super::reply_proof::verified(
+                    db,
+                    lane.sender.repo,
+                    lane.recipient.repo,
+                    name.as_str(),
+                    body,
+                    sender_clock,
+                    body_clock,
+                    reply_clock,
+                    false,
+                )
+        });
+        reply_clock.filter(|_| verified).map(|e| e.h.clone())
+    } else {
+        fenced_reply(db, lane, &name, &sender)?
+    };
+    // A local sender may have committed an exact triple before this install
+    // observed the first exchange. Only the response introduced with the
+    // marker can authorize cleanup of that sender's historical duplicates.
+    let mut marker_answer = None;
+    if !lane.sender.shared {
+        if let Authority::SenderMarker { commit, path, .. } = &prepared.authority {
+            let git = git_ops::cached_git().ok_or("Git unavailable")?;
+            let reply = path
+                .strip_suffix(".impl.md")
+                .ok_or("invalid REQ marker")?
+                .to_owned()
+                + ".response.md";
+            marker_answer = introduced_reply(&git, lane.sender.root, commit, &reply)?;
+        }
+    }
+    let duplicate = |copy: &CopyFence| {
+        copy.hashes.len() == 1
+            && marker_answer
+                .as_ref()
+                .is_some_and(|h| copy.hashes.contains(h))
+    };
+    let confirmed = |copy: &CopyFence, path: &str| {
+        copy.rel == path
+            && copy.hashes.len() == 1
+            && answer.as_ref().is_some_and(|h| copy.hashes.contains(h))
+    };
+    sender.retain(|copy| {
+        !copy.rel.ends_with(".response.md") || confirmed(copy, &source_paths[1]) || duplicate(copy)
+    });
+    // capture verified each physical legacy pair before projection. A newer
+    // canonical body must neither authorize nor be removed by this marker.
+    let original = if marker_answer.is_some() {
+        lane.sender.read(&source_paths[0])?
+    } else {
+        None
+    };
+    recipient.retain(|copy| {
+        if !copy.rel.ends_with(".response.md") || confirmed(copy, &target_paths[1]) {
+            return true;
+        }
+        let (Some(bytes), [(reply, body)]) = (original.as_deref(), copy.body_bindings.as_slice())
+        else {
+            return false;
+        };
+        !copy.rel.starts_with("docs/InOutBox/")
+            && duplicate(copy)
+            && super::reply_proof::marker_duplicate(
+                db,
+                lane.sender.repo,
+                lane.recipient.repo,
+                name.as_str(),
+                bytes,
+                body,
+                reply,
+            )
+    });
     Ok(Receipt {
         t: prepared.t,
         authority: prepared.authority.clone(),
-        sender: prepared.sender.clone(),
+        sender,
         recipient,
     })
+}
+
+fn fenced_body<'a>(copies: &'a [CopyFence], path: &str) -> Option<&'a ClockEntry> {
+    let copy = copies.iter().find(|copy| copy.rel == path)?;
+    let [(artifact, body)] = copy.body_bindings.as_slice() else {
+        return None;
+    };
+    (artifact == body).then_some(body)
+}
+
+fn fenced_reply(
+    db: &AppDb,
+    lane: &Lane<'_>,
+    name: &ReqName,
+    sender: &[CopyFence],
+) -> Result<Option<String>, String> {
+    let path = &lane.sender.paths(name)[0];
+    let Some(body) = fenced_body(sender, path) else {
+        return Ok(None);
+    };
+    confirmed_reply(db, lane, name, body)
+}
+
+fn apply_receipt(
+    db: &AppDb,
+    lane: &Lane<'_>,
+    name: &ReqName,
+    receipt: &Receipt,
+    out: &mut PeerChannelOutcome,
+) -> Result<bool, String> {
+    if lane.sender.staged(&lane.sender.paths(name))?
+        || lane.recipient.staged(&lane.recipient.paths(name))?
+    {
+        return Ok(false);
+    }
+    let body = receipt.authority.body_hash();
+    let sender_done = apply_side(
+        db,
+        &lane.sender,
+        name,
+        &receipt.sender,
+        body,
+        receipt.t,
+        out,
+    )?;
+    let mut recipient = receipt.recipient.clone();
+    if lane.sender.shared && !lane.recipient.shared {
+        // Only narrow the saved fence. An answer newly proven after a crash
+        // must not be added to the original authorization.
+        let answer = fenced_reply(db, lane, name, &receipt.sender)?;
+        restrict_replies(
+            &mut recipient,
+            &lane.recipient.paths(name)[1],
+            answer.as_ref(),
+        );
+    }
+    let recipient_done = apply_side(db, &lane.recipient, name, &recipient, body, receipt.t, out)?;
+    Ok(sender_done && recipient_done)
 }
 
 fn apply_side(
@@ -668,11 +1221,9 @@ fn apply_side(
     let paths = side.paths(name);
     let allowed: BTreeSet<_> = paths.iter().map(String::as_str).collect();
     let snapshot = side.snapshot(db, &paths)?;
-    let index = snapshot
-        .as_ref()
-        .map(|s| staged_artifacts(&s.git, side.root, &paths))
-        .transpose()?
-        .unwrap_or_default();
+    if side.staged(&paths)? {
+        return Ok(false);
+    }
     let mut complete = true;
     // A non-shared side has no checked ref for its companions. Evaluate those
     // while their matching body is still present on disk.
@@ -701,6 +1252,8 @@ fn apply_side(
             side.read(rel)?
         };
         if let Some(s) = &snapshot {
+            let mut contested = false;
+            let mut pending_removal = false;
             if !copy.body_bindings.is_empty() {
                 for (branch, tip) in &s.tips {
                     // Require a tombstone only for a bound copy. Excluded
@@ -713,6 +1266,12 @@ fn apply_side(
                     } else {
                         s.file_clock(tip, rel)?
                     };
+                    // A retry cannot create a path-wide tombstone over an
+                    // independent live value added since the first capture.
+                    pending_removal |= copy.binds(artifact.as_ref(), live_body);
+                    contested |= artifact.as_ref().is_some_and(|e| {
+                        !e.del && e.t <= t && (e.t == t || !copy.binds(Some(e), live_body))
+                    });
                     complete &= live_body.is_some_and(|e| e.h != body_hash || e.t >= t)
                         || match artifact {
                             Some(e) if e.del => {
@@ -723,21 +1282,36 @@ fn apply_side(
                         };
                 }
             }
+            if contested || !s.own_checkout {
+                // Still count pending published copies, but publication
+                // evidence never gives permission to edit a stale checkout.
+                continue;
+            }
             let head_body = checked_file(s, &body)?;
             let artifact = if rel == &body {
                 head_body.clone()
             } else {
                 checked_file(s, rel)?
             };
+            // A rejected push can leave a committed tombstone in HEAD.
+            // Only retry that exact receipt; publish_paths rechecks the
+            // entire unpublished range, staged files and the disk absence.
+            if pending_removal
+                && bytes.is_none()
+                && !kept_body
+                && (copy.binds(artifact.as_ref(), head_body.as_ref())
+                    || artifact.as_ref().is_some_and(|e| e.del && e.t == t))
+                && git_sync::rev_parse(&s.git, side.root, "HEAD")?.as_deref() == Some(&s.head)
+            {
+                out.writes.push((side.repo.id, rel.clone(), None));
+                continue;
+            }
             if !copy.binds(artifact.as_ref(), head_body.as_ref()) {
                 // Do not delete an orphan merely because a byte-identical
                 // companion was seen beside the right body on a different ref.
                 continue;
             }
-            if index.contains(rel)
-                || index.contains(&body)
-                || git_sync::rev_parse(&s.git, side.root, "HEAD")?.as_deref() != Some(&s.head)
-            {
+            if git_sync::rev_parse(&s.git, side.root, "HEAD")?.as_deref() != Some(&s.head) {
                 complete = false;
                 continue;
             }
@@ -759,7 +1333,11 @@ fn apply_side(
         }
         if let Some(bytes) = bytes {
             if copy.hashes.contains(&value_hash(&bytes)) {
+                if side.staged(&paths)? {
+                    return Ok(false);
+                }
                 std::fs::remove_file(side.root.join(rel)).map_err(|e| format!("{rel}: {e}"))?;
+                out.writes.push((side.repo.id, rel.clone(), None));
                 out.pruned += 1;
             }
         }
@@ -789,12 +1367,33 @@ pub(crate) fn before_mirror(
     legacy: &[(&Path, &Path)],
     out: &mut PeerChannelOutcome,
 ) -> BTreeSet<String> {
+    before_mirror_with_snapshot(db, sender, recipient, legacy, out, None, None)
+}
+
+/// The exchange can lend both verified views. They are checked again
+/// against the exact enrolled tips while both endpoint guards are held.
+pub(crate) fn before_mirror_with_snapshot(
+    db: Option<&AppDb>,
+    sender: &Repository,
+    recipient: &Repository,
+    legacy: &[(&Path, &Path)],
+    out: &mut PeerChannelOutcome,
+    sender_view: Option<&Snapshot>,
+    recipient_view: Option<&Snapshot>,
+) -> BTreeSet<String> {
     if db.is_some_and(|db| super::topology::remote_req::assigned(db, sender, recipient)) {
         return BTreeSet::new();
     }
     let Some(mut lane) = Lane::new(db, sender, recipient, false) else {
         return BTreeSet::new();
     };
+    if (sender_view.is_some() && !lane.sender.shared)
+        || (recipient_view.is_some() && !lane.recipient.shared)
+    {
+        return BTreeSet::new();
+    }
+    lane.sender.view = sender_view;
+    lane.recipient.view = recipient_view;
     lane.legacy = !legacy.is_empty();
     for (src, dst) in legacy {
         for side in [&mut lane.sender, &mut lane.recipient] {
@@ -808,7 +1407,7 @@ pub(crate) fn before_mirror(
     }
     let _guard = LOCAL_CLOSE.lock().unwrap_or_else(|p| p.into_inner());
     let mut hold = BTreeSet::new();
-    let names: BTreeSet<_> = lane
+    let mut names: BTreeSet<_> = lane
         .sender
         .dirs
         .iter()
@@ -892,13 +1491,57 @@ pub(crate) fn before_mirror(
             }
         }
     }
+    let published = if lane.sender.shared {
+        let view = lane.sender.published(db);
+        match view {
+            Ok(view) => {
+                let dir = format!(
+                    "docs/InOutBox/outbox/{}/",
+                    recipient.canonical_folder_name()
+                );
+                names.extend(
+                    view.files
+                        .keys()
+                        .filter_map(|path| ReqName::from_marker(path.strip_prefix(&dir)?)),
+                );
+                Some(view)
+            }
+            Err(_) => {
+                // The exchange surfaces source errors. No fallback to an
+                // unverified checkout, including on pending receipt replay.
+                hold.extend(names.iter().flat_map(ReqName::files));
+                if let Ok(pending) = lane.pending(db) {
+                    hold.extend(
+                        pending
+                            .waiting
+                            .keys()
+                            .chain(pending.receipts.keys())
+                            .flat_map(ReqName::files),
+                    );
+                }
+                return hold;
+            }
+        }
+    } else {
+        None
+    };
     if names.is_empty() && db.get_setting(&lane.route.key()).ok().flatten().is_none() {
         return hold;
     }
     let guards = repo_guards(&lane);
-    let _bindings = guards
-        .each_ref()
-        .map(|g| g.lock().unwrap_or_else(|p| p.into_inner()));
+    let (Ok(_first), Ok(_second)) = (guards[0].try_lock(), guards[1].try_lock()) else {
+        hold.extend(names.iter().flat_map(ReqName::files));
+        if let Ok(pending) = lane.pending(db) {
+            hold.extend(
+                pending
+                    .waiting
+                    .keys()
+                    .chain(pending.receipts.keys())
+                    .flat_map(ReqName::files),
+            );
+        }
+        return hold;
+    };
     if let Err(e) = check_binding(db, &lane) {
         report(out, e);
         hold.extend(names.iter().flat_map(ReqName::files));
@@ -983,13 +1626,13 @@ pub(crate) fn before_mirror(
             continue;
         }
         if let Some(source) = &source {
-            let proof = checked_file(source, path).map(|body| {
-                waiting
-                    .prepared
-                    .sender
-                    .iter()
-                    .any(|copy| copy.rel == *path && copy.binds(body.as_ref(), body.as_ref()))
-            });
+            let proof =
+                checked_file(source, path).and_then(|body| {
+                    Ok(source.winner(path)? == body
+                        && waiting.prepared.sender.iter().any(|copy| {
+                            copy.rel == *path && copy.binds(body.as_ref(), body.as_ref())
+                        }))
+                });
             if !matches!(proof, Ok(true)) {
                 hold.extend(name.files());
                 if let Err(e) = proof {
@@ -1022,11 +1665,15 @@ pub(crate) fn before_mirror(
         {
             continue;
         }
-        let receipt = prepare_confirmation(db, &lane, &name, false).and_then(|prepared| {
-            prepared
-                .map(|proof| complete_confirmation(db, &lane, &lane.recipient.paths(&name), &proof))
-                .transpose()
-        });
+        let receipt = prepare_confirmation(db, &lane, &name, false, published.as_deref()).and_then(
+            |prepared| {
+                prepared
+                    .map(|proof| {
+                        complete_confirmation(db, &lane, &lane.recipient.paths(&name), &proof)
+                    })
+                    .transpose()
+            },
+        );
         match receipt {
             Ok(Some(receipt)) => {
                 pending.receipts.insert(name.clone(), receipt);
@@ -1059,27 +1706,7 @@ pub(crate) fn before_mirror(
             .all(|(s, files)| files.iter().all(|c| s.paths(name).contains(&c.rel)));
         let before = out.pruned;
         let result = if layout_complete {
-            apply_side(
-                db,
-                &lane.sender,
-                name,
-                &receipt.sender,
-                receipt.authority.body_hash(),
-                receipt.t,
-                out,
-            )
-            .and_then(|s| {
-                apply_side(
-                    db,
-                    &lane.recipient,
-                    name,
-                    &receipt.recipient,
-                    receipt.authority.body_hash(),
-                    receipt.t,
-                    out,
-                )
-                .map(|r| s && r)
-            })
+            apply_receipt(db, &lane, name, receipt, out)
         } else {
             Ok(false)
         };
@@ -1109,12 +1736,26 @@ pub(crate) fn before_mirror(
     hold
 }
 
+#[cfg(test)]
 pub(crate) fn confirm(
     db: &AppDb,
     sender: &Repository,
     recipient: &Repository,
     filename: &str,
 ) -> Result<ConfirmOutcome, String> {
+    confirm_checked(db, sender, recipient, filename, || Ok(()))
+}
+
+pub(crate) fn confirm_checked(
+    db: &AppDb,
+    sender: &Repository,
+    recipient: &Repository,
+    filename: &str,
+    validate: impl FnOnce() -> Result<(), String>,
+) -> Result<ConfirmOutcome, String> {
+    if sender.id == recipient.id {
+        return Err("invalid self-addressed REQ".into());
+    }
     if super::topology::remote_req::assigned(db, sender, recipient) {
         return Err("confirm this REQ in its exact remote exchange lane".into());
     }
@@ -1122,23 +1763,27 @@ pub(crate) fn confirm(
     let Some(lane) = Lane::new(Some(db), sender, recipient, true) else {
         return Err("no local REQ route for this confirmation".into());
     };
-    if !lane.shared() {
-        super::requirements::confirm_pair(sender, recipient, filename)?;
-        return Ok(ConfirmOutcome::Confirmed);
-    }
     let _guard = LOCAL_CLOSE.lock().unwrap_or_else(|p| p.into_inner());
     let guards = repo_guards(&lane);
     let _bindings = guards
         .each_ref()
         .map(|g| g.lock().unwrap_or_else(|p| p.into_inner()));
     check_binding(db, &lane)?;
-    let prepared = match prepare_confirmation(db, &lane, &name, true) {
+    validate()?;
+    if !lane.shared() {
+        super::requirements::confirm_pair(sender, recipient, filename)?;
+        return Ok(ConfirmOutcome::Confirmed);
+    }
+    let prepared = match prepare_confirmation(db, &lane, &name, true, None) {
         Ok(proof) => proof.ok_or("no sender body to confirm")?,
         Err(e) if shared::is_chronology_wait(&e) => return Ok(ConfirmOutcome::WaitingForSource),
         Err(e) => return Err(e),
     };
     let paths = lane.recipient.paths(&name);
     let mut pending = lane.pending(db)?;
+    if pending.receipts.contains_key(&name) || pending.waiting.contains_key(&name) {
+        return Ok(ConfirmOutcome::Queued);
+    }
     let receipt = match complete_confirmation(db, &lane, &paths, &prepared) {
         Ok(receipt) => receipt,
         Err(e) if shared::is_chronology_wait(&e) && lane.recipient.shared => {
@@ -1172,25 +1817,7 @@ pub(crate) fn confirm(
     save(db, &pending)?;
     let receipt = &pending.receipts[&name];
     let mut out = PeerChannelOutcome::default();
-    let sender_done = apply_side(
-        db,
-        &lane.sender,
-        &name,
-        &receipt.sender,
-        receipt.authority.body_hash(),
-        receipt.t,
-        &mut out,
-    )?;
-    let recipient_done = apply_side(
-        db,
-        &lane.recipient,
-        &name,
-        &receipt.recipient,
-        receipt.authority.body_hash(),
-        receipt.t,
-        &mut out,
-    )?;
-    Ok(if sender_done && recipient_done {
+    Ok(if apply_receipt(db, &lane, &name, receipt, &mut out)? {
         ConfirmOutcome::Confirmed
     } else {
         ConfirmOutcome::Queued
@@ -1294,6 +1921,183 @@ mod tests {
     use crate::sync::shared::test_support::{configure, g, gb, write};
 
     #[test]
+    fn author_intent_is_specific_to_req_paths() {
+        for dir in [
+            "docs/InOutBox/outbox/peer",
+            "docs/InOutBox/inbox/peer",
+            "docs/backend-requirements",
+            "docs/microservice-requirements/peer",
+            "docs/server-requirements/peer",
+            "docs/client-requirements/peer",
+        ] {
+            assert!(is_req_marker(&format!("{dir}/REQ-001_x.impl.md")));
+            assert!(!is_req_marker(&format!("{dir}/PACT-001_x.impl.md")));
+            assert!(!is_req_marker(&format!("{dir}/REQ-001_x.response.md")));
+        }
+        assert!(!is_req_marker("docs/InOutBox/pact/peer/REQ-001_x.impl.md"));
+    }
+
+    #[test]
+    fn ordinary_reply_needs_an_observed_transition_and_the_original_fence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("reply.db");
+        let db = AppDb::new(db_path.clone()).unwrap();
+        let add = |name: &str| {
+            let root = tmp.path().join(name);
+            std::fs::create_dir(&root).unwrap();
+            let r = db
+                .insert_local_repository(root.to_str().unwrap(), name, None, None)
+                .unwrap();
+            db.get_repository(db.bump_repo_id(r.id)).unwrap()
+        };
+        let sender = add("sender");
+        let recipient = add("peer");
+        db.set_shared_mode(sender.id, true).unwrap();
+        let root = Path::new(recipient.local_path.as_deref().unwrap());
+        let name = ReqName::parse("REQ-141_exact.md").unwrap();
+        let dir = "docs/InOutBox/inbox/sender";
+        let [body, answer, _] = name.files().map(|p| format!("{dir}/{p}"));
+        let clock = |text: &str, t| ClockEntry {
+            h: value_hash(text.as_bytes()),
+            t,
+            src: "published".into(),
+            del: false,
+        };
+        let a = clock("A", 10);
+        let b = clock("B", 11);
+        let again = clock("A", 12);
+        let observe = |db: &AppDb, clock: &ClockEntry, delivering| {
+            let bytes = std::fs::read(root.join(&answer)).ok();
+            observe_reply(
+                db,
+                &sender,
+                &recipient,
+                &body,
+                &reply_revision(clock),
+                bytes.as_deref(),
+                delivering,
+            )
+        };
+        write(root, &body, "A");
+        write(root, &answer, "unknown");
+        assert!(!observe(&db, &a, false).unwrap());
+        assert!(!observe(&db, &a, false).unwrap());
+        write(root, &answer, "answer to A");
+        let key = reply_key(&sender, &recipient, &body);
+        let baseline = db.get_setting(&key).unwrap();
+        assert!(check_reply(
+            &db,
+            &sender,
+            &recipient,
+            &body,
+            &reply_revision(&a),
+            Some(b"answer to A"),
+        )
+        .unwrap());
+        assert_eq!(db.get_setting(&key).unwrap(), baseline);
+        assert!(observe(&db, &a, false).unwrap());
+        assert!(!observe(&db, &b, true).unwrap());
+        write(root, &body, "B");
+        drop(db);
+        let db = AppDb::new(db_path).unwrap();
+        assert!(!observe(&db, &b, false).unwrap());
+        assert!(!observe(&db, &b, false).unwrap());
+        std::fs::remove_file(root.join(&answer)).unwrap();
+        assert!(!observe(&db, &b, false).unwrap());
+        write(root, &answer, "answer to B");
+        assert!(observe(&db, &b, false).unwrap());
+        let lane = Lane::new(Some(&db), &sender, &recipient, false).unwrap();
+        let paths = lane.recipient.paths(&name);
+        let mut saved = capture(&lane.recipient, &paths, None, None, &b.h, 15).unwrap();
+        let verified = confirmed_reply(&db, &lane, &name, &b).unwrap();
+        restrict_replies(&mut saved, &answer, verified.as_ref());
+        assert!(saved.iter().any(|copy| copy.rel == answer));
+        write(root, &answer, "another answer to B");
+        assert!(observe(&db, &b, false).unwrap());
+        let updated = confirmed_reply(&db, &lane, &name, &b).unwrap();
+        restrict_replies(&mut saved, &answer, updated.as_ref());
+        assert!(!saved.iter().any(|copy| copy.rel == answer));
+        assert!(!observe(&db, &again, true).unwrap());
+        write(root, &body, "A");
+        assert!(!observe(&db, &again, false).unwrap());
+        assert!(confirmed_reply(&db, &lane, &name, &a).unwrap().is_none());
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA query_only = ON")
+            .unwrap();
+        assert!(observe(&db, &b, true).is_err());
+    }
+
+    #[test]
+    fn held_or_reverted_publication_never_authorizes_a_reply() {
+        let original = ClockEntry {
+            h: value_hash(b"A"),
+            t: 10,
+            src: "author".into(),
+            del: false,
+        };
+        let reply = ClockEntry {
+            h: value_hash(b"answer"),
+            t: 11,
+            ..original.clone()
+        };
+        let mut clocks = BTreeMap::from([
+            ("body".into(), original.clone()),
+            ("reply".into(), reply.clone()),
+        ]);
+        let mut held = BTreeSet::new();
+        let valid = |held: &BTreeSet<String>, clocks: &BTreeMap<String, ClockEntry>| {
+            published_pair(held, clocks, "body", "reply", &original, &reply)
+        };
+        assert!(valid(&held, &clocks));
+        held.insert("reply".into());
+        assert!(!valid(&held, &clocks));
+        held.clear();
+        clocks.get_mut("body").unwrap().t = 13;
+        assert!(!valid(&held, &clocks), "A -> B -> A has a different clock");
+    }
+
+    #[test]
+    #[ignore = "spawns git: slow on Windows"]
+    fn ordinary_index_blocks_capture_and_preserves_a_saved_receipt_for_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        g(root, &["init", "-qb", "own"]);
+        configure(root);
+        let db = AppDb::new(":memory:".into()).unwrap();
+        let r = db
+            .insert_local_repository(root.to_str().unwrap(), "peer", None, None)
+            .unwrap();
+        let repo = db.get_repository(db.bump_repo_id(r.id)).unwrap();
+        let side = Side {
+            repo: &repo,
+            root,
+            dirs: vec![inbox_dir(root, "sender")],
+            shared: false,
+            view: None,
+        };
+        let name = ReqName::parse("REQ-142_index.md").unwrap();
+        let paths = side.paths(&name);
+        let hash = value_hash(b"body");
+        write(root, &paths[0], "body");
+        g(root, &["add", &paths[0]]);
+        g(root, &["commit", "-qm", "body"]);
+        write(root, &paths[1], "answer");
+        let saved = capture(&side, &paths, None, None, &hash, 25).unwrap();
+        g(root, &["add", &paths[1]]);
+        let index = g(root, &["write-tree"]);
+        assert!(capture(&side, &paths, None, None, &hash, 25).is_err());
+        let mut out = PeerChannelOutcome::default();
+        assert!(!apply_side(&db, &side, &name, &saved, &hash, 25, &mut out).unwrap());
+        assert_eq!(g(root, &["write-tree"]), index);
+        assert!(root.join(&paths[0]).exists() && root.join(&paths[1]).exists());
+        g(root, &["commit", "-qm", "answer"]);
+        assert!(apply_side(&db, &side, &name, &saved, &hash, 25, &mut out).unwrap());
+        assert_eq!(out.pruned, 2);
+    }
+
+    #[test]
     #[ignore = "spawns git: slow on Windows"]
     fn capture_leaves_contested_paths_and_orphans_out_of_the_tombstones() {
         use crate::sync::edit_clocks::{encoded_ledger_path, ClockLedger, FILE_KEY};
@@ -1356,6 +2160,7 @@ mod tests {
             root,
             dirs: vec![],
             shared: true,
+            view: None,
         };
         // Narrow capture-level check of pinned Git trees. The World E2E separately
         // exercises the real enrollment and writer-evidence checks.
@@ -1365,11 +2170,13 @@ mod tests {
             head: own.clone(),
             tips: BTreeMap::from([("own".into(), own), ("participant".into(), participant)]),
             own_checkout: true,
+            replayed: BTreeMap::new(),
         };
         let copies = capture(
             &side,
             &[body.into(), reply.into(), orphan.into(), duplicate.into()],
             Some(&snapshot),
+            None,
             &value_hash(b"original\n"),
             120,
         )
@@ -1378,6 +2185,35 @@ mod tests {
             copies.iter().map(|c| c.rel.as_str()).collect::<Vec<_>>(),
             vec![duplicate]
         );
+    }
+
+    #[test]
+    #[ignore = "spawns git: slow on Windows"]
+    fn marker_must_add_not_modify_a_duplicate_response() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let git = git_ops::cached_git().unwrap();
+        let reply = "docs/InOutBox/outbox/api/REQ-001.response.md";
+        g(root, &["init", "-qb", "own"]);
+        configure(root);
+        let commit = |contents: &str| {
+            write(root, reply, contents);
+            g(root, &["add", reply]);
+            g(root, &["commit", "-qm", "response"]);
+            g(root, &["rev-parse", "HEAD"])
+        };
+        let added = commit("A\n");
+        assert_eq!(
+            introduced_reply(&git, root, &added, reply).unwrap(),
+            Some(value_hash(b"A\n"))
+        );
+        let modified = commit("B\n");
+        assert_eq!(
+            introduced_reply(&git, root, &modified, reply).unwrap(),
+            None
+        );
+        commit("A\n");
+        assert_eq!(introduced_reply(&git, root, &added, reply).unwrap(), None);
     }
 
     #[test]

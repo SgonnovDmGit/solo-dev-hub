@@ -24,6 +24,7 @@ use crate::sync;
 /// copy-backs, `migrated` counts one-time folder/file migrations + rename
 /// replays, `errors` collects non-fatal per-item failures surfaced to the user.
 struct SyncCounters {
+    exchange: sync::shared::exchange::Exchange,
     copied: usize,
     responses: usize,
     migrated: usize,
@@ -45,6 +46,7 @@ struct SyncCounters {
 impl SyncCounters {
     fn new() -> Self {
         Self {
+            exchange: Default::default(),
             copied: 0,
             responses: 0,
             migrated: 0,
@@ -274,7 +276,9 @@ fn write_repo_skeletons(
     // membership decision and BOTH managed-block writes (.gitignore AND
     // .gitattributes) stay inside the one hold.
     let policy_guard = sync::shared::specs_policy_guard(repo.id);
-    let _policy = policy_guard.lock().unwrap();
+    let Ok(_policy) = policy_guard.try_lock() else {
+        return;
+    };
     // T-000243 review (sixteenth pass): the binding itself is lifecycle
     // state — re-read it under the guard. A repath that landed since the
     // caller captured `repo`/`base` makes every managed-block write below
@@ -447,17 +451,49 @@ fn sync_req_pair_legacy(
     }
 }
 
-fn close_before_req_migration(
+fn exchange_pair(
     db: &AppDb,
     sender: &Repository,
     recipient: &Repository,
     sides: &[(&Path, &Path)],
     c: &mut SyncCounters,
-) -> std::collections::BTreeSet<String> {
+) {
     let mut out = sync::PeerChannelOutcome::default();
+    if c.exchange.apply(db, sender, recipient, sides, &mut out) {
+        fold_channel(out, c);
+        return;
+    }
     let held = sync::local_req_closure::before_mirror(Some(db), sender, recipient, sides, &mut out);
     fold_channel(out, c);
-    held
+    if !sync::topology::remote_req::assigned(db, sender, recipient) {
+        let mut warnings = Vec::new();
+        let result = sync::migrate_local_req_pair(sides, &mut warnings, &held, true);
+        c.extend(warnings);
+        match result {
+            Ok(o) => {
+                c.migrated += o.migrated;
+                if !o.channel_ready {
+                    sync_req_pair_legacy(
+                        sides[0].0,
+                        sides[1].0,
+                        &sender.display_name(),
+                        &recipient.display_name(),
+                        &held,
+                        c,
+                    );
+                    return;
+                }
+            }
+            Err(e) => {
+                c.push(migration_issue(&sender.display_name(), e));
+                return;
+            }
+        }
+    }
+    fold_channel(
+        sync::sync_peer_pair_after_req_check(Some(db), sender, recipient, &held),
+        c,
+    );
 }
 
 /// Forward-slash repo-relative path for git calls (`git log -- <path>`).
@@ -592,6 +628,19 @@ fn sync_announce_channel(
     let recipient_name = recipient.canonical_folder_name();
     let new_inbox = sync::inbox_dir(recipient_base, &sender_name);
     let new_outbox = sync::outbox_dir(sender_base, &recipient_name);
+    if sync::local_req_closure::is_shared(Some(db), sender)
+        || sync::local_req_closure::is_shared(Some(db), recipient)
+        || c.exchange.manages(sender.id)
+        || c.exchange.manages(recipient.id)
+    {
+        if let Some(git) = git {
+            let mut out = sync::PeerChannelOutcome::default();
+            c.exchange
+                .project_announcements(db, git, sender, recipient, legacy_dir, &mut out);
+            fold_channel(out, c);
+        }
+        return;
+    }
     let shared_recipient = db
         .get_shared_state(recipient.id)
         .map(|s| s.shared_mode)
@@ -640,7 +689,6 @@ fn sync_client_to_server(
     git: Option<&crate::git_ops::GitBinary>,
     c: &mut SyncCounters,
 ) {
-    let srv_name = srv.display_name();
     for client in clients {
         if let Some(issue) = sync::peer_channels::center_lane_conflict(db, client, srv) {
             c.push(issue);
@@ -693,8 +741,10 @@ fn sync_client_to_server(
             // T-000190: replay renames on the InOutBox lanes too — the peer-named
             // dirs under outbox/, inbox/ and pact/ follow the counterparty's
             // canonical name exactly like the legacy folder did.
-            replay_inoutbox_renames(db, client_base, srv, c);
-            replay_inoutbox_renames(db, srv_base, client, c);
+            if !c.exchange.manages(client.id) && !c.exchange.manages(srv.id) {
+                replay_inoutbox_renames(db, client_base, srv, c);
+                replay_inoutbox_renames(db, srv_base, client, c);
+            }
 
             // T-000190: move the pair's legacy dirs onto the InOutBox layout —
             // sender backend-requirements -> outbox/<server>, recipient
@@ -712,32 +762,7 @@ fn sync_client_to_server(
             for dir in &req_collided {
                 sides.push((dir.as_path(), srv_in.as_path()));
             }
-            let mut mig_warnings = Vec::new();
-            let held = close_before_req_migration(db, client, srv, &sides, c);
-            match sync::migrate_local_req_pair(&sides, &mut mig_warnings, &held, true) {
-                Ok(o) => {
-                    c.migrated += o.migrated;
-                    if o.channel_ready {
-                        fold_channel(
-                            sync::sync_peer_pair_after_req_check(Some(db), client, srv, &held),
-                            c,
-                        );
-                    } else {
-                        // Migration rolled back — the legacy dirs are intact;
-                        // keep the REQ channel alive on the old layout this pass.
-                        sync_req_pair_legacy(
-                            &client_req_dir,
-                            &srv_client_dir,
-                            &client_label,
-                            &srv_name,
-                            &held,
-                            c,
-                        );
-                    }
-                }
-                Err(e) => c.push(migration_issue(&client_label, e)),
-            }
-            c.extend(mig_warnings);
+            exchange_pair(db, client, srv, &sides, c);
 
             // T-000245: the server→client announcement lane migrates onto the
             // same pair — the folder name follows the SENDER's canonical, so
@@ -1041,8 +1066,10 @@ fn sync_server_to_microservice(
         let ms_srv_dir = ms_srv_parent.join(&parent_folder);
 
         // T-000190: renames replay on the InOutBox lanes too (peer-named dirs).
-        replay_inoutbox_renames(db, srv_base, &ms_server_repo, c);
-        replay_inoutbox_renames(db, ms_base, srv, c);
+        if !c.exchange.manages(srv.id) && !c.exchange.manages(ms_server_repo.id) {
+            replay_inoutbox_renames(db, srv_base, &ms_server_repo, c);
+            replay_inoutbox_renames(db, ms_base, srv, c);
+        }
 
         // T-000190: server microservice-requirements/<ms> -> outbox/<ms>,
         // microservice server-requirements/<parent> -> inbox/<parent>; then the
@@ -1059,43 +1086,7 @@ fn sync_server_to_microservice(
         for dir in &srv_req_collided {
             sides.push((dir.as_path(), ms_in.as_path()));
         }
-        let mut mig_warnings = Vec::new();
-        let held = close_before_req_migration(db, srv, &ms_server_repo, &sides, c);
-        if remote_req {
-            fold_channel(
-                sync::sync_peer_pair_after_req_check(Some(db), srv, &ms_server_repo, &held),
-                c,
-            );
-        } else {
-            match sync::migrate_local_req_pair(&sides, &mut mig_warnings, &held, true) {
-                Ok(o) => {
-                    c.migrated += o.migrated;
-                    if o.channel_ready {
-                        fold_channel(
-                            sync::sync_peer_pair_after_req_check(
-                                Some(db),
-                                srv,
-                                &ms_server_repo,
-                                &held,
-                            ),
-                            c,
-                        );
-                    } else {
-                        let srv_label = srv.display_name();
-                        sync_req_pair_legacy(
-                            &srv_ms_dir,
-                            &ms_srv_dir,
-                            &srv_label,
-                            &ms_label,
-                            &held,
-                            c,
-                        );
-                    }
-                }
-                Err(e) => c.push(migration_issue(&ms_label, e)),
-            }
-        }
-        c.extend(mig_warnings);
+        exchange_pair(db, srv, &ms_server_repo, &sides, c);
 
         // T-000245: the ms→parent announcement lane migrates onto the same
         // pair — folder named by the ms PROJECT (like microservice-api), so
@@ -1311,56 +1302,17 @@ fn sync_microservice_to_parents(
                 // T-000190: same pair migration + unified pass as the
                 // parent-driven side — an MS-initiated sync is no longer a
                 // lesser pass; idempotent when the parent already migrated.
-                replay_inoutbox_renames(db, parent_base, ms_server, c);
-                replay_inoutbox_renames(db, ms_base, parent_server, c);
+                if !c.exchange.manages(parent_server.id) && !c.exchange.manages(ms_server.id) {
+                    replay_inoutbox_renames(db, parent_base, ms_server, c);
+                    replay_inoutbox_renames(db, ms_base, parent_server, c);
+                }
                 let parent_out = sync::outbox_dir(parent_base, &ms_canonical);
                 let ms_in = sync::inbox_dir(ms_base, &parent_canonical);
-                let mut mig_warnings = Vec::new();
                 let sides = [
                     (parent_ms_dir.as_path(), parent_out.as_path()),
                     (ms_parent_dir.as_path(), ms_in.as_path()),
                 ];
-                let held = close_before_req_migration(db, parent_server, ms_server, &sides, c);
-                if sync::topology::remote_req::assigned(db, parent_server, ms_server) {
-                    fold_channel(
-                        sync::sync_peer_pair_after_req_check(
-                            Some(db),
-                            parent_server,
-                            ms_server,
-                            &held,
-                        ),
-                        c,
-                    );
-                } else {
-                    match sync::migrate_local_req_pair(&sides, &mut mig_warnings, &held, true) {
-                        Ok(o) => {
-                            c.migrated += o.migrated;
-                            if o.channel_ready {
-                                fold_channel(
-                                    sync::sync_peer_pair_after_req_check(
-                                        Some(db),
-                                        parent_server,
-                                        ms_server,
-                                        &held,
-                                    ),
-                                    c,
-                                );
-                            } else {
-                                let ms_label = ms_server.display_name();
-                                sync_req_pair_legacy(
-                                    &parent_ms_dir,
-                                    &ms_parent_dir,
-                                    &parent_label,
-                                    &ms_label,
-                                    &held,
-                                    c,
-                                );
-                            }
-                        }
-                        Err(e) => c.push(migration_issue(&parent_label, e)),
-                    }
-                }
-                c.extend(mig_warnings);
+                exchange_pair(db, parent_server, ms_server, &sides, c);
 
                 // T-000245: same announce migration as the parent-driven
                 // pass — idempotent, whichever side of the pair ran first.
@@ -1477,7 +1429,7 @@ fn sweep_codex_roots(
             continue;
         }
         let guard = sync::shared::specs_policy_guard(repo.id);
-        let _g = guard.lock().unwrap();
+        let Ok(_g) = guard.try_lock() else { continue };
         match sync::shared::codex_sweep_allowed(db, &repo, root) {
             Ok(true) => {}
             Ok(false) => continue,
@@ -1594,8 +1546,10 @@ fn sync_req_pair(db: &AppDb, sender: &Repository, recipient: &Repository, c: &mu
     // T-000190: same pair migration + unified pass — consumer
     // microservice-requirements/<codex> -> outbox/<codex>, codex
     // server-requirements/<consumer> -> inbox/<consumer>.
-    replay_inoutbox_renames(db, sender_base, recipient, c);
-    replay_inoutbox_renames(db, recipient_base, sender, c);
+    if !c.exchange.manages(sender.id) && !c.exchange.manages(recipient.id) {
+        replay_inoutbox_renames(db, sender_base, recipient, c);
+        replay_inoutbox_renames(db, recipient_base, sender, c);
+    }
     let sender_out = sync::outbox_dir(sender_base, &recipient.canonical_folder_name());
     let recipient_in = sync::inbox_dir(recipient_base, &sender.canonical_folder_name());
     let mut sides: Vec<(&Path, &Path)> = vec![
@@ -1608,32 +1562,7 @@ fn sync_req_pair(db: &AppDb, sender: &Repository, recipient: &Repository, c: &mu
     for dir in &recipient_srv_collided {
         sides.push((dir.as_path(), recipient_in.as_path()));
     }
-    let mut mig_warnings = Vec::new();
-    let held = close_before_req_migration(db, sender, recipient, &sides, c);
-    match sync::migrate_local_req_pair(&sides, &mut mig_warnings, &held, true) {
-        Ok(o) => {
-            c.migrated += o.migrated;
-            if o.channel_ready {
-                fold_channel(
-                    sync::sync_peer_pair_after_req_check(Some(db), sender, recipient, &held),
-                    c,
-                );
-            } else {
-                let sender_label = sender.display_name();
-                let recipient_label = recipient.display_name();
-                sync_req_pair_legacy(
-                    &sender_dir,
-                    &recipient_dir,
-                    &sender_label,
-                    &recipient_label,
-                    &held,
-                    c,
-                );
-            }
-        }
-        Err(e) => c.push(migration_issue(&sender.display_name(), e)),
-    }
-    c.extend(mig_warnings);
+    exchange_pair(db, sender, recipient, &sides, c);
 }
 
 /// T-000175: codex REQ channels, per-lane. Unlike the broadcast (svod content),
@@ -1651,7 +1580,7 @@ fn sync_req_pair(db: &AppDb, sender: &Repository, recipient: &Repository, c: &mu
 /// the counterpart's folder), and closed exchanges into `auto_closed` alongside
 /// the REQ pairs the same field already carries.
 fn run_peer_channels(db: &AppDb, project_id: i64, c: &mut SyncCounters) {
-    let o = sync::run_peer_channels(db, project_id);
+    let o = sync::peer_channels::run_peer_channels_with(db, project_id, &mut c.exchange);
     c.copied += o.copied;
     c.migrated += o.pruned;
     c.auto_closed.extend(o.closed);
@@ -1898,9 +1827,18 @@ pub fn run_project_sync_observed(
     db: &AppDb,
     project_id: i64,
     focus_repo: Option<i64>,
+    automatic: bool,
     observe: &dyn Fn(ProjectSyncObservation),
 ) -> Result<SyncResult, String> {
-    run_project_sync_pipeline(db, project_id, dirs::home_dir(), true, focus_repo, observe)
+    project_pass(
+        db,
+        project_id,
+        dirs::home_dir(),
+        true,
+        focus_repo,
+        !automatic,
+        observe,
+    )
 }
 
 /// The body of `run_project_sync`, with the home directory injected.
@@ -1934,6 +1872,28 @@ pub(super) fn run_project_sync_pipeline(
     focus_repo: Option<i64>,
     observe: &dyn Fn(ProjectSyncObservation),
 ) -> Result<SyncResult, String> {
+    // Explicit invocations and their claimed continuations need current refs
+    // even when maintenance fetched this same checkout a moment ago.
+    project_pass(
+        db,
+        project_id,
+        home,
+        auto_activate,
+        focus_repo,
+        true,
+        observe,
+    )
+}
+
+fn project_pass(
+    db: &AppDb,
+    project_id: i64,
+    home: Option<PathBuf>,
+    auto_activate: bool,
+    focus_repo: Option<i64>,
+    explicit: bool,
+    observe: &dyn Fn(ProjectSyncObservation),
+) -> Result<SyncResult, String> {
     let phase = |stage| observe(ProjectSyncObservation::Stage(stage));
     // F-000044 / T-000220: phase A of the shared repos (portfolio-wide) runs
     // first: it settles each shared repo's role -- and so which project it
@@ -1941,8 +1901,14 @@ pub(super) fn run_project_sync_pipeline(
     // reads or writes. Phase B (commit + push) follows the other steps.
     let git = crate::git_ops::check_git_available();
     phase(ProjectSyncStage::SharedRefs);
-    let shared =
-        sync::shared::run_phase_a_observed(db, git.as_ref(), Some(project_id), focus_repo, observe);
+    let mut shared = sync::shared::run_phase_a_observed(
+        db,
+        git.as_ref(),
+        Some(project_id),
+        focus_repo,
+        explicit,
+        observe,
+    );
 
     let all_repos = db
         .list_repos_by_project(Some(project_id))
@@ -2053,6 +2019,12 @@ pub(super) fn run_project_sync_pipeline(
     // for the same reason earlier. Real delivery failures (connected
     // microservice or parent project without a server repo) still raise
     // MissingCounterpart. Codex only delivers between matching roles.
+    if let Some(git) = git.as_ref() {
+        let issues = c
+            .exchange
+            .prepare(db, git, project_id, &mut shared, explicit);
+        c.extend(issues);
+    }
     phase(ProjectSyncStage::Exchange);
     let project_type = db
         .get_project(project_id)
@@ -2115,6 +2087,10 @@ pub(super) fn run_project_sync_pipeline(
     // F-000044: shared repos (phase A took them over) are committed and pushed
     // by `shared`, not by this block.
     phase(ProjectSyncStage::Publish);
+    if let Some(git) = git.as_ref() {
+        let issues = c.exchange.publish_neighbors(db, git);
+        c.extend(issues);
+    }
     let handled = shared.handled.clone();
     finish_shared(db, git.as_ref(), shared, &mut c, auto_activate);
     if let Some(git) = git {
@@ -2173,7 +2149,9 @@ fn autocommit_portfolio_repos(
                     continue;
                 }
                 let guard = sync::shared::specs_policy_guard(repo.id);
-                let _guard = guard.lock().unwrap();
+                let Ok(_guard) = guard.try_lock() else {
+                    continue;
+                };
                 if sync::shared::is_shared_repo(db, repo.id) {
                     continue;
                 }
@@ -2190,7 +2168,7 @@ fn autocommit_portfolio_repos(
                 }
                 #[cfg(test)]
                 autocommit_policy_probe(repo.id, path);
-                match crate::sync::autocommit_repo(git, path, &branch) {
+                match crate::sync::autocommit_bound_repo(db, &fresh, git, path, &branch) {
                     Ok(crate::git_ops::CommitOutcome::Committed { .. }) => {
                         c.committed.push(repo.display_name());
                     }
@@ -2269,6 +2247,15 @@ mod tests {
     // the folder name used in the REQ paths.
     fn make_db() -> AppDb {
         AppDb::new(PathBuf::from(":memory:")).unwrap()
+    }
+
+    // Policy locks are process-wide, unlike these tests' independent databases.
+    // Move the first repo into a private id range before adding any dependent rows.
+    fn first_repo(db: &AppDb, path: &Path, name: &str, project: i64, role: &str) -> i64 {
+        let repo = db
+            .insert_local_repository(&path.to_string_lossy(), name, Some(project), Some(role))
+            .unwrap();
+        db.bump_repo_id(repo.id)
     }
 
     #[test]
@@ -2365,13 +2352,7 @@ mod tests {
         let home = TempDir::new().unwrap();
         let repo_dir = TempDir::new().unwrap();
         let project = db.create_project("P", None, "standard").unwrap();
-        db.insert_local_repository(
-            &repo_dir.path().to_string_lossy(),
-            "handback",
-            Some(project.id),
-            Some("tool"),
-        )
-        .unwrap();
+        first_repo(&db, repo_dir.path(), "handback", project.id, "tool");
 
         // The repo already carries its rendered copies, as any synced repo does.
         sync::render_skills_to_repo(&db, repo_dir.path()).unwrap();
@@ -2427,13 +2408,7 @@ mod tests {
         let home = TempDir::new().unwrap();
         let repo_dir = TempDir::new().unwrap();
         let project = db.create_project("NoServer", None, "standard").unwrap();
-        db.insert_local_repository(
-            &repo_dir.path().to_string_lossy(),
-            "only-tool",
-            Some(project.id),
-            Some("tool"),
-        )
-        .unwrap();
+        first_repo(&db, repo_dir.path(), "only-tool", project.id, "tool");
 
         let result = run_project_sync_in(&db, project.id, Some(home.path().to_path_buf())).unwrap();
 
@@ -2456,10 +2431,8 @@ mod tests {
     fn contributor_project(db: &AppDb, dir: &Path, others: &[(&str, &str)]) -> i64 {
         db.set_setting("github_login", "helper").unwrap();
         let p = db.create_project("Shared", None, "standard").unwrap();
-        let mine = db
-            .insert_local_repository(&dir.to_string_lossy(), "tool", Some(p.id), Some("tool"))
-            .unwrap();
-        db.set_shared_role(mine.id, Some("contributor")).unwrap();
+        let mine = first_repo(db, dir, "tool", p.id, "tool");
+        db.set_shared_role(mine, Some("contributor")).unwrap();
         for (gh, role) in others {
             let r = db
                 .upsert_repository(gh, None, None, None, None, None)
@@ -2501,13 +2474,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         db.set_setting("github_login", "helper").unwrap();
         let p = db.create_project("Plain", None, "standard").unwrap();
-        db.insert_local_repository(
-            &dir.path().to_string_lossy(),
-            "tool",
-            Some(p.id),
-            Some("tool"),
-        )
-        .unwrap();
+        first_repo(&db, dir.path(), "tool", p.id, "tool");
         let r = db
             .upsert_repository("owner/web", None, None, None, None, None)
             .unwrap();
@@ -2559,13 +2526,7 @@ mod tests {
         let b_dir = TempDir::new().unwrap();
         let pa = db.create_project("A", None, "standard").unwrap();
         let pb = db.create_project("B", None, "standard").unwrap();
-        db.insert_local_repository(
-            &a_dir.path().to_string_lossy(),
-            "alpha",
-            Some(pa.id),
-            Some("tool"),
-        )
-        .unwrap();
+        first_repo(&db, a_dir.path(), "alpha", pa.id, "tool");
         db.insert_local_repository(
             &b_dir.path().to_string_lossy(),
             "beta",
@@ -2604,13 +2565,7 @@ mod tests {
         let ms_dir = TempDir::new().unwrap();
         let p = db.create_project("P", None, "standard").unwrap();
         let ms = db.create_project("M", None, "microservice").unwrap();
-        db.insert_local_repository(
-            &srv_dir.path().to_string_lossy(),
-            "srv",
-            Some(p.id),
-            Some("server"),
-        )
-        .unwrap();
+        first_repo(&db, srv_dir.path(), "srv", p.id, "server");
         db.insert_local_repository(
             &ms_dir.path().to_string_lossy(),
             "ms-srv",
@@ -2640,13 +2595,7 @@ mod tests {
         let b_dir = TempDir::new().unwrap();
         let c_dir = TempDir::new().unwrap();
         let p = db.create_project("P", None, "standard").unwrap();
-        db.insert_local_repository(
-            &a_dir.path().to_string_lossy(),
-            "alpha",
-            Some(p.id),
-            Some("tool"),
-        )
-        .unwrap();
+        first_repo(&db, a_dir.path(), "alpha", p.id, "tool");
         // Two GitHub repos of different owners sharing a last segment: their
         // held copies are distinct and must not merge into one line.
         for (dir, gh) in [(&b_dir, "a/foo"), (&c_dir, "b/foo")] {
@@ -2689,14 +2638,15 @@ mod tests {
         let (db, _db_dir, home) = seeded_db();
         let dirs = [TempDir::new().unwrap(), TempDir::new().unwrap()];
         let p = db.create_project("P", None, "standard").unwrap();
-        for (i, dir) in dirs.iter().enumerate() {
-            db.insert_local_repository(
-                &dir.path().to_string_lossy(),
-                &format!("r{}", i),
-                Some(p.id),
-                Some("tool"),
-            )
-            .unwrap();
+        first_repo(&db, dirs[0].path(), "r0", p.id, "tool");
+        db.insert_local_repository(
+            &dirs[1].path().to_string_lossy(),
+            "r1",
+            Some(p.id),
+            Some("tool"),
+        )
+        .unwrap();
+        for dir in &dirs {
             sync::render_skills_to_repo(&db, dir.path()).unwrap();
             hand_back_edit(dir.path(), "sdh-retro");
         }
@@ -2729,13 +2679,7 @@ mod tests {
         let ms_dir = TempDir::new().unwrap();
         let p = db.create_project("P", None, "standard").unwrap();
         let ms = db.create_project("M", None, "microservice").unwrap();
-        db.insert_local_repository(
-            &srv_dir.path().to_string_lossy(),
-            "srv",
-            Some(p.id),
-            Some("server"),
-        )
-        .unwrap();
+        first_repo(&db, srv_dir.path(), "srv", p.id, "server");
         db.insert_local_repository(
             &ms_dir.path().to_string_lossy(),
             "ms-srv",
@@ -2790,15 +2734,8 @@ mod tests {
             "init",
         ]);
         let p = db.create_project("P", None, "standard").unwrap();
-        let repo = db
-            .insert_local_repository(
-                &dir.path().to_string_lossy(),
-                "wb",
-                Some(p.id),
-                Some("server"),
-            )
-            .unwrap();
-        db.set_autocommit_branch(repo.id, Some("master")).unwrap();
+        let id = first_repo(&db, dir.path(), "wb", p.id, "server");
+        db.set_autocommit_branch(id, Some("master")).unwrap();
 
         let result = run_project_sync_in(&db, p.id, Some(home.path().to_path_buf())).unwrap();
 
@@ -2864,14 +2801,12 @@ mod tests {
         fs::create_dir_all(&api).unwrap();
         fs::write(api.join("api.md"), "# api\n").unwrap();
         let project = db.create_project("P", None, "standard").unwrap();
-        let repo = db
-            .insert_local_repository(&dir.to_string_lossy(), "ac", Some(project.id), Some("tool"))
-            .unwrap();
-        db.set_autocommit_branch(repo.id, Some("dev")).unwrap();
+        let id = first_repo(db, dir, "ac", project.id, "tool");
+        db.set_autocommit_branch(id, Some("dev")).unwrap();
         if shared {
-            db.set_shared_mode(repo.id, true).unwrap();
+            db.set_shared_mode(id, true).unwrap();
         }
-        repo.id
+        id
     }
 
     fn autocommit_git(dir: &Path, args: &[&str]) -> String {
@@ -2961,13 +2896,7 @@ mod tests {
         let (db, _db_dir, home) = seeded_db();
         let dir = TempDir::new().unwrap();
         let p = db.create_project("P", None, "standard").unwrap();
-        db.insert_local_repository(
-            &dir.path().to_string_lossy(),
-            "lostrepo",
-            Some(p.id),
-            Some("tool"),
-        )
-        .unwrap();
+        first_repo(&db, dir.path(), "lostrepo", p.id, "tool");
         sync::render_skills_to_repo(&db, dir.path()).unwrap();
         fs::write(marker_of(dir.path(), "sdh-debugging"), "").unwrap();
 
@@ -3000,13 +2929,13 @@ mod tests {
 
         // Consumer (standard) with a server repo; codex with a server-lane repo.
         let consumer = db.create_project("Consumer", None, "standard").unwrap();
-        db.insert_local_repository(
-            consumer_base.to_str().unwrap(),
+        first_repo(
+            &db,
+            consumer_base,
             "consumer-backend",
-            Some(consumer.id),
-            Some("server"),
-        )
-        .unwrap();
+            consumer.id,
+            "server",
+        );
         let codex = db.create_project("Practices", None, "codex").unwrap();
         db.insert_local_repository(
             codex_base.to_str().unwrap(),
@@ -3102,13 +3031,13 @@ mod tests {
         let codex_base = codex_dir.path();
 
         let consumer = db.create_project("Consumer", None, "standard").unwrap();
-        db.insert_local_repository(
-            consumer_base.to_str().unwrap(),
+        first_repo(
+            &db,
+            consumer_base,
             "consumer-admin",
-            Some(consumer.id),
-            Some("admin_client"),
-        )
-        .unwrap();
+            consumer.id,
+            "admin_client",
+        );
         let codex = db.create_project("Practices", None, "codex").unwrap();
         db.insert_local_repository(
             codex_base.to_str().unwrap(),
@@ -3185,13 +3114,13 @@ mod tests {
         let codex_base = codex_dir.path();
 
         let consumer = db.create_project("Consumer", None, "standard").unwrap();
-        db.insert_local_repository(
-            consumer_srv_base.to_str().unwrap(),
+        first_repo(
+            &db,
+            consumer_srv_base,
             "consumer-backend",
-            Some(consumer.id),
-            Some("server"),
-        )
-        .unwrap();
+            consumer.id,
+            "server",
+        );
         db.insert_local_repository(
             consumer_adm_base.to_str().unwrap(),
             "consumer-admin",
@@ -3261,13 +3190,13 @@ mod tests {
         let codex_adm_base = codex_adm_dir.path();
 
         let consumer = db.create_project("Consumer", None, "standard").unwrap();
-        db.insert_local_repository(
-            consumer_srv_base.to_str().unwrap(),
+        first_repo(
+            &db,
+            consumer_srv_base,
             "consumer-backend",
-            Some(consumer.id),
-            Some("server"),
-        )
-        .unwrap();
+            consumer.id,
+            "server",
+        );
         db.insert_local_repository(
             consumer_adm_base.to_str().unwrap(),
             "consumer-admin",
@@ -3372,13 +3301,7 @@ mod tests {
         let srv_dir = TempDir::new().unwrap();
         let cli_dir = TempDir::new().unwrap();
         let p = db.create_project("App", None, "standard").unwrap();
-        db.insert_local_repository(
-            srv_dir.path().to_str().unwrap(),
-            "srv",
-            Some(p.id),
-            Some("server"),
-        )
-        .unwrap();
+        first_repo(&db, srv_dir.path(), "srv", p.id, "server");
         db.insert_local_repository(
             cli_dir.path().to_str().unwrap(),
             "cli",
@@ -3426,14 +3349,7 @@ mod tests {
         let other_dir = TempDir::new().unwrap();
 
         let p = db.create_project("Peers", None, "standard").unwrap();
-        let a = db
-            .insert_local_repository(
-                a_dir.path().to_str().unwrap(),
-                "alpha",
-                Some(p.id),
-                Some("client"),
-            )
-            .unwrap();
+        let a = first_repo(&db, a_dir.path(), "alpha", p.id, "client");
         let b = db
             .insert_local_repository(
                 b_dir.path().to_str().unwrap(),
@@ -3458,7 +3374,7 @@ mod tests {
             "a shared role opens no channel on its own"
         );
 
-        db.add_peer_link(a.id, b.id).unwrap();
+        db.add_peer_link(a, b.id).unwrap();
         run_project_sync(&db, p.id).unwrap();
 
         let a_out = a_dir.path().join("docs/InOutBox/outbox/beta");
@@ -3507,14 +3423,7 @@ mod tests {
 
         let p1 = db.create_project("Lensa", None, "standard").unwrap();
         let p2 = db.create_project("DLemma", None, "standard").unwrap();
-        let a = db
-            .insert_local_repository(
-                a_dir.path().to_str().unwrap(),
-                "lensa-srv",
-                Some(p1.id),
-                Some("server"),
-            )
-            .unwrap();
+        let a = first_repo(&db, a_dir.path(), "lensa-srv", p1.id, "server");
         let b = db
             .insert_local_repository(
                 b_dir.path().to_str().unwrap(),
@@ -3530,7 +3439,7 @@ mod tests {
             "no link, no channel"
         );
 
-        db.add_peer_link(a.id, b.id).unwrap();
+        db.add_peer_link(a, b.id).unwrap();
         run_project_sync(&db, p1.id).unwrap();
         let a_pact = a_dir.path().join("docs/InOutBox/pact/dlemma-srv");
         let b_pact = b_dir.path().join("docs/InOutBox/pact/lensa-srv");
@@ -3546,7 +3455,7 @@ mod tests {
         }
 
         // Unlinking stops future syncing without deleting what was exchanged.
-        db.remove_peer_link(a.id, b.id).unwrap();
+        db.remove_peer_link(a, b.id).unwrap();
         fs::write(a_pact.join("PACT-002_next.md"), "second").unwrap();
         run_project_sync(&db, p1.id).unwrap();
         assert!(
@@ -3571,15 +3480,8 @@ mod tests {
         let db = make_db();
         let project = db.create_project("P", None, "standard").unwrap();
         let dir = TempDir::new().unwrap();
-        let repo = db
-            .insert_local_repository(
-                dir.path().to_string_lossy().as_ref(),
-                "render",
-                Some(project.id),
-                Some("tool"),
-            )
-            .unwrap();
-        let repo_id = repo.id;
+        let repo_id = first_repo(&db, dir.path(), "render", project.id, "tool");
+        let repo = db.get_repository(repo_id).unwrap();
         db.set_shared_mode(repo_id, true).unwrap();
         db.set_shared_role(repo_id, Some("main")).unwrap();
         // The owner opts out: the render must keep the specs folder ignored.
@@ -3644,11 +3546,12 @@ mod tests {
         let repo = db
             .upsert_repository("Owner/api", None, None, None, None, None)
             .unwrap();
-        db.set_repo_local_path(repo.id, Some(dir.path().to_string_lossy().as_ref()))
+        let repo_id = db.bump_repo_id(repo.id);
+        db.set_repo_local_path(repo_id, Some(dir.path().to_string_lossy().as_ref()))
             .unwrap();
-        db.assign_repository(repo.id, Some(project.id), Some("tool"))
+        db.assign_repository(repo_id, Some(project.id), Some("tool"))
             .unwrap();
-        db.set_shared_role(repo.id, Some("contributor")).unwrap();
+        db.set_shared_role(repo_id, Some("contributor")).unwrap();
         // The last render kept the specs folder ignored.
         fs::write(
             dir.path().join(".gitignore"),
@@ -3662,7 +3565,7 @@ mod tests {
             bug_reports: String::new(),
         };
         let base = dir.path().to_path_buf();
-        let repo = db.get_repository(repo.id).unwrap();
+        let repo = db.get_repository(repo_id).unwrap();
         let mut c = SyncCounters::new();
         let shared = sync::shared::SharedSync::empty();
         write_repo_skeletons(

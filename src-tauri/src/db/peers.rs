@@ -171,11 +171,27 @@ impl AppDb {
     pub fn remove_peer_link(&self, repo_a_id: i64, repo_b_id: i64) -> SqlResult<()> {
         let (a, b) = normalize_pair(repo_a_id, repo_b_id);
         let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let tx = conn.unchecked_transaction()?;
+        if tx.execute(
             "DELETE FROM peer_links WHERE repo_a_id = ?1 AND repo_b_id = ?2",
             rusqlite::params![a, b],
-        )?;
-        Ok(())
+        )? != 0
+        {
+            tx.execute(
+                "DELETE FROM settings WHERE key = ?1 OR key GLOB ?2 OR key GLOB ?3
+                    OR key GLOB ?4 OR key GLOB ?5 OR key GLOB ?6 OR key GLOB ?7",
+                [
+                    format!("inoutbox_peers/v1/{a}/{b}"),
+                    format!("inoutbox_reply/v1/{a}/{b}/*"),
+                    format!("inoutbox_reply/v1/{b}/{a}/*"),
+                    format!("inoutbox_pair/v1/{a}/{b}/*"),
+                    format!("inoutbox_pair/v1/{b}/{a}/*"),
+                    format!("inoutbox_replica/{a}/{b}/*"),
+                    format!("inoutbox_replica/{b}/{a}/*"),
+                ],
+            )?;
+        }
+        tx.commit()
     }
 
     /// All explicit links, newest first.

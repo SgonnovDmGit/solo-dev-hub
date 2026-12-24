@@ -3,7 +3,9 @@
 
 use crate::db::AppDb;
 use crate::git_ops::cached_git;
-use crate::models::{ParticipantActivity, SharedDisableResult, SharedMergeResult, SharedPreflight};
+use crate::models::{
+    IgnoreFix, ParticipantActivity, SharedDisableResult, SharedMergeResult, SharedPreflight,
+};
 use crate::sync::shared;
 use crate::sync::shared_structure::{ApproveJoinResult, JoinRequest, ProjectStructure};
 use tauri::State;
@@ -18,17 +20,23 @@ pub fn shared_mode_preflight(db: State<AppDb>, repo_id: i64) -> Result<SharedPre
     shared::shared_mode_preflight(&db, &need_git()?, repo_id)
 }
 
-/// Switch shared mode on. Errors when the repo has no project / dev branch, the
-/// login is unknown, or `.gitignore` lines still ignore shared files and
-/// `remove_lines` is false; with `remove_lines` those exact lines are removed.
-/// The commit and the push happen on the next sync.
+/// A changed proposal requires a fresh confirmation, even for an empty set.
 #[tauri::command(async)]
 pub fn enable_shared_mode(
     db: State<AppDb>,
     repo_id: i64,
-    remove_lines: bool,
-) -> Result<(), String> {
-    shared::enable_shared_mode(&db, &need_git()?, repo_id, remove_lines)
+    snapshot_id: String,
+) -> Result<Option<SharedPreflight>, String> {
+    shared::enable_confirmed(&db, &need_git()?, repo_id, &snapshot_id, false)
+}
+
+#[tauri::command(async)]
+pub fn fix_inoutbox_ignore(
+    db: State<AppDb>,
+    repo_id: i64,
+    snapshot_id: String,
+) -> Result<IgnoreFix, String> {
+    shared::fix_inoutbox_ignore(&db, &need_git()?, repo_id, &snapshot_id)
 }
 
 /// T-000227: store the outcome of a GitHub administrator check made by the

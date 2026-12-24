@@ -1,15 +1,13 @@
 <script lang="ts">
   import {
-    listSharedTopology, listTopologyEvidenceRequests, topologyPublicationStatus,
-    type SharedTopologyView, type TopologyEvidenceRequest,
+    listTopologyEvidenceRequests, topologyPublicationStatus, type TopologyEvidenceRequest,
   } from '$lib/api/tauri-commands';
-  import { tStore, type TranslationKey } from '$lib/i18n';
+  import { tStore } from '$lib/i18n';
   import { sharedStates } from '$lib/stores/shared';
   import { approvePrivateTopology } from '$lib/stores/topology-evidence';
   import ConfirmDialog from './ConfirmDialog.svelte';
 
-  let { projectId = null, repoId = null }: { projectId?: number | null; repoId?: number | null } = $props();
-  let rows = $state<SharedTopologyView[]>([]);
+  let { projectId }: { projectId: number } = $props();
   let review = $state<TopologyEvidenceRequest | null>(null);
   let confirm = $state<TopologyEvidenceRequest | null>(null);
   let approving = $state(false);
@@ -34,12 +32,11 @@
   }
 
   $effect(() => {
-    const scope = { projectId, repoId };
+    const id = projectId;
     void $sharedStates;
     generation++;
     let live = true;
     let busy = false;
-    rows = [];
     review = null;
     confirm = null;
     approving = false;
@@ -48,22 +45,16 @@
       if (busy) return;
       busy = true;
       try {
-        const [next, status] = await Promise.all([
-          listSharedTopology(scope.projectId, scope.repoId),
-          topologyPublicationStatus(scope.repoId, scope.projectId),
-        ]);
-        const requests = scope.projectId !== null && status === 'approval_required'
+        const status = await topologyPublicationStatus(null, id);
+        const requests = live && status === 'approval_required'
           ? await listTopologyEvidenceRequests()
           : [];
         if (live) {
-          rows = next;
-          review = requests.find(request => request.project_id === scope.projectId && request.private_anchor_review) ?? null;
+          review = requests.find(request => request.project_id === id && request.private_anchor_review) ?? null;
           if (confirm && review?.request_id !== confirm.request_id) confirm = null;
         }
       } catch {
-        // A transient IPC/DB failure must not present a cached source as current.
         if (live) {
-          rows = rows.map(row => ({ ...row, unavailable_reason: row.unavailable_reason ?? 'refresh' }));
           review = null;
           confirm = null;
         }
@@ -78,42 +69,15 @@
   });
 </script>
 
-{#if rows.length || review || approvalError}
-  <section aria-label={$tStore('project.sharedTopology')}>
-    <h3>{$tStore('project.sharedTopology')}</h3>
+{#if review || approvalError}
+  <div class="publication-review">
     {#if review}
       <button class="review" disabled={approving} onclick={() => { confirm = review; }}>
         {$tStore('project.topologyReview')}
       </button>
     {/if}
     {#if approvalError}<p class="state" role="alert">{$tStore('project.topologyReviewError')}</p>{/if}
-    {#each rows as row (`${row.identity.owner}/${row.identity.pointer.project_uuid}:${row.source_repo}`)}
-      <div class="source">
-        <div class="heading">
-          <strong>{row.display_name}</strong>
-          <span class="source-name">{row.source_repo}</span>
-          {#if row.unavailable_reason}
-            <span class="state" title={row.unavailable_reason === 'refresh' ? undefined : row.unavailable_reason}>
-              {$tStore('project.sharedTopologyUnavailable')}
-            </span>
-          {/if}
-        </div>
-        <div class="provenance" title={row.anchor_revision}>
-          {row.identity.pointer.anchor} · {row.identity.pointer.dev_ref}
-        </div>
-        {#if row.parts.length || row.microservices.length}
-          <ul>
-            {#each row.parts as part (part.github)}
-              <li>{$tStore(`role.${part.role}` as TranslationKey)}: <span>{part.github}</span></li>
-            {/each}
-            {#each row.microservices as edge (edge.microservice_server)}
-              <li>{edge.name} <span>{edge.microservice_server}</span></li>
-            {/each}
-          </ul>
-        {/if}
-      </div>
-    {/each}
-  </section>
+  </div>
 {/if}
 
 {#if confirm?.private_anchor_review}
@@ -131,15 +95,9 @@
 {/if}
 
 <style>
-  section { margin-block: 12px; }
-  h3 { font-size: 13px; margin-block: 0 8px; color: var(--text); }
-  .source { padding-block: 8px; border-top: 1px solid var(--border); }
-  .heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; }
-  .source-name, .provenance, li > span { color: var(--text-muted); }
-  .state, .provenance { font-size: 12px; }
-  .state { color: var(--text-muted); }
+  .publication-review { margin-block: 12px; }
+  .state { font-size: 12px; color: var(--text-muted); }
   ul { padding-inline-start: 20px; margin-block: 6px 0; }
-  li > span { margin-inline-start: 4px; }
   .review { color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 4px; padding: 5px 8px; cursor: pointer; }
   .review-repos { max-height: 35vh; overflow: auto; margin-block-end: 12px; }
 </style>

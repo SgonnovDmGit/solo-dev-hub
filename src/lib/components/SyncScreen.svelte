@@ -1,13 +1,15 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
+  import { listen } from '@tauri-apps/api/event';
   import { selectedProjectId, currentScreen } from '$lib/stores/ui';
   import { addToast } from '$lib/stores/ui';
-  import { allRepos } from '$lib/stores/repos';
+  import { sharedStates } from '$lib/stores/shared';
   import { projects } from '$lib/stores/projects';
   import { tStore } from '$lib/i18n';
   import { listProjectRequirements, confirmRequirement, listCodexEdges, listPeerChannels } from '$lib/api/tauri-commands';
   import { runProjectSync } from '$lib/sync-run';
   import RemoteReqRequests from './RemoteReqRequests.svelte';
-  import { getDisplayName, type RequirementInfo, type CodexEdgeInfo, type PeerChannelInfo } from '$lib/types';
+  import type { RequirementInfo, CodexEdgeInfo, PeerChannelInfo } from '$lib/types';
 
   let requirements = $state<RequirementInfo[]>([]);
   let codexEdges = $state<CodexEdgeInfo[]>([]);
@@ -23,64 +25,69 @@
     $projects.find((p) => p.id === projectId)?.name ?? ''
   );
 
+  let request = 0;
+  let scope = 0;
   async function loadRequirements() {
-    if (!projectId) return;
-    loading = true;
+    const id = projectId;
+    const ticket = ++request;
+    if (!id) return;
+    const current = () => ticket === request && id === projectId;
     try {
       // T-000173/193: load REQ pairs + codex broadcast edges + peer channels.
-      [requirements, codexEdges, peerChannels] = await Promise.all([
-        listProjectRequirements(projectId),
-        listCodexEdges(projectId),
-        listPeerChannels(projectId),
+      const result = await Promise.all([
+        listProjectRequirements(id),
+        listCodexEdges(id),
+        listPeerChannels(id),
       ]);
+      if (current()) [requirements, codexEdges, peerChannels] = result;
     } catch (e) {
-      addToast(String(e), 'error');
+      if (current()) addToast(String(e), 'error');
     } finally {
-      loading = false;
+      if (current()) loading = false;
     }
   }
 
-  // P8 review-fix: reactive on projectId so navigating to SyncScreen for a
-  // different project (without unmount) reloads its requirements instead
-  // of showing stale data from the previous project. Mirrors the pattern
-  // used in TasksTab and RepoChangelogTab.
   $effect(() => {
-    if (projectId) loadRequirements();
+    scope++;
+    requirements = [];
+    codexEdges = [];
+    peerChannels = [];
+    loading = !!projectId;
+    return () => { request++; scope++; };
+  });
+
+  // refreshAfterSync publishes a new map for manual and automatic actions.
+  // Background continuations also notify when the changed endpoint is a neighbour.
+  $effect(() => {
+    void $sharedStates;
+    void loadRequirements();
+  });
+  onMount(() => {
+    const stop = listen('shared-data-imported', () => { void loadRequirements(); })
+      .catch(() => undefined);
+    return () => { void stop.then(fn => fn?.()); };
   });
 
   async function handleSync() {
     if (!projectId) return;
     syncing = true;
     try {
-      const result = await runProjectSync(projectId);
-      if (result) await loadRequirements();
+      await runProjectSync(projectId);
     } finally {
       syncing = false;
     }
   }
 
-  function findRepoId(name: string): number | null {
-    // `name` here is RequirementInfo.source_repo, which Rust populates from
-    // Repository::display_name() — the last segment of github_name (e.g.
-    // "web-app-client", not "owner/web-app-client"). Matching against
-    // r.github_name directly would fail for every GitHub-backed repo.
-    const repo = $allRepos.find(r => getDisplayName(r) === name);
-    return repo ? repo.id : null;
-  }
-
   async function handleConfirm(req: RequirementInfo) {
-    if (!projectId) return;
-    const sourceRepoId = findRepoId(req.source_repo);
-    const targetRepoId = findRepoId(req.target_repo);
-    if (sourceRepoId === null || targetRepoId === null) {
-      addToast(`Cannot resolve repo for ${req.filename}: ${req.source_repo} → ${req.target_repo}`, 'error');
-      return;
-    }
+    const id = projectId;
+    if (!id || !req.expected_revision) return;
+    const view = scope;
+    const current = () => view === scope && projectId === id;
     try {
-      // C1 review-fix: pass both source AND target IDs. Earlier the backend
-      // iterated all connected microservices and deleted from any whose
-      // filename matched — collided NNNs across MSes erased sibling pairs.
-      const outcome = await confirmRequirement(projectId, req.filename, sourceRepoId, targetRepoId);
+      const outcome = await confirmRequirement(
+        id, req.filename, req.source_repo_id, req.target_repo_id, req.expected_revision,
+      );
+      if (!current()) return;
       if (outcome !== 'confirmed') {
         const key = outcome === 'queued' ? 'sync.confirmQueued' : 'sync.confirmWaitingForSource';
         addToast(`${req.filename}: ${$tStore(key)}`);
@@ -91,11 +98,14 @@
       // exists. Filtering keeps surrounding DOM stable so scroll position is preserved.
       requirements = requirements.filter(r =>
         !(r.filename === req.filename
-          && r.source_repo === req.source_repo
-          && r.target_repo === req.target_repo)
+          && r.source_repo_id === req.source_repo_id
+          && r.target_repo_id === req.target_repo_id
+          && r.expected_revision === req.expected_revision)
       );
     } catch (e) {
-      addToast(String(e), 'error');
+      if (current()) addToast(String(e), 'error');
+    } finally {
+      if (current()) void loadRequirements();
     }
   }
 
@@ -220,7 +230,7 @@
           <div class="source-group">
             <div class="source-header">{sourceRepo}</div>
             <div class="req-list">
-              {#each reqs as req (req.filename + req.source_repo)}
+              {#each reqs as req (`${req.source_repo_id}:${req.target_repo_id}:${req.filename}`)}
                 <div class="req-row">
                   <div class="req-info">
                     <span class="req-filename">{req.filename}</span>
@@ -231,7 +241,7 @@
                       <span class="badge badge-impl" title={$tStore('sync.willAutoClose')}>&#8987; impl</span>
                     {/if}
                     <span class="badge {statusClass(req.status)}">{statusLabel(req.status)}</span>
-                    {#if req.status === 'responded'}
+                    {#if req.status === 'responded' && req.expected_revision}
                       <button class="action-btn confirm-btn" onclick={() => handleConfirm(req)} title={$tStore('sync.confirm')}>
                         &#10003;
                       </button>
@@ -279,7 +289,7 @@
           <div class="source-group">
             <div class="source-header">{sourceRepo}</div>
             <div class="req-list">
-              {#each reqs as req (req.filename + req.target_repo)}
+              {#each reqs as req (`${req.source_repo_id}:${req.target_repo_id}:${req.filename}`)}
                 <div class="req-row">
                   <div class="req-info">
                     <span class="req-filename">{req.filename}</span>
@@ -290,7 +300,7 @@
                       <span class="badge badge-impl" title={$tStore('sync.willAutoClose')}>&#8987; impl</span>
                     {/if}
                     <span class="badge {statusClass(req.status)}">{statusLabel(req.status)}</span>
-                    {#if req.status === 'responded'}
+                    {#if req.status === 'responded' && req.expected_revision}
                       <button class="action-btn confirm-btn" onclick={() => handleConfirm(req)} title={$tStore('sync.confirm')}>
                         &#10003;
                       </button>

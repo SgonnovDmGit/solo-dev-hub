@@ -19,6 +19,8 @@ pub mod merge_by_id;
 pub mod peer_channels;
 pub mod project_md;
 pub mod project_sync;
+pub(crate) mod published_peers;
+pub(crate) mod reply_proof;
 pub mod requirements;
 pub mod rule_canon;
 pub mod rule_proposals;

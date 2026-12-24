@@ -1,9 +1,14 @@
 import { get } from 'svelte/store';
 import { locale, tf, type Locale } from '$lib/i18n';
 import { translations, type TranslationKey } from '$lib/i18n/translations';
-import { addToast } from '$lib/stores/ui';
+import { addToast, toasts, type ToastAction } from '$lib/stores/ui';
 import { removeUnknownSkillMarker } from '$lib/api/tauri-commands/templates';
-import type { SyncIssue } from '$lib/types';
+import { fixInoutboxIgnore } from '$lib/api/tauri-commands/sync';
+import type { IgnoreProposal, SyncIssue } from '$lib/types';
+
+function ignoreLines(p: IgnoreProposal): string {
+  return p.lines.map(l => `${p.source}:${l.line_no} — ${l.text}`).join('\n');
+}
 
 /**
  * T-000198: one translated line for one sync issue. The template comes from
@@ -46,7 +51,10 @@ export function formatSyncIssue(issue: SyncIssue, loc: Locale = get(locale)): st
   if (!template.includes('{target}') && target) {
     line += ` (${target})`;
   }
-  if (template.includes('{detail}')) {
+  if (issue.ignore) {
+    line = fill(line, '{detail}', ignoreLines(issue.ignore));
+    if (!issue.ignore.snapshot_id) line += ` ${table['syncIssue.ignore.manual']}`;
+  } else if (template.includes('{detail}')) {
     line = fill(line, '{detail}', issue.detail ?? '');
   } else if (issue.detail) {
     line += `: ${issue.detail}`;
@@ -96,6 +104,70 @@ function toastUnknownSkillRemoval(issue: SyncIssue): void {
   });
 }
 
+function ignoreAction(subject: string, proposal: IgnoreProposal): ToastAction | undefined {
+  const { repo_id: repoId, snapshot_id: snapshot } = proposal;
+  if (!snapshot) return;
+  return {
+    label: tf('syncIssue.ignore.button'),
+    confirmTitle: tf('syncIssue.ignore.title'),
+    confirmMessage: tf('syncIssue.ignore.confirm', subject, ignoreLines(proposal)),
+    run: async () => {
+      try {
+        const result = await fixInoutboxIgnore(repoId, snapshot);
+        // Do not replace a more recent Sync's action with a late reply.
+        if (!get(toasts).some(t => t.ignore?.repoId === repoId && t.ignore.snapshot === snapshot)) return true;
+        toasts.update(list => list.filter(t => t.ignore?.repoId !== repoId));
+        if (!result.changed) {
+          addToast(tf('syncIssue.ignore.stale', subject), 'info');
+        } else if (result.issues.length) {
+          addToast(tf('syncIssue.ignore.recheck', subject), 'info');
+        } else {
+          addToast(tf('syncIssue.ignore.changed', subject), 'success');
+        }
+        toastSyncIssues('{0}', result.issues, 'warning');
+        return true;
+      } catch {
+        addToast(tf('syncIssue.ignore.failed', subject), 'error');
+        return false;
+      }
+    },
+  };
+}
+
+/** Unlike a session-long seen set, a closed warning is eligible again. A
+ * replacement gets a new toast ID so an open ConfirmDialog never silently
+ * changes the action the user was about to confirm. */
+function ignoreRepo(issue: SyncIssue): number | undefined {
+  return issue.ignore?.repo_id ?? (issue.code === 'inoutbox_ignore_check_failed' ? issue.repo_id : undefined);
+}
+
+function toastIgnoreIssues(issues: SyncIssue[]): void {
+  const pending = new Map<string, SyncIssue>();
+  const repos = new Set<number>();
+  for (const issue of issues) {
+    const repoId = ignoreRepo(issue);
+    if (repoId == null) continue;
+    repos.add(repoId);
+    const p = issue.ignore;
+    pending.set(JSON.stringify([repoId, p?.source, p?.lines.map(l => [l.line_no, l.text])]), issue);
+  }
+  if (!pending.size) return;
+  toasts.update(list => list.filter(t => {
+    if (!t.ignore || !repos.has(t.ignore.repoId)) return true;
+    const issue = pending.get(t.ignore.key);
+    if (!issue || t.ignore.snapshot !== issue.ignore?.snapshot_id || t.message !== formatSyncIssue(issue)) return false;
+    pending.delete(t.ignore.key);
+    return true;
+  }));
+  for (const [key, issue] of pending) {
+    const p = issue.ignore;
+    addToast(formatSyncIssue(issue), 'warning', {
+      ignore: { repoId: ignoreRepo(issue)!, key, snapshot: p?.snapshot_id },
+      action: p && ignoreAction(issue.subject, p),
+    });
+  }
+}
+
 /**
  * T-000263: the issues of a pass as toasts. Actionable ones (a stale
  * `.approved` marker today) become individual toasts carrying their action;
@@ -105,10 +177,11 @@ function toastUnknownSkillRemoval(issue: SyncIssue): void {
  */
 export function toastSyncIssues(template: string, issues: SyncIssue[], type: 'error' | 'warning'): void {
   const visible = visibleSyncIssues(issues);
+  toastIgnoreIssues(visible);
   for (const issue of visible.filter(isMarkerRemovalActionable)) {
     toastUnknownSkillRemoval(issue);
   }
-  const plain = visible.filter((i) => !isMarkerRemovalActionable(i));
+  const plain = visible.filter((i) => ignoreRepo(i) == null && !isMarkerRemovalActionable(i));
   if (plain.length === 0) return;
   addToast(template.replace('{0}', formatSyncIssues(plain)), type);
 }
@@ -136,6 +209,11 @@ export function visibleSyncIssues(issues: SyncIssue[], background = false): Sync
       case 'migration_left_in_place':
         console.warn('Sync diagnostic:', issue);
         return false;
+      case 'inoutbox_ignored':
+      case 'inoutbox_ignore_risk':
+      case 'inoutbox_ignore_check_failed':
+        if (background) console.debug('InOutBox ignore diagnostic:', issue);
+        return !background;
       case 'no_local_path':
       case 'center_lane_conflict':
       case 'missing_counterpart':

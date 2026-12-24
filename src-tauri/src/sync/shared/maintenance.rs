@@ -95,6 +95,19 @@ pub(super) fn defer_project(pass: &RepoPass, project: i64) {
     );
 }
 
+pub(super) fn defer_neighbor(repo: &Repository, root: &Path, login: &str, project: i64) {
+    DEFERRED.lock().unwrap().insert(
+        (repo.id, project),
+        DeferredProject {
+            root: root.to_owned(),
+            generation: lifecycle_generation(repo.id, root),
+            login: login.to_owned(),
+            github: repo.github_name.clone(),
+            assignment: repo.project_id,
+        },
+    );
+}
+
 pub(super) fn forget_project(repo: i64, project: i64) {
     DEFERRED.lock().unwrap().remove(&(repo, project));
 }
@@ -128,8 +141,7 @@ pub(crate) fn resume_verified_projects(db: &AppDb, id: i64, home: Option<PathBuf
             || repo.github_name != job.github
             || repo.project_id != job.assignment
             || db.github_login().as_ref() != Some(&job.login)
-            || (repo.project_id != Some(project)
-                && !crate::sync::project_sync::local_req_git_neighbors(db, project).contains(&id))
+            || (repo.project_id != Some(project) && !super::exchange::connected(db, project, id))
         {
             continue;
         }
@@ -1327,6 +1339,10 @@ pub(in crate::sync) fn verify_bound_origin(
     if cfg!(test) {
         return Ok(()); // the origin in the isolated fixtures is local
     }
+    verify_origin_urls(git, root, github)
+}
+
+pub(super) fn verify_origin_urls(git: &GitBinary, root: &Path, github: &str) -> Result<(), String> {
     for args in [
         &["remote", "get-url", "--all", "origin"][..],
         &["remote", "get-url", "--all", "--push", "origin"][..],
@@ -1335,10 +1351,18 @@ pub(in crate::sync) fn verify_bound_origin(
             git_sync::run_ok(git, root, args).map_err(|_| "cannot resolve the bound origin")?;
         let urls = std::str::from_utf8(&out.stdout).map_err(|_| "invalid bound origin")?;
         let mut urls = urls.lines();
-        if !urls
-            .next()
-            .is_some_and(|url| crate::git_ops::remote_matches_github(url, github))
-            || urls.next().is_some()
+        if !urls.next().is_some_and(|url| {
+            // The two-install harness binds both clones to this exact
+            // sibling. Exercise URL count and repointing checks in tests.
+            #[cfg(test)]
+            if root
+                .parent()
+                .is_some_and(|p| p.join("origin.git") == Path::new(url))
+            {
+                return true;
+            }
+            crate::git_ops::remote_matches_github(url, github)
+        }) || urls.next().is_some()
         {
             return Err("origin does not match the single bound GitHub repository".into());
         }
@@ -1445,6 +1469,27 @@ pub(super) fn require_published_at(
     head: &str,
 ) -> Result<PublishedChronology, String> {
     verify_repo_origin(git, root, repo)?;
+    let (published, pinned) = require_published_refs(db, git, repo, root)?;
+    require_committed_worktree_marker(git, root)?;
+    if protocol_blob(git, root, head)?.as_deref() != Some(&published.marker) {
+        return Err(chronology_wait(format!(
+            "{PROTOCOL_PATH}: checkout awaits the canonical marker"
+        )));
+    }
+    if published.origin.compact() && !pinned.values().any(|oid| oid == head) {
+        require_compact_addresses(git, root, head)?;
+    }
+    Ok(published)
+}
+
+/// The caller verifies the bound origin. Only the writer additionally
+/// requires a matching checkout and worktree marker.
+pub(super) fn require_published_refs(
+    db: &AppDb,
+    git: &GitBinary,
+    repo: &Repository,
+    root: &Path,
+) -> Result<(PublishedChronology, BTreeMap<String, String>), String> {
     let state = db.get_shared_state(repo.id).map_err(|e| e.to_string())?;
     let dev = ss::read_shared_import(db, repo.id)
         .pinned_dev_branch
@@ -1478,7 +1523,6 @@ pub(super) fn require_published_at(
         minimum_for_marker(git, root, &marker)?,
     )
     .map_err(chronology_wait)?;
-    require_committed_worktree_marker(git, root)?;
     for (branch, oid) in &pinned {
         origin.check_held_tip(git, root, Some(branch), oid)?;
         if protocol_blob(git, root, oid)?.as_deref() != Some(&marker) {
@@ -1490,20 +1534,15 @@ pub(super) fn require_published_at(
             require_compact_addresses(git, root, oid)?;
         }
     }
-    if protocol_blob(git, root, head)?.as_deref() != Some(&marker) {
-        return Err(chronology_wait(format!(
-            "{PROTOCOL_PATH}: checkout awaits the canonical marker"
-        )));
-    }
-    if origin.compact() && !pinned.values().any(|oid| oid == head) {
-        require_compact_addresses(git, root, head)?;
-    }
-    Ok(PublishedChronology {
-        marker,
-        structure: s,
-        origin,
-        heads: pinned.into_values().collect(),
-    })
+    Ok((
+        PublishedChronology {
+            marker,
+            structure: s,
+            origin,
+            heads: pinned.values().cloned().collect(),
+        },
+        pinned,
+    ))
 }
 
 pub(super) fn cancel_enrollment(db: &AppDb, id: i64) -> Result<(), String> {

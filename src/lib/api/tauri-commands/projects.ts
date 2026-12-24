@@ -11,25 +11,6 @@ export async function listProjects(): Promise<Project[]> {
   return invoke<Project[]>('list_projects');
 }
 
-export interface SharedTopologyView {
-  identity: {
-    owner: string;
-    pointer: { format: number; project_uuid: string; anchor: string; dev_ref: string };
-  };
-  anchor_revision: string;
-  source_revision: string;
-  unavailable_reason: string | null;
-  source_repo: string;
-  source_role: string | null;
-  display_name: string;
-  parts: { github: string; role: string }[];
-  microservices: { server: string; microservice_server: string; name: string }[];
-}
-
-export function listSharedTopology(projectId: number | null, repoId: number | null): Promise<SharedTopologyView[]> {
-  return invoke('list_shared_topology', { projectId, repoId });
-}
-
 export interface TopologyEvidenceRequest {
   request_id: string;
   account: string;

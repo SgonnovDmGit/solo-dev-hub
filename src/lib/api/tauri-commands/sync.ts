@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import type { IgnoreFix } from '$lib/types';
 import { refreshProposalsSummary } from '$lib/stores/proposals';
 import type { SyncResult, RequirementInfo, RepoRename, CodexEdgeInfo, PeerChannelInfo, InitDocsOutcome, SyncGlobalClaudeResult, SharedPreflight, SharedMergeResult, SharedDisableResult, ApproveJoinResult, JoinRequest, ProjectStructure, ParticipantActivity, ChronologyStatus } from '$lib/types';
 
@@ -13,8 +14,8 @@ export async function initDocsForRepo(repoId: number): Promise<InitDocsOutcome> 
   return invoke<InitDocsOutcome>('init_docs_for_repo', { repoId });
 }
 
-export async function syncProject(projectId: number, focusRepo?: number): Promise<SyncResult> {
-  const result = await invoke<SyncResult>('sync_project', { projectId, focusRepo });
+export async function syncProject(projectId: number, focusRepo?: number, automatic = false): Promise<SyncResult> {
+  const result = await invoke<SyncResult>('sync_project', { projectId, focusRepo, automatic });
   void refreshProposalsSummary();
   return result;
 }
@@ -48,8 +49,9 @@ export async function confirmRequirement(
   filename: string,
   sourceRepoId: number,
   targetRepoId: number,
+  expectedRevision: string,
 ): Promise<'confirmed' | 'queued' | 'waiting_for_source'> {
-  return invoke('confirm_requirement', { projectId, filename, sourceRepoId, targetRepoId });
+  return invoke('confirm_requirement', { projectId, filename, sourceRepoId, targetRepoId, expectedRevision });
 }
 
 // ── Rename log (F-033) ────────────────────────────────────────────────────────
@@ -90,10 +92,13 @@ export async function setSharedAdminVerified(repoFullName: string, login: string
   return invoke<boolean>('set_shared_admin_verified', { repoFullName, login, admin });
 }
 
-/** Owner: switch shared mode on. Rejects when blocking .gitignore lines remain
- *  and `removeLines` is false; with it, exactly those lines are removed. */
-export async function enableSharedMode(repoId: number, removeLines: boolean): Promise<void> {
-  return invoke<void>('enable_shared_mode', { repoId, removeLines });
+/** A changed preflight must be shown again, even when the first was empty. */
+export async function enableSharedMode(repoId: number, snapshotId: string): Promise<SharedPreflight | null> {
+  return invoke<SharedPreflight | null>('enable_shared_mode', { repoId, snapshotId });
+}
+
+export async function fixInoutboxIgnore(repoId: number, snapshotId: string): Promise<IgnoreFix> {
+  return invoke<IgnoreFix>('fix_inoutbox_ignore', { repoId, snapshotId });
 }
 
 /** T-000243: the owner's per-repo `docs/superpowers/` switch (the checkbox

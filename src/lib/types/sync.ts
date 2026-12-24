@@ -39,6 +39,9 @@ export const SYNC_ISSUE_CODES = [
   'shared_clock_degraded',
   'shared_chronology_deferred',
   'shared_checkout_branch',
+  'inoutbox_ignored',
+  'inoutbox_ignore_risk',
+  'inoutbox_ignore_check_failed',
   'clone_target_invalid',
   'clone_failed',
   'clone_attach_failed',
@@ -71,6 +74,7 @@ export interface SyncIssue {
   /** T-000263: the repo an actionable issue can be acted on in
    *  (`rule_unknown_skill` today); absent on every other code. */
   repo_id?: number;
+  ignore?: IgnoreProposal;
 }
 
 export interface SyncResult {
@@ -120,8 +124,11 @@ export interface RequirementInfo {
   status: string;
   source_repo: string;
   target_repo: string;
-  /** B-000018: true для reverse-lookup строк со стороны ms-проекта (sender — parent server,
-   * recipient — текущий ms). UI скрывает ✓-кнопку для них. */
+  source_repo_id: number;
+  target_repo_id: number;
+  /** Present only when this installation may confirm the displayed reply. */
+  expected_revision: string | null;
+  /** A parent server's request as seen from a microservice project. */
   is_reverse_lookup?: boolean;
   /** F-000039: true когда sender положил рядом `REQ-NNN_slug.impl.md` (пара будет
    * авто-закрыта на следующем sync). */
@@ -218,8 +225,22 @@ export interface IgnoreLine {
 /** What must be settled before shared mode can be switched on (`SharedPreflight`). */
 export interface SharedPreflight {
   blocking_lines: IgnoreLine[];
+  manual_rules: string[];
+  snapshot_id: string;
   missing_project: boolean;
   missing_dev_branch: boolean;
+}
+
+export interface IgnoreProposal {
+  repo_id: number;
+  source: string;
+  lines: IgnoreLine[];
+  snapshot_id?: string;
+}
+
+export interface IgnoreFix {
+  changed: boolean;
+  issues: SyncIssue[];
 }
 
 /** Result of the "merge" button (`SharedMergeResult`). */

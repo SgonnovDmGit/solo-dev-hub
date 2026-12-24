@@ -4,6 +4,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 
 ## [Unreleased]
 
+## [1.26.6] — 2026-12-25
+
+### Fixed
+- InOutBox delivers documents from the owner's and contributors' published branches without switching the sender's branch. One Sync can publish a request or reply and deliver it to a ready recipient. If the source is unavailable, delivered copies stay in place (T-000319).
+- Shared repositories check Git's effective ignore rules before publishing InOutBox files. A confirmed repair removes only the exact user rules shown in the warning (T-000321).
+- Release publication follows the GitHub draft by ID and checks the result of interrupted uploads without repeating a write (T-000329).
+
+### Changed
+- Removed the read-only owner project summary from repository cards and the project's Connections tab. The assigned project and role remain visible (T-000330).
+
 ## [1.26.5] — 2026-12-24
 
 ### Changed

@@ -26,6 +26,8 @@ export interface Toast {
   /** T-000263: an action the toast offers next to its text (a stale
    *  `.approved` marker's deletion today). */
   action?: ToastAction;
+  /** Only open InOutBox warnings participate in proposal replacement. */
+  ignore?: { repoId: number; key: string; snapshot?: string };
 }
 
 let toastCounter = 0;
@@ -53,9 +55,9 @@ export function goBack(): void {
 }
 export const toasts = writable<Toast[]>([]);
 
-export function addToast(message: string, type: ToastType = 'info', opts?: { persist?: boolean; action?: ToastAction }): void {
+export function addToast(message: string, type: ToastType = 'info', opts?: { persist?: boolean; action?: ToastAction; ignore?: Toast['ignore'] }): void {
   const id = ++toastCounter;
-  toasts.update((list) => [...list, { id, message, type, action: opts?.action }]);
+  toasts.update((list) => [...list, { id, message, type, action: opts?.action, ignore: opts?.ignore }]);
 
   // B-000027: errors/warnings persist until the user dismisses them (they may be
   // long and need reading/copying). Transient success/info auto-dismiss after 5s.

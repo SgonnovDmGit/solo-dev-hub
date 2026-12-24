@@ -248,6 +248,7 @@ pub fn run() {
             // F-000044: shared (contributor-mode) repos
             commands::shared::shared_mode_preflight,
             commands::shared::enable_shared_mode,
+            commands::shared::fix_inoutbox_ignore,
             commands::shared::set_repo_share_specs,
             commands::shared::set_repo_rule_proposals_mode,
             commands::shared::set_shared_admin_verified,
