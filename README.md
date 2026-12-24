@@ -125,10 +125,10 @@ npm run tauri dev          # local dev with hot reload
 ### Tests
 
 ```bash
-cd src-tauri && cargo test --lib   # fast default: ~982 Rust tests, ~6 min
-cd src-tauri && cargo test --lib -- --include-ignored --skip db::migrations::tests::export_fresh_schema_db
-                                    # full set (~1271 tests), what CI runs (~1 min on Linux, ~40 min on Windows: git spawns)
-npm test                            # vitest frontend (~224 tests)
+cargo test --manifest-path src-tauri/Cargo.toml --lib  # default Rust suite
+# Full Linux CI suite. Git-heavy tests can take much longer on Windows.
+cargo test --manifest-path src-tauri/Cargo.toml --lib -- --include-ignored --skip db::migrations::tests::export_fresh_schema_db
+npm test                            # frontend (Vitest)
 npm run check                       # svelte-check
 ```
 
@@ -155,6 +155,7 @@ Start with [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — the layer map, the l
 
 **Shipped**
 
+- **v1.26.5** *(2026-12-24)* — enrolled contributors recover their project and role without reapplying. Builds run on Gitea Actions; updates still come from GitHub Releases.
 - **v1.26.4** *(2026-12-20)* — shared Sync uses the saved SDH token. Join requests and approvals retry in the background without a separate Git sign-in.
 - **v1.26.3** *(2026-12-17)* — retry failed join requests in the background, keep Sync controls in place and accept ordinary receipts for the current announcement text. Server-only projects no longer need an admin client to receive practices.
 - **v1.26.2** *(2026-12-17)* — send a join request from the repository card before joining a project. Owners see requests as soon as the branch is fetched. Unrelated requirements can sync while older copies remain disputed.
