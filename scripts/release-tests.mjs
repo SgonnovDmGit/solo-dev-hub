@@ -5,12 +5,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { publish } from './publish-release.mjs';
-import { bundles, collect, digest, filesFor, identity } from './release-assets.mjs';
+import { bundles, collect, digest, filesFor, identity, repository } from './release-assets.mjs';
 import { checkRunners, giteaEndpoint, release } from './release.mjs';
 
 const build = { version: '1.2.3', tag: 'v1.2.3', commit: '1'.repeat(40), publish: true };
 const packages = bundles(build.version);
-const files = Object.fromEntries([...filesFor(Object.values(packages).flat()), 'latest.json'].map(name => [name, `hash:${name}`]));
+const inventory = version => Object.fromEntries([...filesFor(Object.values(bundles(version)).flat()), 'latest.json']
+  .map(name => [name, `hash:${name}`]));
+const files = inventory(build.version);
 
 test('Gitea credentials cannot follow a different server, owner or path', () => {
   const root = 'https://git.example.org/team';
@@ -68,64 +70,282 @@ function tempForAssembly(fault) {
   return root;
 }
 
-function stubGithub() {
-  const state = { writes: [], draft: null, commit: build.commit };
-  return {
-    state,
-    checkTag({ commit }) { assert.equal(state.commit, commit, 'Wrong GitHub tag'); },
-    find() { return state.draft; },
-    create(tag, body, prerelease) {
-      state.writes.push('create');
-      state.draft = { id: 1, tag_name: tag, draft: true, assets: [], body, prerelease };
-    },
-    upload(tag, names) {
-      state.writes.push('upload');
-      for (const name of names) {
-        state.draft.assets.push({ name, state: 'uploaded', digest: files[name] });
-        if (state.interrupt) throw new Error('upload interrupted');
+const api = `https://api.github.com/repos/${repository}`;
+const releases = `${api}/releases`;
+const list = `${releases}?per_page=100`;
+const pinned = `${releases}/731`;
+const uploads = `https://uploads.github.com/repos/${repository}/releases/731/assets?name=`;
+const tagSha = '2'.repeat(40);
+const names = Object.keys(files).sort();
+const uploaded = name => ({ name, state: 'uploaded', digest: files[name] });
+const json = (data, status = 200, headers) => Response.json(data, { status, headers });
+const lost = () => { throw new Error('private transport details'); };
+
+// Exercise the actual HTTP adapter, including pagination, without network, timers or CI credentials.
+function stubGithub(candidate = build) {
+  const hashes = inventory(candidate.version);
+  const state = {
+    calls: [], writes: [], waits: [], release: null, commit: candidate.commit,
+    run: () => publish(candidate, hashes, 'notes', client),
+  };
+  const client = {
+    token: 'private-token',
+    wait: ms => state.waits.push(ms),
+    readFile: path => Buffer.from(path),
+    fetch(url, options) {
+      url = String(url);
+      const { method, body } = options;
+      const name = url.startsWith(uploads) ? decodeURIComponent(url.slice(uploads.length)) : null;
+      const action = method === 'GET' ? url : method === 'PATCH' ? 'publish' : name ?? 'create';
+      state.calls.push({ url, options, action });
+      if (method !== 'GET') state.writes.push(action);
+      function accept() {
+        if (method === 'GET') {
+          if (url === `${api}/git/ref/tags/${candidate.tag}`) return json({ object: { type: 'tag', sha: tagSha } });
+          if (url === `${api}/git/tags/${tagSha}`) return json({ object: { type: 'commit', sha: state.commit } });
+          if (url === list) return json(state.release ? [state.release] : []);
+          if (url === pinned && state.release) return json(state.release);
+        }
+        if (method === 'POST' && url === releases) {
+          state.release = { ...JSON.parse(body), id: 731, assets: [], upload_url: 'https://other.example.org/' };
+          return json(state.release, 201);
+        }
+        if (method === 'POST' && name) {
+          const asset = { name, state: 'uploaded', digest: hashes[name] };
+          state.release.assets.push(asset);
+          return json(asset, 201);
+        }
+        if (method === 'PATCH' && url === pinned) {
+          Object.assign(state.release, JSON.parse(body));
+          return json(state.release);
+        }
+        return json('private unexpected route', 400);
       }
-    },
-    publish() {
-      state.writes.push('publish');
-      state.draft.draft = false;
+      return state.intercept?.(action, accept) ?? accept();
     },
   };
+  return state;
 }
 
-test('dispatch and mismatched GitHub tags never create a release', () => {
-  const client = stubGithub();
-  assert.throws(() => publish({ ...build, publish: false }, files, '', client), /tag push/);
-  client.state.commit = 'old';
-  assert.throws(() => publish(build, files, '', client), /Wrong GitHub tag/);
-  assert.deepEqual(client.state.writes, []);
-});
-
-test('interrupted draft resumes only missing files and a published release is immutable', () => {
-  const client = stubGithub();
-  client.state.interrupt = true;
-  const run = () => publish(build, files, 'notes', client);
-  assert.throws(run, /interrupted/);
-  assert.equal(client.state.draft.draft, true);
-  client.state.interrupt = false;
-  run();
-  run();
-  assert.equal(client.state.draft.assets.length, 13);
-  client.state.draft.assets[0].digest = 'different';
-  assert.throws(run, /Different GitHub bytes/);
-  assert.deepEqual(client.state.writes, ['create', 'upload', 'upload', 'publish']);
-});
-
-test('a silent partial upload or a moved tag cannot publish a draft', () => {
-  for (const partial of [true, false]) {
-    const client = stubGithub();
-    const upload = client.upload;
-    client.upload = (tag, names) => {
-      upload(tag, partial ? names.slice(1) : names);
-      if (!partial) client.state.commit = 'different';
-    };
-    assert.throws(() => publish(build, files, 'notes', client), /Incomplete|Wrong GitHub tag/);
-    assert.equal(client.state.draft.draft, true);
+test('dispatch, runner check, wrong tag and failed or ambiguous searches never create', async () => {
+  for (const flags of [{ publish: false }, { runnerCheck: true }]) {
+    const s = stubGithub({ ...build, ...flags });
+    await assert.rejects(s.run, /tag push/);
+    assert.deepEqual(s.calls, []);
   }
+  for (const failure of ['moved', 'lightweight', 'ambiguous', 'invalid', 'network', 'forbidden']) {
+    const s = stubGithub();
+    if (failure === 'moved') s.commit = 'old';
+    s.intercept = action => {
+      if (failure === 'lightweight') return json({ object: { type: 'commit', sha: build.commit } });
+      if (action !== list) return;
+      if (failure === 'ambiguous') return json([1, 2].map(id => ({ id, tag_name: build.tag })));
+      if (failure === 'invalid') return json([{ tag_name: build.tag, id: '../wrong' }]);
+      if (failure === 'network') lost();
+      return json('private body', 403);
+    };
+    await assert.rejects(s.run, error => !String(error).includes('private'));
+    assert.deepEqual(s.writes, []);
+  }
+});
+
+test('a created ID bypasses the stale list, survives temporary 404 and pins every upload and PATCH', async () => {
+  const s = stubGithub();
+  let reads = 0;
+  s.intercept = action => {
+    if (action === list) return json([]);
+    if (action === pinned && ++reads === 1) return json('not yet', 404);
+  };
+  await s.run();
+  assert.deepEqual(s.writes, ['create', ...names, 'publish']);
+  assert.equal(s.calls.filter(c => c.action === list).length, 1);
+  assert.equal(s.waits.length, 1);
+  for (const { url, options, action } of s.calls) {
+    assert.equal(options.redirect, 'error');
+    assert.equal(new Headers(options.headers).get('authorization'), 'Bearer private-token');
+    assert.ok(options.signal instanceof AbortSignal);
+    if (names.includes(action)) {
+      assert.equal(url, uploads + encodeURIComponent(action));
+      assert.equal(String(options.body), join('dist-ci/verified', action));
+    }
+  }
+  assert.equal(s.release.name, `Solo Dev Hub ${build.tag}`);
+  assert.equal(s.release.body, `notes\n\n<!-- sdh:${build.commit} -->`);
+  assert.equal(s.release.draft, false);
+  assert.deepEqual(s.release.assets, names.map(uploaded));
+});
+
+test('a lost create response polls every page for the exact tag, then reads the recovered ID', async () => {
+  const s = stubGithub();
+  const next = `${list}&page=2`;
+  let pages = 0;
+  s.intercept = (action, accept) => {
+    if (action === list) return json([{ id: 8, tag_name: `${build.tag}0` }], 200, { link: `<${next}>; rel="next"` });
+    if (action === next) return json(++pages < 3 ? [] : [s.release]);
+    if (action === 'create') { accept(); lost(); }
+  };
+  await s.run();
+  assert.deepEqual(s.calls.slice(2, 10).map(c => c.action), [list, next, 'create', list, next, list, next, pinned]);
+  assert.deepEqual(s.writes, ['create', ...names, 'publish']);
+});
+
+test('a missing POST ID uses read-only recovery and a foreign marker cannot be adopted', async () => {
+  for (const foreign of [false, true]) {
+    const s = stubGithub();
+    s.intercept = (action, accept) => {
+      if (action !== 'create') return;
+      accept();
+      if (foreign) s.release.body = 'private foreign notes';
+      return json({}, 201);
+    };
+    if (foreign) {
+      await assert.rejects(s.run, /731.*Not the SDH release/);
+      assert.deepEqual(s.writes, ['create']);
+    } else {
+      await s.run();
+      assert.deepEqual(s.writes, ['create', ...names, 'publish']);
+    }
+  }
+});
+
+test('a failed second page stops search; a Link target never receives credentials', async () => {
+  const s = stubGithub();
+  s.intercept = action => {
+    if (action === list) return json([], 200, { link: '<https://other.example.org/>; rel="next"' });
+    if (action === `${list}&page=2`) return json('private body', 503);
+  };
+  await assert.rejects(s.run, /v1\.2\.3.*search.*503/);
+  assert.deepEqual(s.calls.slice(2).map(c => c.url), [list, `${list}&page=2`]);
+  assert.deepEqual(s.writes, []);
+});
+
+test('exhausting create recovery reports stage, tag, commit and last status without replay or secrets', async () => {
+  for (const known of [true, false]) {
+    const s = stubGithub();
+    s.intercept = action => {
+      if (!known && action === 'create') lost();
+      if (action === pinned) return json('private body', 404);
+    };
+    await assert.rejects(s.run, ({ message }) => {
+      for (const value of ['create', build.tag, build.commit, known ? '731' : '200', known ? '404' : 'not found'])
+        assert.ok(message.includes(value), message);
+      assert.doesNotMatch(message, /private/);
+      return true;
+    });
+    assert.deepEqual(s.writes, ['create']);
+    assert.equal(s.waits.length, 5);
+  }
+});
+
+test('accepted uploads survive lost responses, conflicts and starter -> uploaded without repeated POST', async () => {
+  const s = stubGithub();
+  let pending = false;
+  s.intercept = (action, accept) => {
+    if (action === names[0]) { accept(); lost(); }
+    if (action === names[1]) { accept(); pending = true; return json('conflict', 422); }
+    if (action === pinned && pending) {
+      pending = false;
+      return json({ ...s.release, assets: [uploaded(names[0]), { name: names[1], state: 'starter' }] });
+    }
+  };
+  await s.run();
+  assert.deepEqual(s.writes, ['create', ...names, 'publish']);
+  assert.deepEqual(s.release.assets, names.map(uploaded));
+  assert.equal(s.waits.length, 1);
+  await s.run();
+  assert.deepEqual(s.writes, ['create', ...names, 'publish']);
+  s.release.assets[0].digest = 'different';
+  await assert.rejects(s.run, /Different GitHub bytes/);
+  s.release.assets.shift();
+  await assert.rejects(s.run, /public release/);
+  assert.deepEqual(s.writes, ['create', ...names, 'publish']);
+});
+
+test('an unaccepted POST stops the draft; a new run sends only missing files', async () => {
+  const s = stubGithub();
+  s.intercept = action => { if (action === names[1]) lost(); };
+  await assert.rejects(s.run, ({ message }) => message.includes(names[1]) && /731/.test(message) && /missing/.test(message));
+  assert.deepEqual(s.writes, ['create', names[0], names[1]]);
+  assert.deepEqual(s.release.assets, [uploaded(names[0])]);
+  assert.equal(s.release.draft, true);
+  s.intercept = null;
+  await s.run();
+  assert.deepEqual(s.writes, ['create', names[0], names[1], ...names.slice(1), 'publish']);
+  assert.deepEqual(s.release.assets, names.map(uploaded));
+});
+
+test('a stale draft GET cannot make a listed public release writable again', async () => {
+  const s = stubGithub();
+  await s.run();
+  s.intercept = action => {
+    if (action === pinned) return json({ ...s.release, draft: true });
+  };
+  await assert.rejects(s.run, /public release/);
+  assert.deepEqual(s.writes, ['create', ...names, 'publish']);
+});
+
+test('stuck starter, silent partial upload or moved tag cannot publish', async () => {
+  for (const fault of ['starter', 'partial', 'moved']) {
+    const s = stubGithub();
+    s.intercept = (action, accept) => {
+      if (action !== names.at(-1)) return;
+      if (fault === 'partial') return json(uploaded(action), 201);
+      if (fault === 'moved') { s.commit = 'different'; return; }
+      accept();
+      s.release.assets.at(-1).state = 'starter';
+      lost();
+    };
+    await assert.rejects(s.run, fault === 'moved' ? /GitHub tag/ : /starter|missing/);
+    if (fault === 'starter') await assert.rejects(s.run, /731.*latest\.json.*starter/);
+    assert.deepEqual(s.writes, ['create', ...names]);
+    assert.equal(s.release.draft, true);
+  }
+});
+
+test('an ID, tag, marker, prerelease, file or digest mismatch stops immediately, including during polling', async () => {
+  for (const change of [
+    { id: 732 }, { tag_name: 'v1.2.4' }, { body: 'foreign' }, { prerelease: true },
+    { assets: [uploaded('extra')] }, { assets: [uploaded(names[0]), uploaded(names[0])] },
+    { assets: [{ ...uploaded(names[0]), digest: 'private bytes' }] },
+  ]) {
+    const s = stubGithub();
+    s.intercept = action => {
+      if (action === pinned && s.release.assets.length) return json({ ...s.release, ...change });
+    };
+    await assert.rejects(s.run, error => !String(error).includes('private'));
+    assert.deepEqual(s.writes, ['create', names[0]]);
+    assert.deepEqual(s.waits, []);
+  }
+});
+
+test('lost PATCH requires the same public, complete release and never retries publication', async () => {
+  for (const result of ['delayed', 'draft', 'incomplete', 'replaced']) {
+    const s = stubGithub();
+    let reads = 0;
+    s.intercept = (action, accept) => {
+      if (action === 'publish') {
+        if (result !== 'draft') accept();
+        if (result === 'incomplete') s.release.assets.pop();
+        if (result === 'replaced') s.release.id++;
+        lost();
+      }
+      if (action === pinned && s.writes.at(-1) === 'publish' && ++reads === 1 && result === 'delayed')
+        return json({ ...s.release, draft: true });
+    };
+    if (result === 'delayed') await s.run();
+    else await assert.rejects(s.run, /731/);
+    assert.equal(reads, result === 'delayed' ? 2 : result === 'replaced' ? 1 : 6);
+    assert.deepEqual(s.writes, ['create', ...names, 'publish']);
+  }
+});
+
+test('prerelease is marked on creation and excluded from latest at publication', async () => {
+  const s = stubGithub({ ...build, version: '1.2.3-rc.1', tag: 'v1.2.3-rc.1' });
+  await s.run();
+  const body = action => JSON.parse(s.calls.find(c => c.action === action).options.body);
+  assert.equal(body('create').prerelease, true);
+  assert.equal(body('publish').make_latest, 'false');
+  assert.equal(s.release.prerelease, true);
 });
 
 const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim();

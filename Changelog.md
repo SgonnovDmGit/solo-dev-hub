@@ -4,6 +4,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 
 ## [Unreleased]
 
+### Fixed
+- Release publication follows the GitHub draft by ID and checks the result of interrupted uploads without repeating a write (T-000329).
+
 ### Changed
 - Removed the read-only owner project summary from repository cards and the project's Connections tab. The assigned project and role remain visible (T-000330).
 
