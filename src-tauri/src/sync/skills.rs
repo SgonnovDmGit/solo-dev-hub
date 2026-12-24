@@ -1342,7 +1342,11 @@ pub(crate) fn untrack_rule_markers(db: &AppDb, report: &mut RulesRefresh) {
             continue;
         };
         let guard = crate::sync::shared::specs_policy_guard(repo.id);
-        let _policy = guard.lock().unwrap();
+        // Portfolio maintenance must not stall a project behind a busy
+        // external checkout. Its tracked markers remain for the next sweep.
+        let Ok(_policy) = guard.try_lock() else {
+            continue;
+        };
         let Ok(current) = db.get_repository(repo.id) else {
             continue;
         };

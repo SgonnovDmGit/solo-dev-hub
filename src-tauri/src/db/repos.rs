@@ -630,11 +630,28 @@ impl AppDb {
         )? {
             return Err(center_error("center.member_locked"));
         }
-        conn.execute(
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
             "DELETE FROM repositories WHERE id = ?1",
             rusqlite::params![id],
         )?;
-        Ok(())
+        tx.execute(
+            "DELETE FROM settings WHERE key GLOB ?1 OR key GLOB ?2 OR key GLOB ?3
+                OR key GLOB ?4 OR key GLOB ?5 OR key GLOB ?6 OR key GLOB ?7
+                OR key GLOB ?8 OR key GLOB ?9",
+            [
+                format!("inoutbox_peers/v1/{id}/*"),
+                format!("inoutbox_peers/v1/*/{id}"),
+                format!("inoutbox_reply/v1/{id}/*"),
+                format!("inoutbox_reply/v1/*/{id}/*"),
+                format!("inoutbox_seen/{id}/*"),
+                format!("inoutbox_pair/v1/{id}/*"),
+                format!("inoutbox_pair/v1/*/{id}/*"),
+                format!("inoutbox_replica/{id}/*"),
+                format!("inoutbox_replica/*/{id}/*"),
+            ],
+        )?;
+        tx.commit()
     }
 
     pub fn set_repo_local_path(&self, id: i64, local_path: Option<&str>) -> SqlResult<Repository> {

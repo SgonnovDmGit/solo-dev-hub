@@ -40,6 +40,42 @@ const MARKER_REMOVAL_BODY: &str = "Rule hand-back markers (docs/sdh_skills/*.app
 *.conflict) are local service files; Solo Dev Hub removed them from git. The \
 working-tree files are untouched.";
 
+/// Only the routes with a shared counterparty require an author commit.
+/// Keep the local-only pair on this same checkout working as before.
+pub(crate) fn autocommit_bound_repo(
+    db: &crate::db::AppDb,
+    repo: &crate::models::Repository,
+    git: &GitBinary,
+    root: &Path,
+    branch: &str,
+) -> Result<CommitOutcome, String> {
+    let mut peers = db.peers_of_repo(repo.id).map_err(|e| e.to_string())?;
+    peers.extend(
+        db.vertical_inoutbox_neighbors(repo.id)
+            .map_err(|e| e.to_string())?,
+    );
+    let mut protected = Vec::new();
+    for peer in peers {
+        if !super::local_req_closure::is_shared(Some(db), &peer) {
+            continue;
+        }
+        let label = peer.canonical_folder_name();
+        for dir in [
+            "InOutBox/outbox",
+            "InOutBox/inbox",
+            "client-requirements",
+            "microservice-requirements",
+            "server-requirements",
+        ] {
+            protected.push(format!("docs/{dir}/{label}"));
+        }
+        if peer.role.as_deref() == Some("server") && repo.project_id == peer.project_id {
+            protected.push("docs/backend-requirements".to_owned());
+        }
+    }
+    commit_scope(git, root, branch, &protected)
+}
+
 /// Commit any changes (add/modify/delete) within the cross-repo folders that
 /// exist in `repo_root`, on `branch`, with the SDH marker identity + message.
 /// Returns `NothingToCommit` if no cross-repo folder exists or nothing changed;
@@ -50,10 +86,20 @@ working-tree files are untouched.";
 /// no longer exists on disk — the deletion is read from `HEAD`). A marker is
 /// never added or modified by the commit: only its removal travels. This repo's
 /// push stays the owner's own step; the app never pushes here.
-pub fn autocommit_repo(
+#[cfg(test)]
+fn autocommit_repo(
     git: &GitBinary,
     repo_root: &Path,
     branch: &str,
+) -> Result<CommitOutcome, String> {
+    commit_scope(git, repo_root, branch, &[])
+}
+
+fn commit_scope(
+    git: &GitBinary,
+    repo_root: &Path,
+    branch: &str,
+    protected: &[String],
 ) -> Result<CommitOutcome, String> {
     // Cross-repo folders present on disk that the dev has NOT gitignored.
     // A gitignored folder is the dev's deliberate "local inbox" (Option A):
@@ -97,6 +143,20 @@ pub fn autocommit_repo(
             continue;
         }
         tracked.push(rel);
+    }
+    if !tracked.is_empty() && !protected.is_empty() {
+        let paths = tracked
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        for path in super::shared::dirty_req_markers(git, repo_root, &paths)? {
+            if protected.iter().any(|dir| {
+                path.rsplit_once('/')
+                    .is_some_and(|(p, _)| p.eq_ignore_ascii_case(dir))
+            }) {
+                tracked.push(PathBuf::from(format!(":(exclude,literal){path}")));
+            }
+        }
     }
     // T-000244: rule hand-back markers still tracked in the branch. Read from
     // HEAD, not from the worktree or the current sweep, so a restart or a
@@ -218,6 +278,46 @@ mod tests {
             .filter(|l| !l.trim().is_empty())
             .map(|l| l.to_string())
             .collect()
+    }
+
+    #[test]
+    #[ignore = "spawns git: slow on Windows"]
+    fn mixed_autocommit_preserves_uncommitted_req_markers_and_index() {
+        let git = check_git_available().unwrap();
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        init_test_repo(root);
+        seed_baseline(root);
+        let db = crate::db::AppDb::new(root.join("test.db")).unwrap();
+        let sender = db
+            .insert_local_repository(root.to_str().unwrap(), "client", None, Some("tool"))
+            .unwrap();
+        let sender = db.get_repository(db.bump_repo_id(sender.id)).unwrap();
+        let peer = db
+            .upsert_repository("Owner/shared", None, None, None, None, None)
+            .unwrap();
+        let peer = db.bump_repo_id(peer.id);
+        db.assign_repository(peer, None, Some("tool")).unwrap();
+        db.add_peer_link(sender.id, peer).unwrap();
+        db.set_shared_mode(peer, true).unwrap();
+        let marker = "docs/InOutBox/outbox/shared/REQ-001_x.impl.md";
+        let other = "docs/InOutBox/outbox/ordinary/REQ-001_x.impl.md";
+        let pact = "docs/InOutBox/pact/shared/PACT-001_x.impl.md";
+        for path in [marker, other, pact] {
+            write_file(root, path, "");
+        }
+        let sync = || autocommit_bound_repo(&db, &sender, &git, root, "master").unwrap();
+        sync();
+        assert!(!head_files(root).contains(&marker.to_owned()));
+        assert!(head_files(root).contains(&pact.to_owned()));
+        assert!(head_files(root).contains(&other.to_owned()));
+        run_git(root, &["add", marker]);
+        write_file(root, marker, "unstaged");
+        write_file(root, "docs/InOutBox/registry.md", "next");
+        sync();
+        assert_eq!(staged_files(root), [marker]);
+        assert_eq!(fs::read_to_string(root.join(marker)).unwrap(), "unstaged");
+        assert!(!head_files(root).contains(&marker.to_owned()));
     }
 
     #[test]

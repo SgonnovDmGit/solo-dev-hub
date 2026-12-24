@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
+  import { listen } from '@tauri-apps/api/event';
+  import { sharedStates } from '$lib/stores/shared';
   import { selectedProjectId, currentScreen, addToast } from '$lib/stores/ui';
   import { tStore } from '$lib/i18n';
   import {
@@ -80,12 +83,17 @@
   let peerChannels = $state<PeerChannelInfo[]>([]);
   let linkDialogOpen = $state(false);
 
+  let peerRequest = 0;
   async function loadPeers() {
     if (!project) return;
+    const id = project.id;
+    const ticket = ++peerRequest;
+    const current = () => ticket === peerRequest && id === project.id;
     try {
-      peerChannels = await listPeerChannels(project.id);
+      const rows = await listPeerChannels(id);
+      if (current()) peerChannels = rows;
     } catch (err) {
-      addToast(String(err), 'error');
+      if (current()) addToast(String(err), 'error');
     }
   }
 
@@ -133,7 +141,22 @@
       loadMicroservices();
       loadCodices();
     }
-    loadPeers();
+  });
+
+  $effect(() => {
+    void project.id;
+    peerChannels = [];
+    return () => { peerRequest++; };
+  });
+
+  $effect(() => {
+    void $sharedStates;
+    void loadPeers();
+  });
+  onMount(() => {
+    const stop = listen('shared-data-imported', () => { void loadPeers(); })
+      .catch(() => undefined);
+    return () => { void stop.then(fn => fn?.()); };
   });
 
   $effect(() => {

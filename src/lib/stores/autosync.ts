@@ -39,7 +39,7 @@ async function tick(): Promise<void> {
   try {
     for (const p of enabled) {
       try {
-        const result = await syncProjectCore(p.id);
+        const result = await syncProjectCore(p.id, undefined, true);
         if (result.errors.length) console.debug('Automatic sync diagnostics:', result.errors);
         // T-000207: a rule uptake or a lost hand-back marker is rare and must
         // never pass unnoticed — unlike ordinary errors, report it every time.

@@ -64,6 +64,8 @@ pub const REGISTRY_FILE: &str = "registry.md";
 /// Aggregated result of syncing one peer pair.
 #[derive(Debug, Default)]
 pub struct PeerChannelOutcome {
+    /// Exact replica writes eligible for the scoped neighbor commit.
+    pub(crate) writes: Vec<(i64, String, Option<String>)>,
     /// Files written (new or changed content).
     pub copied: usize,
     /// Files removed — mirror prunes plus marker-driven teardowns.
@@ -158,36 +160,6 @@ fn scan_md(dir: &Path, keep: impl Fn(&str) -> bool) -> Vec<String> {
         .collect();
     out.sort();
     out
-}
-
-/// True when two directories hold exactly the same relative files with the same
-/// bytes. Deliberately NOT `sync::dirs_in_sync`, which reports an empty source
-/// as "not synced" — correct for a codex svod (nothing published yet), wrong for
-/// a channel folder, where empty on both sides is the normal resting state.
-pub fn dirs_equal(a: &Path, b: &Path) -> bool {
-    let (Ok(ea), Ok(eb)) = (std::fs::read_dir(a), std::fs::read_dir(b)) else {
-        // A missing folder on either side means the channel is not laid out yet.
-        return false;
-    };
-    let names = |entries: std::fs::ReadDir| -> Vec<String> {
-        let mut v: Vec<String> = entries
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .collect();
-        v.sort();
-        v
-    };
-    let (na, nb) = (names(ea), names(eb));
-    if na != nb {
-        return false;
-    }
-    na.iter().all(|n| {
-        matches!(
-            (std::fs::read(a.join(n)), std::fs::read(b.join(n))),
-            (Ok(x), Ok(y)) if x == y
-        )
-    })
 }
 
 /// Create the three per-peer folders on one side. `registry.md` is deliberately
@@ -1324,7 +1296,16 @@ fn replay_peer_renames(
 /// Run every peer channel touching `project_id`: for each repo of the project,
 /// walk its explicitly linked peers and sync the pair. A pair is synced once per
 /// pass even when both of its repos belong to the project.
+#[cfg(test)]
 pub fn run_peer_channels(db: &AppDb, project_id: i64) -> PeerChannelOutcome {
+    run_peer_channels_with(db, project_id, &mut Default::default())
+}
+
+pub(super) fn run_peer_channels_with(
+    db: &AppDb,
+    project_id: i64,
+    exchange: &mut super::shared::exchange::Exchange,
+) -> PeerChannelOutcome {
     let mut out = PeerChannelOutcome::default();
     let repos = match db.list_repos_by_project(Some(project_id)) {
         Ok(r) => r,
@@ -1376,6 +1357,9 @@ pub fn run_peer_channels(db: &AppDb, project_id: i64) -> PeerChannelOutcome {
             }
             if let Some(issue) = center_lane_conflict(db, repo, &peer) {
                 out.errors.push(issue);
+                continue;
+            }
+            if exchange.apply(db, repo, &peer, &[], &mut out) {
                 continue;
             }
             // T-000190: replay renames on the peer-named dirs first — each

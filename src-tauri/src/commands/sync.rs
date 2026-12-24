@@ -1,30 +1,268 @@
 use crate::db::AppDb;
+use crate::git_ops::{self, GitBinary};
+use crate::git_sync;
 use crate::models::*;
 use crate::sync;
+use crate::sync::edit_clocks::{read_worktree_file, value_hash, ClockEntry, MAX_BYTES};
+use crate::sync::requirements::{local_legacy_dirs, ReqName};
+use crate::sync::shared::inoutbox::{self, Snapshot};
+use crate::sync::shared_structure as ss;
 use chrono;
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use tauri::{Emitter, State};
 
 // ── Requirements sync commands ───────────────────────────────────────────────
 
-/// T-000190: REQ bodies across a pair's possible dirs — the InOutBox lane
-/// first, then the legacy path (migration residue still counts as live).
-fn scan_pair(dirs: &[PathBuf]) -> Vec<String> {
-    let mut out = Vec::new();
-    for d in dirs {
-        for f in sync::scan_requirements(d) {
-            if !out.contains(&f) {
-                out.push(f);
-            }
-        }
-    }
-    out.sort();
-    out
+/// One request only. Never carry proof across a sync, login or binding change.
+type StatusCache = BTreeMap<i64, Rc<StatusSource>>;
+
+struct StatusSource {
+    shared: bool,
+    published: Option<Snapshot>,
+    changes: Option<BTreeSet<String>>,
+    writer_head: OnceCell<Option<String>>,
 }
 
-/// `name` exists in any of the side's dirs (new lane or legacy residue).
-fn exists_in(dirs: &[PathBuf], name: &str) -> bool {
-    dirs.iter().any(|d| d.join(name).exists())
+fn status_source(db: &AppDb, cache: &mut StatusCache, repo: &Repository) -> Rc<StatusSource> {
+    cache
+        .entry(repo.id)
+        .or_insert_with(|| {
+            let shared = sync::local_req_closure::is_shared(Some(db), repo);
+            let root = Path::new(repo.local_path.as_deref().unwrap_or_default());
+            let git = shared.then(git_ops::cached_git).flatten();
+            let published = git
+                .as_ref()
+                .and_then(|git| inoutbox::snapshot(db, git, repo, root).ok());
+            let changes = published
+                .as_ref()
+                .and_then(|s| local_changes(git.as_ref()?, root, s).ok());
+            Rc::new(StatusSource {
+                shared,
+                published,
+                changes,
+                writer_head: OnceCell::new(),
+            })
+        })
+        .clone()
+}
+
+/// A clean older checkout is not an edit. Include staged, untracked (even
+/// ignored) and locally committed changes that have not reached origin.
+fn local_changes(git: &GitBinary, root: &Path, s: &Snapshot) -> Result<BTreeSet<String>, String> {
+    let mut paths = BTreeSet::new();
+    let mut collect = |args: &[&str], skip: usize| -> Result<(), String> {
+        let output = git_sync::run_ok(git, root, args)?;
+        for entry in output.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+            let path = std::str::from_utf8(entry.get(skip..).ok_or("invalid Git status")?)
+                .map_err(|e| e.to_string())?;
+            paths.insert(path.to_owned());
+        }
+        Ok(())
+    };
+    collect(
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
+            "--ignored",
+            "--",
+            "docs/InOutBox",
+        ],
+        3,
+    )?;
+    if let Some(tip) = git_ops::current_branch(git, root)?.and_then(|b| s.tips.get(&b)) {
+        collect(
+            &[
+                "diff",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                &format!("{tip}...HEAD"),
+                "--",
+                "docs/InOutBox",
+            ],
+            0,
+        )?;
+    }
+    Ok(paths)
+}
+
+/// Read the roster at the pinned owner tip, never the checkout fallback.
+fn writer_head(db: &AppDb, repo: &Repository, root: &Path, s: &Snapshot) -> Option<String> {
+    let git = &git_ops::cached_git()?;
+    s.recheck(db, git, repo, root).ok()?;
+    if !s.writable(git, root) || !git_ops::commit_state_safe(git, root).ok()? {
+        return None;
+    }
+    git_sync::rev_parse(git, root, "HEAD").ok()?
+}
+
+/// File identities for one logical folder. A draft remains visible, but
+/// never becomes a delivery or confirmation by agreeing with another draft.
+#[derive(Default)]
+struct StatusFolder {
+    dir: String,
+    files: BTreeMap<String, String>,
+    drafts: BTreeSet<String>,
+    held: BTreeSet<String>,
+    unknown: bool,
+}
+
+impl StatusFolder {
+    fn load(root: &Path, dir: &Path, source: &StatusSource) -> Self {
+        let Ok(rel) = dir.strip_prefix(root) else {
+            return Self {
+                unknown: true,
+                ..Default::default()
+            };
+        };
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        let mut view = Self {
+            dir: rel,
+            ..Default::default()
+        };
+        if !std::fs::symlink_metadata(root).is_ok_and(|m| m.is_dir())
+            || view
+                .dir
+                .split('/')
+                .any(|c| matches!(c, "" | "." | "..") || c.contains(':'))
+        {
+            view.unknown = true;
+            return view;
+        }
+        let prefix = format!("{}/", view.dir);
+        if let Some(s) = &source.published {
+            for (path, bytes) in &s.files {
+                if let Some(file) = path.strip_prefix(&prefix) {
+                    view.files.insert(file.into(), value_hash(bytes));
+                }
+            }
+            for path in &s.held {
+                if path == &view.dir || view.dir.starts_with(&format!("{path}/")) {
+                    view.unknown = true;
+                } else if let Some(file) = path.strip_prefix(&prefix) {
+                    view.held.insert(file.into());
+                }
+            }
+            if let Some(changes) = &source.changes {
+                for path in changes {
+                    if let Some(file) = path.strip_prefix(&prefix) {
+                        view.drafts.insert(file.into());
+                    }
+                }
+            } else {
+                view.unknown = true;
+            }
+        } else {
+            view.unknown = source.shared;
+            if read_status_dir(root, &view.dir, "", &mut view.files).is_err() {
+                view.unknown = true;
+            }
+        }
+        view
+    }
+
+    fn path(&self, name: &str) -> String {
+        format!("{}/{name}", self.dir)
+    }
+
+    fn names(&self) -> BTreeSet<&str> {
+        self.files
+            .keys()
+            .chain(&self.drafts)
+            .chain(&self.held)
+            .map(String::as_str)
+            .collect()
+    }
+
+    fn body_count(&self) -> usize {
+        self.names()
+            .into_iter()
+            .filter(|n| {
+                !n.contains('/')
+                    && n.ends_with(".md")
+                    && ![".impl.md", ".done.md", ".ack.md", ".response.md"]
+                        .iter()
+                        .any(|suffix| n.ends_with(suffix))
+            })
+            .count()
+    }
+
+    fn settled(&self) -> bool {
+        !self.unknown && self.held.is_empty() && self.drafts.is_empty()
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        self.settled() && other.settled() && self.files == other.files
+    }
+}
+
+fn unique_lane(db: &AppDb, a: &Repository, b: &Repository) -> bool {
+    let distinct = |host: &Repository, peer: &Repository| {
+        let name = peer.canonical_folder_name();
+        if name.is_empty()
+            || name.contains(['/', '\\', ':'])
+            || matches!(name.as_str(), "." | "..")
+            || !inoutbox::allows_address(db, host, &name)
+        {
+            return false;
+        }
+        let (Ok(peers), Ok(vertical)) = (
+            db.peers_of_repo(host.id),
+            db.vertical_inoutbox_neighbors(host.id),
+        ) else {
+            return false;
+        };
+        peers.into_iter().chain(vertical).all(|other| {
+            other.id == peer.id || !other.canonical_folder_name().eq_ignore_ascii_case(&name)
+        })
+    };
+    a.id != b.id
+        && a.local_path != b.local_path
+        && distinct(a, b)
+        && distinct(b, a)
+        && sync::center_lane_conflict(db, a, b).is_none()
+}
+
+/// No following links and no partial directory treated as a verified empty one.
+fn read_status_dir(
+    root: &Path,
+    dir: &str,
+    prefix: &str,
+    files: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    let mut path = root.to_path_buf();
+    for part in dir.split('/') {
+        path.push(part);
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.is_dir() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            _ => return Err("not a channel directory".into()),
+        }
+    }
+    for entry in std::fs::read_dir(path).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| "invalid filename")?;
+        let key = format!("{prefix}{name}");
+        let rel = format!("{dir}/{name}");
+        if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+            read_status_dir(root, &rel, &format!("{key}/"), files)?;
+        } else {
+            let bytes =
+                read_worktree_file(root, &rel, Some(MAX_BYTES))?.ok_or("channel changed")?;
+            files.insert(key, value_hash(&bytes));
+        }
+    }
+    Ok(())
 }
 
 #[derive(serde::Serialize)]
@@ -227,9 +465,14 @@ pub fn sync_project(
     db: State<AppDb>,
     project_id: i64,
     focus_repo: Option<i64>,
+    automatic: Option<bool>,
 ) -> Result<SyncResult, String> {
-    let result = sync::run_project_sync_observed(&db, project_id, focus_repo, &|observation| {
-        match observation {
+    let result = sync::run_project_sync_observed(
+        &db,
+        project_id,
+        focus_repo,
+        automatic.unwrap_or(false),
+        &|observation| match observation {
             sync::ProjectSyncObservation::Stage(stage) => {
                 if let Some(repo_id) = focus_repo {
                     let _ = app.emit("repo-sync-stage", (repo_id, stage));
@@ -238,8 +481,8 @@ pub fn sync_project(
             sync::ProjectSyncObservation::OwnerFetched(repo_id) => {
                 let _ = app.emit("shared-owner-fetched", repo_id);
             }
-        }
-    });
+        },
+    );
     crate::commands::rule_proposals::schedule_index_refresh(&app);
     crate::commands::rule_proposals::schedule_pending_rule_deliveries(&app);
     crate::commands::rule_proposals::schedule_auto_decisions(&app);
@@ -261,11 +504,333 @@ pub fn probe_shared_repos(
     result
 }
 
-#[tauri::command]
+struct LaneStatus<'a> {
+    repo: &'a Repository,
+    source: Rc<StatusSource>,
+    folder: StatusFolder,
+}
+
+impl<'a> LaneStatus<'a> {
+    fn new(repo: &'a Repository, source: &Rc<StatusSource>, dir: PathBuf) -> Self {
+        let root = Path::new(repo.local_path.as_deref().expect("local channel"));
+        Self {
+            repo,
+            source: source.clone(),
+            folder: StatusFolder::load(root, &dir, source),
+        }
+    }
+
+    fn root(&self) -> &Path {
+        Path::new(self.repo.local_path.as_deref().expect("local channel"))
+    }
+
+    fn clock(&self, file: &str) -> Option<&ClockEntry> {
+        let path = self.folder.path(file);
+        let s = self.source.published.as_ref()?;
+        let clock = s.clocks.get(&path)?;
+        (!clock.del && Some(&clock.h) == self.folder.files.get(file)).then_some(clock)
+    }
+
+    fn binding(&self, files: &[String; 3]) -> serde_json::Value {
+        serde_json::json!([
+            self.repo.id,
+            self.repo.github_id,
+            self.repo.github_name,
+            self.repo.project_id,
+            self.repo.role,
+            self.repo.local_path,
+            self.folder.dir,
+            self.source.shared,
+            self.source.published.as_ref().map(|s| &s.tips),
+            sync::shared::lifecycle_generation(self.repo.id, self.root()),
+            files
+                .each_ref()
+                .map(|f| (self.folder.files.get(f), self.clock(f))),
+        ])
+    }
+
+    fn current(&self, db: &AppDb) -> bool {
+        if !self.source.shared {
+            return true;
+        }
+        self.source.published.as_ref().is_some_and(|s| {
+            git_ops::cached_git()
+                .is_some_and(|git| s.recheck(db, &git, self.repo, self.root()).is_ok())
+        })
+    }
+
+    fn reply_proven(&self, db: &AppDb, inbox: &Self, body: &str, answer: &str) -> bool {
+        if inbox.source.shared {
+            let Some(bytes) = inbox
+                .source
+                .published
+                .as_ref()
+                .and_then(|s| s.files.get(&inbox.folder.path(body)))
+            else {
+                return false;
+            };
+            return self.folder.files.get(body) == inbox.folder.files.get(body)
+                && sync::reply_proof::verified(
+                    db,
+                    self.repo,
+                    inbox.repo,
+                    body,
+                    bytes,
+                    self.clock(body),
+                    inbox.clock(body),
+                    inbox.clock(answer),
+                    false,
+                );
+        }
+        let Some(clock) = self.clock(body) else {
+            return false;
+        };
+        let Ok(bytes) =
+            read_worktree_file(inbox.root(), &inbox.folder.path(answer), Some(MAX_BYTES))
+        else {
+            return false;
+        };
+        if bytes.as_deref().map(value_hash).as_ref() != inbox.folder.files.get(answer) {
+            return false;
+        }
+        sync::local_req_closure::check_reply(
+            db,
+            self.repo,
+            inbox.repo,
+            &inbox.folder.path(body),
+            &sync::local_req_closure::reply_revision(clock),
+            bytes.as_deref(),
+        )
+        .unwrap_or(false)
+    }
+
+    fn delivered(&self, db: &AppDb, inbox: &Self) -> bool {
+        if !self.source.shared && !inbox.source.shared {
+            return self.folder.matches(&inbox.folder);
+        }
+        self.folder.matches(&inbox.folder)
+            && self.folder.files.keys().all(|file| {
+                let Some(stem) = file.strip_suffix(".response.md") else {
+                    return true;
+                };
+                let body = format!("{stem}.md");
+                ReqName::parse(&body).is_none()
+                    || (self.folder.files.contains_key(&body)
+                        && self.reply_proven(db, inbox, &body, file))
+            })
+    }
+
+    fn writer(&self, db: &AppDb, body: &str) -> bool {
+        if self.source.shared {
+            let head = self.source.writer_head.get_or_init(|| {
+                writer_head(db, self.repo, self.root(), self.source.published.as_ref()?)
+            });
+            return head.as_ref().is_some_and(|head| {
+                git_ops::cached_git().is_some_and(|git| self.committed(&git, head, body))
+            });
+        }
+        self.repo.github_name.as_deref().is_none_or(|slug| {
+            db.github_login().is_some_and(|login| {
+                ss::can_enable_shared(slug, &login, &ss::AdminVerified::load(db))
+            })
+        })
+    }
+
+    fn committed(&self, git: &GitBinary, tip: &str, file: &str) -> bool {
+        let path = self.folder.path(file);
+        git_sync::show_file_capped(git, self.root(), tip, &path, MAX_BYTES as u64)
+            .ok()
+            .flatten()
+            .is_some_and(|b| Some(&value_hash(&b)) == self.folder.files.get(file))
+    }
+
+    fn authored_marker(&self, db: &AppDb, body: &str, marker: &str) -> bool {
+        if !self.folder.files.contains_key(marker) || !self.folder.files.contains_key(body) {
+            return false;
+        }
+        let Some(git) = git_ops::cached_git() else {
+            return false;
+        };
+        let bound = |tip: &str| {
+            self.committed(&git, tip, body)
+                && self.committed(&git, tip, marker)
+                && sync::shared::authored_req_marker(
+                    &git,
+                    self.root(),
+                    tip,
+                    &self.folder.path(body),
+                    &self.folder.path(marker),
+                )
+                .is_ok_and(|proof| proof.is_some())
+        };
+        if let Some(s) = &self.source.published {
+            return s.tips.values().any(|tip| bound(tip));
+        }
+        !self.source.shared
+            && self.writer(db, body)
+            && git_sync::rev_parse(&git, self.root(), "HEAD")
+                .ok()
+                .flatten()
+                .is_some_and(|head| bound(&head))
+    }
+}
+
+/// Project the exact same ordered delivery for the direct and reverse
+/// screens. Nothing from a sender's response replica proves a shared reply.
+fn requirement_rows(
+    db: &AppDb,
+    sources: &mut StatusCache,
+    sender: &Repository,
+    recipient: &Repository,
+    reverse: bool,
+) -> Vec<RequirementInfo> {
+    read_rows(db, sources, sender, recipient, reverse, false)
+}
+
+fn read_rows(
+    db: &AppDb,
+    sources: &mut StatusCache,
+    sender: &Repository,
+    recipient: &Repository,
+    reverse: bool,
+    locked: bool,
+) -> Vec<RequirementInfo> {
+    let (Some(src), Some(dst)) = (
+        sender.local_path.as_deref(),
+        recipient.local_path.as_deref(),
+    ) else {
+        return Vec::new();
+    };
+    if sync::topology::remote_req::assigned(db, sender, recipient) {
+        return Vec::new();
+    }
+    let (src, dst) = (Path::new(src), Path::new(dst));
+    let source = status_source(db, sources, sender);
+    let target = status_source(db, sources, recipient);
+    let mut a = LaneStatus::new(
+        sender,
+        &source,
+        sync::outbox_dir(src, &recipient.canonical_folder_name()),
+    );
+    let mut b = LaneStatus::new(
+        recipient,
+        &target,
+        sync::inbox_dir(dst, &sender.canonical_folder_name()),
+    );
+    let shared = a.source.shared || b.source.shared;
+    // Legacy residue is still live on ordinary pairs. It cannot establish
+    // delivery or replace a winner of the published lane.
+    if let Some((old_out, old_in)) = local_legacy_dirs(sender, recipient) {
+        for (side, dir) in [(&mut a, old_out), (&mut b, old_in)] {
+            let old = StatusFolder::load(side.root(), &dir, &side.source);
+            if !shared {
+                side.folder.unknown |= old.unknown;
+                for (file, hash) in old.files {
+                    side.folder.files.entry(file).or_insert(hash);
+                }
+            } else if !side.source.shared {
+                for file in old.files.keys() {
+                    if !side.folder.files.contains_key(file) {
+                        side.folder.drafts.insert(file.clone());
+                    }
+                }
+            }
+        }
+    }
+    let mut names = a.folder.names();
+    names.extend(b.folder.names());
+    let mut ids = [sender.id, recipient.id];
+    ids.sort_unstable();
+    let guards = ids.map(sync::shared::specs_policy_guard);
+    let locks = (!locked && shared).then(|| guards.each_ref().map(|g| g.try_lock().ok()));
+    let current = locks
+        .as_ref()
+        .is_none_or(|locks| locks.iter().all(Option::is_some))
+        && a.current(db);
+    let verified = current
+        && b.current(db)
+        && !a.folder.unknown
+        && !b.folder.unknown
+        && unique_lane(db, sender, recipient);
+    let mut rows = Vec::new();
+    for name in names.into_iter().filter_map(ReqName::parse) {
+        let files = name.files();
+        let [body, answer, marker] = &files;
+        let clean = |side: &LaneStatus<'_>, f: &str| {
+            !side.folder.held.contains(f) && !side.folder.drafts.contains(f)
+        };
+        let settled = verified && files.iter().all(|f| clean(&a, f) && clean(&b, f));
+        let delivered = b.folder.files.get(body).is_some_and(|hash| {
+            !shared
+                || (verified
+                    && clean(&a, body)
+                    && clean(&b, body)
+                    && a.folder.files.get(body) == Some(hash))
+        });
+        let responded = if !shared {
+            a.folder.files.contains_key(answer) || b.folder.files.contains_key(answer)
+        } else if !delivered || !clean(&b, answer) {
+            false
+        } else {
+            a.reply_proven(db, &b, body, answer)
+        };
+        let has_impl = if shared {
+            current && a.authored_marker(db, body, marker)
+        } else {
+            a.folder.files.contains_key(marker)
+        };
+        let can_confirm = settled && responded && (!shared || a.writer(db, body));
+        let expected_revision = can_confirm.then(|| {
+            let key = serde_json::json!([
+                db.github_login(),
+                body,
+                a.source.writer_head.get(),
+                a.binding(&files),
+                b.binding(&files)
+            ]);
+            value_hash(key.to_string().as_bytes())
+        });
+        rows.push(RequirementInfo {
+            filename: body.clone(),
+            direction: if sender.role.as_deref() == Some("server") {
+                "server_to_microservice"
+            } else {
+                "client_to_server"
+            }
+            .into(),
+            status: if responded {
+                "responded"
+            } else if delivered {
+                "sent"
+            } else {
+                "new"
+            }
+            .into(),
+            source_repo: sender.display_name(),
+            target_repo: recipient.display_name(),
+            source_repo_id: sender.id,
+            target_repo_id: recipient.id,
+            expected_revision,
+            is_reverse_lookup: reverse,
+            has_impl,
+        });
+    }
+    rows
+}
+
+#[tauri::command(async)]
 pub fn list_project_requirements(
     db: State<AppDb>,
     project_id: i64,
 ) -> Result<Vec<RequirementInfo>, String> {
+    project_requirements_for(&db, project_id)
+}
+
+pub(crate) fn project_requirements_for(
+    db: &AppDb,
+    project_id: i64,
+) -> Result<Vec<RequirementInfo>, String> {
+    let mut sources = StatusCache::new();
     let all_repos = db
         .list_repos_by_project(Some(project_id))
         .map_err(|e| e.to_string())?;
@@ -307,48 +872,7 @@ pub fn list_project_requirements(
             for client in &clients {
                 if let Some(ref client_path) = client.local_path {
                     let client_base = Path::new(client_path);
-                    // F-033: canonical_folder_name() is the single source of truth.
-                    let client_name = client.canonical_folder_name();
-                    // T-000190: the new lane first, legacy dir for residue.
-                    let client_dirs = vec![
-                        sync::outbox_dir(client_base, &srv.canonical_folder_name()),
-                        client_base.join("docs").join("backend-requirements"),
-                    ];
-                    let srv_dirs = vec![
-                        sync::inbox_dir(srv_base, &client_name),
-                        srv_base
-                            .join("docs")
-                            .join("client-requirements")
-                            .join(&client_name),
-                    ];
-
-                    for req_file in scan_pair(&client_dirs) {
-                        let on_server = exists_in(&srv_dirs, &req_file);
-                        let response_name = req_file.replace(".md", ".response.md");
-                        let has_response = exists_in(&srv_dirs, &response_name)
-                            || exists_in(&client_dirs, &response_name);
-                        // F-000039: impl-ack lives in the sender's (client) outgoing dir.
-                        let impl_name = req_file.replace(".md", ".impl.md");
-                        let has_impl = exists_in(&client_dirs, &impl_name);
-
-                        let status = if has_response {
-                            "responded".to_string()
-                        } else if on_server {
-                            "sent".to_string()
-                        } else {
-                            "new".to_string()
-                        };
-
-                        result.push(RequirementInfo {
-                            filename: req_file,
-                            direction: "client_to_server".to_string(),
-                            status,
-                            source_repo: client.display_name().clone(),
-                            target_repo: srv.display_name().clone(),
-                            is_reverse_lookup: false,
-                            has_impl,
-                        });
-                    }
+                    result.extend(requirement_rows(db, &mut sources, client, srv, false));
 
                     // Show api.md + handlers.md sync status (server → client, docs/server-api/)
                     for (name, src_filename) in
@@ -379,39 +903,11 @@ pub fn list_project_requirements(
                             status,
                             source_repo: srv.display_name().clone(),
                             target_repo: client.display_name().clone(),
+                            source_repo_id: srv.id,
+                            target_repo_id: client.id,
+                            expected_revision: None,
                             is_reverse_lookup: false,
                             has_impl: false,
-                        });
-                    }
-
-                    // Also check server side for reqs that may only exist there
-                    for req_file in scan_pair(&srv_dirs) {
-                        if result.iter().any(|r| {
-                            r.filename == req_file && r.source_repo == client.display_name()
-                        }) {
-                            continue;
-                        }
-                        let response_name = req_file.replace(".md", ".response.md");
-                        let has_response = exists_in(&srv_dirs, &response_name)
-                            || exists_in(&client_dirs, &response_name);
-                        // F-000039: impl-ack lives in the sender's (client) outgoing dir.
-                        let impl_name = req_file.replace(".md", ".impl.md");
-                        let has_impl = exists_in(&client_dirs, &impl_name);
-
-                        let status = if has_response {
-                            "responded".to_string()
-                        } else {
-                            "sent".to_string()
-                        };
-
-                        result.push(RequirementInfo {
-                            filename: req_file,
-                            direction: "client_to_server".to_string(),
-                            status,
-                            source_repo: client.display_name().clone(),
-                            target_repo: srv.display_name().clone(),
-                            is_reverse_lookup: false,
-                            has_impl,
                         });
                     }
                 }
@@ -421,83 +917,13 @@ pub fn list_project_requirements(
             for (ms_name, ms_server_repo) in &ms_entries {
                 if let Some(ref ms_path) = ms_server_repo.local_path {
                     let ms_base = Path::new(ms_path);
-                    // F-033: REQ folders use canonical repo names; nested per parent on ms side.
-                    let ms_canonical = ms_server_repo.canonical_folder_name();
-                    let parent_folder = srv.canonical_folder_name();
-                    // T-000190: new lane + legacy residue, on both sides.
-                    let srv_dirs = vec![
-                        sync::outbox_dir(srv_base, &ms_canonical),
-                        srv_base
-                            .join("docs")
-                            .join("microservice-requirements")
-                            .join(&ms_canonical),
-                    ];
-                    let ms_dirs = vec![
-                        sync::inbox_dir(ms_base, &parent_folder),
-                        ms_base
-                            .join("docs")
-                            .join("server-requirements")
-                            .join(&parent_folder),
-                    ];
-
-                    for req_file in scan_pair(&srv_dirs) {
-                        let on_ms = exists_in(&ms_dirs, &req_file);
-                        let response_name = req_file.replace(".md", ".response.md");
-                        let has_response = exists_in(&ms_dirs, &response_name)
-                            || exists_in(&srv_dirs, &response_name);
-                        // F-000039: impl-ack lives in the sender's (server) outgoing dir.
-                        let impl_name = req_file.replace(".md", ".impl.md");
-                        let has_impl = exists_in(&srv_dirs, &impl_name);
-
-                        let status = if has_response {
-                            "responded".to_string()
-                        } else if on_ms {
-                            "sent".to_string()
-                        } else {
-                            "new".to_string()
-                        };
-
-                        result.push(RequirementInfo {
-                            filename: req_file,
-                            direction: "server_to_microservice".to_string(),
-                            status,
-                            source_repo: srv.display_name().clone(),
-                            target_repo: ms_server_repo.display_name().clone(),
-                            is_reverse_lookup: false,
-                            has_impl,
-                        });
-                    }
-
-                    // Also check ms side
-                    for req_file in scan_pair(&ms_dirs) {
-                        if result.iter().any(|r| {
-                            r.filename == req_file && r.target_repo == ms_server_repo.display_name()
-                        }) {
-                            continue;
-                        }
-                        let response_name = req_file.replace(".md", ".response.md");
-                        let has_response = exists_in(&ms_dirs, &response_name)
-                            || exists_in(&srv_dirs, &response_name);
-                        // F-000039: impl-ack lives in the sender's (server) outgoing dir.
-                        let impl_name = req_file.replace(".md", ".impl.md");
-                        let has_impl = exists_in(&srv_dirs, &impl_name);
-
-                        let status = if has_response {
-                            "responded".to_string()
-                        } else {
-                            "sent".to_string()
-                        };
-
-                        result.push(RequirementInfo {
-                            filename: req_file,
-                            direction: "server_to_microservice".to_string(),
-                            status,
-                            source_repo: srv.display_name().clone(),
-                            target_repo: ms_server_repo.display_name().clone(),
-                            is_reverse_lookup: false,
-                            has_impl,
-                        });
-                    }
+                    result.extend(requirement_rows(
+                        db,
+                        &mut sources,
+                        srv,
+                        ms_server_repo,
+                        false,
+                    ));
 
                     // 0.9.0: Microservice → Parent server — api.md + handlers.md
                     for (filename, direction) in [
@@ -530,6 +956,9 @@ pub fn list_project_requirements(
                             status,
                             source_repo: ms_server_repo.display_name().clone(),
                             target_repo: srv.display_name().clone(),
+                            source_repo_id: ms_server_repo.id,
+                            target_repo_id: srv.id,
+                            expected_revision: None,
                             is_reverse_lookup: false,
                             has_impl: false,
                         });
@@ -539,15 +968,12 @@ pub fn list_project_requirements(
         }
     }
 
-    // B-000018 reverse-lookup: открывая ms-проект, показать requirements от parent серверов.
-    // Sender = parent server, recipient = текущий ms. Confirm-✓ скрыт в UI — sender'у проще
-    // подтвердить из своего собственного SyncScreen (project_microservices direct view).
+    // B-000018: reverse view, same ordered endpoints and writer checks.
     let current_project = db.get_project(project_id).map_err(|e| e.to_string())?;
     if current_project.project_type == "microservice" {
         if let Some(ms_server) = server {
             if let Some(ref ms_local) = ms_server.local_path {
                 let ms_base = Path::new(ms_local);
-                let ms_canonical = ms_server.canonical_folder_name();
                 let parents = db
                     .list_parents_of_microservice(project_id)
                     .map_err(|e| e.to_string())?;
@@ -566,86 +992,13 @@ pub fn list_project_requirements(
                         continue;
                     };
                     let parent_base = Path::new(parent_local);
-                    let parent_canonical = parent_server.canonical_folder_name();
-
-                    // T-000190: new lane + legacy residue, on both sides.
-                    let parent_dirs = vec![
-                        sync::outbox_dir(parent_base, &ms_canonical),
-                        parent_base
-                            .join("docs")
-                            .join("microservice-requirements")
-                            .join(&ms_canonical),
-                    ];
-                    let ms_dirs = vec![
-                        sync::inbox_dir(ms_base, &parent_canonical),
-                        ms_base
-                            .join("docs")
-                            .join("server-requirements")
-                            .join(&parent_canonical),
-                    ];
-
-                    // REQ files parent → this ms (server_to_microservice direction)
-                    for req_file in scan_pair(&parent_dirs) {
-                        let response_name = req_file.replace(".md", ".response.md");
-                        let on_ms = exists_in(&ms_dirs, &req_file);
-                        let has_response = exists_in(&ms_dirs, &response_name)
-                            || exists_in(&parent_dirs, &response_name);
-                        // F-000039: impl-ack lives in the sender's (parent server) outgoing dir.
-                        let impl_name = req_file.replace(".md", ".impl.md");
-                        let has_impl = exists_in(&parent_dirs, &impl_name);
-
-                        let status = if has_response {
-                            "responded".to_string()
-                        } else if on_ms {
-                            "sent".to_string()
-                        } else {
-                            "new".to_string()
-                        };
-
-                        result.push(RequirementInfo {
-                            filename: req_file,
-                            direction: "server_to_microservice".to_string(),
-                            status,
-                            source_repo: parent_server.display_name().clone(),
-                            target_repo: ms_server.display_name().clone(),
-                            is_reverse_lookup: true,
-                            has_impl,
-                        });
-                    }
-
-                    // ms-side files без зеркала на parent (например ms ответил, до next sync)
-                    for req_file in scan_pair(&ms_dirs) {
-                        if result.iter().any(|r| {
-                            r.filename == req_file
-                                && r.direction == "server_to_microservice"
-                                && r.source_repo == parent_server.display_name()
-                                && r.target_repo == ms_server.display_name()
-                        }) {
-                            continue;
-                        }
-                        let response_name = req_file.replace(".md", ".response.md");
-                        let has_response = exists_in(&ms_dirs, &response_name)
-                            || exists_in(&parent_dirs, &response_name);
-                        // F-000039: impl-ack lives in the sender's (parent server) outgoing dir.
-                        let impl_name = req_file.replace(".md", ".impl.md");
-                        let has_impl = exists_in(&parent_dirs, &impl_name);
-
-                        let status = if has_response {
-                            "responded".to_string()
-                        } else {
-                            "sent".to_string()
-                        };
-
-                        result.push(RequirementInfo {
-                            filename: req_file,
-                            direction: "server_to_microservice".to_string(),
-                            status,
-                            source_repo: parent_server.display_name().clone(),
-                            target_repo: ms_server.display_name().clone(),
-                            is_reverse_lookup: true,
-                            has_impl,
-                        });
-                    }
+                    result.extend(requirement_rows(
+                        db,
+                        &mut sources,
+                        parent_server,
+                        ms_server,
+                        true,
+                    ));
 
                     // ms api.md / handlers.md going to each parent
                     for (filename, direction) in [
@@ -678,6 +1031,9 @@ pub fn list_project_requirements(
                             status,
                             source_repo: ms_server.display_name().clone(),
                             target_repo: parent_server.display_name().clone(),
+                            source_repo_id: ms_server.id,
+                            target_repo_id: parent_server.id,
+                            expected_revision: None,
                             is_reverse_lookup: true,
                             has_impl: false,
                         });
@@ -695,7 +1051,7 @@ pub fn list_project_requirements(
 /// T-000193: peer channels (InOutBox) touching this project — one row per
 /// (repo of this project, peer) pair, with folder counts and a sync badge.
 /// Every pair is an explicit link, so every row can be unlinked.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_peer_channels(
     db: State<AppDb>,
     project_id: i64,
@@ -705,6 +1061,7 @@ pub fn list_peer_channels(
 
 /// Body factored out so it can be exercised without a live `State<AppDb>`.
 fn peer_channels_for(db: &AppDb, project_id: i64) -> Result<Vec<PeerChannelInfo>, String> {
+    let mut sources = StatusCache::new();
     let repos = db
         .list_repos_by_project(Some(project_id))
         .map_err(|e| e.to_string())?;
@@ -739,25 +1096,39 @@ fn peer_channels_for(db: &AppDb, project_id: i64) -> Result<Vec<PeerChannelInfo>
                 let peer_base = std::path::Path::new(peer_local);
                 let my_name = me.canonical_folder_name();
 
-                let my_out = sync::outbox_dir(my_base, &peer_name);
-                let my_in = sync::inbox_dir(my_base, &peer_name);
-                let my_pact = sync::pact_dir(my_base, &peer_name);
-                let peer_out = sync::outbox_dir(peer_base, &my_name);
-                let peer_in = sync::inbox_dir(peer_base, &my_name);
-                let peer_pact = sync::pact_dir(peer_base, &my_name);
+                let a = status_source(db, &mut sources, me);
+                let b = status_source(db, &mut sources, peer_repo);
+                let my_out = LaneStatus::new(me, &a, sync::outbox_dir(my_base, &peer_name));
+                let my_in = LaneStatus::new(me, &a, sync::inbox_dir(my_base, &peer_name));
+                let my_pact = LaneStatus::new(me, &a, sync::pact_dir(my_base, &peer_name));
+                let peer_out =
+                    LaneStatus::new(peer_repo, &b, sync::outbox_dir(peer_base, &my_name));
+                let peer_in = LaneStatus::new(peer_repo, &b, sync::inbox_dir(peer_base, &my_name));
+                let peer_pact = LaneStatus::new(peer_repo, &b, sync::pact_dir(peer_base, &my_name));
 
-                info.outbox_count = sync::scan_bodies(&my_out).len();
-                info.inbox_count = sync::scan_bodies(&my_in).len();
-                info.pact_count = sync::scan_bodies(&my_pact).len();
+                info.outbox_count = my_out.folder.body_count();
+                info.inbox_count = my_in.folder.body_count();
+                info.pact_count = my_pact.folder.body_count();
 
                 // T-000190: per-pair `registry/<peer>.md` plus the frozen
                 // legacy ledger aliases — presence only, the agent owns bytes.
                 info.registry_present = sync::registry_present(my_base, &peer_name);
 
                 if my_base.is_dir() && peer_base.is_dir() {
-                    let synced = sync::dirs_equal(&my_out, &peer_in)
-                        && sync::dirs_equal(&peer_out, &my_in)
-                        && sync::dirs_equal(&my_pact, &peer_pact);
+                    let mut ids = [me.id, peer_repo.id];
+                    ids.sort_unstable();
+                    let guards = ids.map(sync::shared::specs_policy_guard);
+                    let locks = (a.shared || b.shared)
+                        .then(|| guards.each_ref().map(|g| g.try_lock().ok()));
+                    let synced = locks
+                        .as_ref()
+                        .is_none_or(|locks| locks.iter().all(Option::is_some))
+                        && unique_lane(db, me, peer_repo)
+                        && my_out.current(db)
+                        && peer_out.current(db)
+                        && my_pact.folder.matches(&peer_pact.folder)
+                        && my_out.delivered(db, &peer_in)
+                        && peer_out.delivered(db, &my_in);
                     info.status = if synced { "synced" } else { "pending" }.to_string();
                 }
             }
@@ -892,6 +1263,25 @@ pub fn confirm_requirement(
     filename: String,
     source_repo_id: i64,
     target_repo_id: i64,
+    expected_revision: String,
+) -> Result<sync::local_req_closure::ConfirmOutcome, String> {
+    confirm_row(
+        &db,
+        project_id,
+        &filename,
+        source_repo_id,
+        target_repo_id,
+        &expected_revision,
+    )
+}
+
+fn confirm_row(
+    db: &AppDb,
+    project_id: i64,
+    filename: &str,
+    source_repo_id: i64,
+    target_repo_id: i64,
+    expected_revision: &str,
 ) -> Result<sync::local_req_closure::ConfirmOutcome, String> {
     // Both IDs are needed: a basename is not an endpoint. Either project's
     // screen may show the pair; the shared closure service separately checks
@@ -902,8 +1292,6 @@ pub fn confirm_requirement(
     let target_repo = db
         .get_repository(target_repo_id)
         .map_err(|e| e.to_string())?;
-    if sync::local_req_closure::is_shared(Some(&db), &source_repo)
-        || sync::local_req_closure::is_shared(Some(&db), &target_repo)
     {
         let src = source_repo.project_id;
         let dst = target_repo.project_id;
@@ -937,7 +1325,22 @@ pub fn confirm_requirement(
             return Err("no matching local REQ route for this confirmation".into());
         }
     }
-    sync::local_req_closure::confirm(&db, &source_repo, &target_repo, &filename)
+    sync::local_req_closure::confirm_checked(db, &source_repo, &target_repo, filename, || {
+        let rows = read_rows(
+            db,
+            &mut StatusCache::new(),
+            &source_repo,
+            &target_repo,
+            false,
+            true,
+        );
+        if !rows.iter().any(|row| {
+            row.filename == filename && row.expected_revision.as_deref() == Some(expected_revision)
+        }) {
+            return Err("REQ revision or writer changed; refresh before confirming".into());
+        }
+        Ok(())
+    })
 }
 
 // ── Rename log (F-033) ────────────────────────────────────────────────────────
@@ -962,6 +1365,250 @@ mod tests {
 
     fn make_db() -> AppDb {
         AppDb::new(PathBuf::from(":memory:")).unwrap()
+    }
+
+    #[test]
+    fn req_status_rechecks_the_row_not_a_display_name_or_an_old_reply() {
+        let db = make_db();
+        let tmp = TempDir::new().unwrap();
+        let p = db.create_project("P", None, "standard").unwrap();
+        let other = db.create_project("Other", None, "standard").unwrap();
+        let insert = |folder: &str, project: i64, role: &str| {
+            let path = tmp.path().join(folder);
+            fs::create_dir_all(&path).unwrap();
+            db.insert_local_repository(path.to_str().unwrap(), role, Some(project), Some(role))
+                .unwrap()
+        };
+        let srv = insert("s", p.id, "server");
+        let a = insert("a", other.id, "client");
+        let b = insert("b", p.id, "client");
+        let name = "REQ-1.md";
+        let rows = || project_requirements_for(&db, p.id).unwrap();
+        for folder in ["a", "b"] {
+            let out = sync::outbox_dir(&tmp.path().join(folder), "server");
+            fs::create_dir_all(&out).unwrap();
+            fs::write(out.join(name), folder).unwrap();
+            fs::write(out.join("REQ-1.response.md"), "ok").unwrap();
+        }
+        let before = rows();
+        assert_eq!(before.len(), 1);
+        let row = before.iter().find(|r| r.source_repo_id == b.id).unwrap();
+        assert_eq!(row.target_repo_id, srv.id);
+        let token = row.expected_revision.as_deref().unwrap();
+        let confirm = |source| confirm_row(&db, p.id, name, source, srv.id, token);
+        assert!(confirm(a.id).is_err());
+        let out = sync::outbox_dir(&tmp.path().join("b"), "server");
+        fs::write(out.join(name), "new body").unwrap();
+        assert!(confirm(b.id).is_err());
+        assert!(out.join(name).exists());
+        let next = rows().remove(0).expected_revision.unwrap();
+        fs::write(out.join("REQ-1.response.md"), "updated").unwrap();
+        assert!(confirm_row(&db, p.id, name, b.id, srv.id, &next).is_err());
+        let fresh = rows().remove(0).expected_revision.unwrap();
+        confirm_row(&db, p.id, name, b.id, srv.id, &fresh).unwrap();
+        assert!(!out.join(name).exists());
+        assert!(sync::outbox_dir(&tmp.path().join("a"), "server")
+            .join(name)
+            .exists());
+    }
+
+    #[test]
+    fn req_status_unverified_shared_disk_never_grants_confirmation() {
+        let db = make_db();
+        let tmp = TempDir::new().unwrap();
+        let p = db.create_project("P", None, "standard").unwrap();
+        for (dir, role) in [("a", "client"), ("b", "server")] {
+            let root = tmp.path().join(dir);
+            fs::create_dir_all(&root).unwrap();
+            db.insert_local_repository(root.to_str().unwrap(), dir, Some(p.id), Some(role))
+                .unwrap();
+        }
+        let out = sync::outbox_dir(&tmp.path().join("a"), "b");
+        let inbox = sync::inbox_dir(&tmp.path().join("b"), "a");
+        fs::create_dir_all(&out).unwrap();
+        fs::create_dir_all(&inbox).unwrap();
+        fs::write(inbox.join("REQ-1.md"), "A").unwrap();
+        fs::write(inbox.join("REQ-1.response.md"), "old reply").unwrap();
+        let rows = || project_requirements_for(&db, p.id).unwrap();
+        assert_eq!(rows()[0].status, "responded"); // ordinary inbox-only lookup
+        fs::write(out.join("REQ-1.md"), "B").unwrap();
+        fs::write(out.join("REQ-1.impl.md"), "").unwrap();
+        fs::create_dir_all(tmp.path().join("a/.sdh")).unwrap();
+        fs::write(tmp.path().join("a/.sdh/project.json"), "{}").unwrap();
+        let row = &rows()[0];
+        assert_eq!(row.status, "new");
+        assert!(!row.has_impl);
+        assert!(row.expected_revision.is_none());
+    }
+
+    #[test]
+    fn req_status_peer_counts_only_bodies_and_checks_nested_deliveries() {
+        let db = make_db();
+        let tmp = TempDir::new().unwrap();
+        let mut pair = Vec::new();
+        for name in ["alpha", "beta"] {
+            let p = db.create_project(name, None, "standard").unwrap();
+            let root = tmp.path().join(name);
+            fs::create_dir_all(&root).unwrap();
+            let r = db
+                .insert_local_repository(root.to_str().unwrap(), name, Some(p.id), Some("server"))
+                .unwrap();
+            pair.push((p.id, r.id, root));
+        }
+        db.add_peer_link(pair[0].1, pair[1].1).unwrap();
+        let read = || peer_channels_for(&db, pair[0].0).unwrap().remove(0);
+        assert_eq!(read().status, "synced");
+        for dir in [
+            sync::outbox_dir(&pair[0].2, "beta"),
+            sync::inbox_dir(&pair[1].2, "alpha"),
+        ] {
+            fs::create_dir_all(dir.join("nested")).unwrap();
+            for f in [
+                "REQ-1.md",
+                "REQ-1.response.md",
+                "NOTE-1.md",
+                "NOTE-1.done.md",
+                "nested/file.md",
+            ] {
+                fs::write(dir.join(f), f).unwrap();
+            }
+        }
+        assert_eq!(read().outbox_count, 2);
+        assert_eq!(read().status, "synced");
+        fs::write(
+            sync::outbox_dir(&pair[0].2, "beta").join("nested/file.md"),
+            "new",
+        )
+        .unwrap();
+        assert_eq!(read().status, "pending");
+    }
+
+    #[test]
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+    fn req_status_published_marker_and_peer_ignore_an_older_clean_sender() {
+        use crate::sync::edit_clocks::{ProtocolFile, PROTOCOL_PATH, RECOVERED_CHRONOLOGY_VERSION};
+        use crate::sync::shared::test_support::{g, two_installs, write};
+        let fx = two_installs();
+        let (db, dir) = (&fx.main_db, &fx.main_dir);
+        let sender = db.get_repository(fx.main_repo).unwrap();
+        let project = sender.project_id.unwrap();
+        db.set_shared_mode(sender.id, true).unwrap();
+        db.set_shared_role(sender.id, Some("main")).unwrap();
+        let structure = ss::build_structure(db, sender.id, "Owner", None).unwrap();
+        ss::write_structure_if_changed(dir, &structure).unwrap();
+        let version = format!("{{\"app_version\":\"{}\"}}\n", env!("CARGO_PKG_VERSION"));
+        write(dir, ".sdh/app-versions/owner.json", &version);
+        g(dir, &["add", "-A"]);
+        g(dir, &["commit", "-qm", "enroll"]);
+        let protocol = ProtocolFile {
+            chronology: RECOVERED_CHRONOLOGY_VERSION,
+            activated_at: "2025-01-01T00:01:00Z".into(),
+            baseline_commit: g(dir, &["rev-parse", "HEAD"]),
+            disputed_reqs: None,
+        };
+        write(
+            dir,
+            PROTOCOL_PATH,
+            &serde_json::to_string(&protocol).unwrap(),
+        );
+        g(dir, &["add", PROTOCOL_PATH]);
+        let author = format!("{} <{}>", sync::SDH_COMMIT_NAME, sync::SDH_COMMIT_EMAIL);
+        g(
+            dir,
+            &[
+                "commit",
+                "-qm",
+                "chore(sdh-sync): activate UTC chronology",
+                "-m",
+                "SDH-Participant: Owner",
+                "--author",
+                &author,
+            ],
+        );
+        let peer_root = TempDir::new().unwrap();
+        let peer_project = db.create_project("Peer", None, "standard").unwrap();
+        let peer = db
+            .insert_local_repository(
+                peer_root.path().to_str().unwrap(),
+                "peer",
+                Some(peer_project.id),
+                Some("server"),
+            )
+            .unwrap();
+        let peer = db.get_repository(db.bump_repo_id(peer.id)).unwrap();
+        db.add_peer_link(sender.id, peer.id).unwrap();
+        write(dir, "docs/InOutBox/outbox/peer/NOTE-1.md", "delivered");
+        write(dir, "docs/InOutBox/outbox/ms/REQ-1.md", "published");
+        write(dir, "docs/InOutBox/outbox/ms/REQ-1.impl.md", "");
+        g(dir, &["add", "-A"]);
+        g(dir, &["commit", "-qm", "author"]);
+        g(dir, &["update-ref", "refs/remotes/origin/dev", "HEAD"]);
+        g(dir, &["switch", "-q", "master"]);
+        write(
+            peer_root.path(),
+            "docs/InOutBox/inbox/api/NOTE-1.md",
+            "delivered",
+        );
+        let info = peer_channels_for(db, project).unwrap().remove(0);
+        assert_eq!(info.status, "synced");
+        assert_eq!(info.outbox_count, 1);
+        let ms_root = TempDir::new().unwrap();
+        let ms_project = db.create_project("MS", None, "microservice").unwrap();
+        let ms = db
+            .insert_local_repository(
+                ms_root.path().to_str().unwrap(),
+                "ms",
+                Some(ms_project.id),
+                Some("server"),
+            )
+            .unwrap();
+        let ms = db.get_repository(db.bump_repo_id(ms.id)).unwrap();
+        db.connect_microservice(project, ms_project.id).unwrap();
+        let read = || {
+            project_requirements_for(db, ms_project.id)
+                .unwrap()
+                .remove(0)
+        };
+        let inbox_body = "docs/InOutBox/inbox/api/REQ-1.md";
+        let inbox_reply = "docs/InOutBox/inbox/api/REQ-1.response.md";
+        write(ms_root.path(), inbox_body, "published");
+        write(ms_root.path(), inbox_reply, "unproven");
+        let row = read();
+        assert!(row.has_impl);
+        assert!(row.is_reverse_lookup);
+        assert_eq!(row.status, "sent");
+        assert!(row.expected_revision.is_none());
+        let key = format!(
+            "inoutbox_reply/v1/{}/{}/{}",
+            sender.id,
+            ms.id,
+            value_hash(inbox_body.as_bytes())
+        );
+        assert!(db.get_setting(&key).unwrap().is_none());
+        // Only delivery, not the status read above, can anchor a transition.
+        let snapshot =
+            inoutbox::snapshot(db, &git_ops::cached_git().unwrap(), &sender, dir).unwrap();
+        let revision = sync::local_req_closure::reply_revision(
+            &snapshot.clocks["docs/InOutBox/outbox/ms/REQ-1.md"],
+        );
+        assert!(!sync::local_req_closure::observe_reply(
+            db,
+            &sender,
+            &ms,
+            inbox_body,
+            &revision,
+            Some(b"unproven"),
+            false,
+        )
+        .unwrap());
+        let baseline = db.get_setting(&key).unwrap().unwrap();
+        write(ms_root.path(), inbox_reply, "changed");
+        let row = read();
+        assert_eq!(row.status, "responded");
+        assert!(row.expected_revision.is_none()); // not the writer branch
+        g(dir, &["switch", "-q", "dev"]);
+        assert!(read().expected_revision.is_some());
+        assert_eq!(db.get_setting(&key).unwrap().unwrap(), baseline);
     }
 
     /// T-000207: init docs re-renders one repo's copies. A hand-back pending

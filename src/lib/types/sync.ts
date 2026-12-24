@@ -124,8 +124,11 @@ export interface RequirementInfo {
   status: string;
   source_repo: string;
   target_repo: string;
-  /** B-000018: true для reverse-lookup строк со стороны ms-проекта (sender — parent server,
-   * recipient — текущий ms). UI скрывает ✓-кнопку для них. */
+  source_repo_id: number;
+  target_repo_id: number;
+  /** Present only when this installation may confirm the displayed reply. */
+  expected_revision: string | null;
+  /** A parent server's request as seen from a microservice project. */
   is_reverse_lookup?: boolean;
   /** F-000039: true когда sender положил рядом `REQ-NNN_slug.impl.md` (пара будет
    * авто-закрыта на следующем sync). */

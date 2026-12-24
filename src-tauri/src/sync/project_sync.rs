@@ -24,6 +24,7 @@ use crate::sync;
 /// copy-backs, `migrated` counts one-time folder/file migrations + rename
 /// replays, `errors` collects non-fatal per-item failures surfaced to the user.
 struct SyncCounters {
+    exchange: sync::shared::exchange::Exchange,
     copied: usize,
     responses: usize,
     migrated: usize,
@@ -45,6 +46,7 @@ struct SyncCounters {
 impl SyncCounters {
     fn new() -> Self {
         Self {
+            exchange: Default::default(),
             copied: 0,
             responses: 0,
             migrated: 0,
@@ -274,7 +276,9 @@ fn write_repo_skeletons(
     // membership decision and BOTH managed-block writes (.gitignore AND
     // .gitattributes) stay inside the one hold.
     let policy_guard = sync::shared::specs_policy_guard(repo.id);
-    let _policy = policy_guard.lock().unwrap();
+    let Ok(_policy) = policy_guard.try_lock() else {
+        return;
+    };
     // T-000243 review (sixteenth pass): the binding itself is lifecycle
     // state — re-read it under the guard. A repath that landed since the
     // caller captured `repo`/`base` makes every managed-block write below
@@ -447,17 +451,49 @@ fn sync_req_pair_legacy(
     }
 }
 
-fn close_before_req_migration(
+fn exchange_pair(
     db: &AppDb,
     sender: &Repository,
     recipient: &Repository,
     sides: &[(&Path, &Path)],
     c: &mut SyncCounters,
-) -> std::collections::BTreeSet<String> {
+) {
     let mut out = sync::PeerChannelOutcome::default();
+    if c.exchange.apply(db, sender, recipient, sides, &mut out) {
+        fold_channel(out, c);
+        return;
+    }
     let held = sync::local_req_closure::before_mirror(Some(db), sender, recipient, sides, &mut out);
     fold_channel(out, c);
-    held
+    if !sync::topology::remote_req::assigned(db, sender, recipient) {
+        let mut warnings = Vec::new();
+        let result = sync::migrate_local_req_pair(sides, &mut warnings, &held, true);
+        c.extend(warnings);
+        match result {
+            Ok(o) => {
+                c.migrated += o.migrated;
+                if !o.channel_ready {
+                    sync_req_pair_legacy(
+                        sides[0].0,
+                        sides[1].0,
+                        &sender.display_name(),
+                        &recipient.display_name(),
+                        &held,
+                        c,
+                    );
+                    return;
+                }
+            }
+            Err(e) => {
+                c.push(migration_issue(&sender.display_name(), e));
+                return;
+            }
+        }
+    }
+    fold_channel(
+        sync::sync_peer_pair_after_req_check(Some(db), sender, recipient, &held),
+        c,
+    );
 }
 
 /// Forward-slash repo-relative path for git calls (`git log -- <path>`).
@@ -592,6 +628,19 @@ fn sync_announce_channel(
     let recipient_name = recipient.canonical_folder_name();
     let new_inbox = sync::inbox_dir(recipient_base, &sender_name);
     let new_outbox = sync::outbox_dir(sender_base, &recipient_name);
+    if sync::local_req_closure::is_shared(Some(db), sender)
+        || sync::local_req_closure::is_shared(Some(db), recipient)
+        || c.exchange.manages(sender.id)
+        || c.exchange.manages(recipient.id)
+    {
+        if let Some(git) = git {
+            let mut out = sync::PeerChannelOutcome::default();
+            c.exchange
+                .project_announcements(db, git, sender, recipient, legacy_dir, &mut out);
+            fold_channel(out, c);
+        }
+        return;
+    }
     let shared_recipient = db
         .get_shared_state(recipient.id)
         .map(|s| s.shared_mode)
@@ -640,7 +689,6 @@ fn sync_client_to_server(
     git: Option<&crate::git_ops::GitBinary>,
     c: &mut SyncCounters,
 ) {
-    let srv_name = srv.display_name();
     for client in clients {
         if let Some(issue) = sync::peer_channels::center_lane_conflict(db, client, srv) {
             c.push(issue);
@@ -693,8 +741,10 @@ fn sync_client_to_server(
             // T-000190: replay renames on the InOutBox lanes too — the peer-named
             // dirs under outbox/, inbox/ and pact/ follow the counterparty's
             // canonical name exactly like the legacy folder did.
-            replay_inoutbox_renames(db, client_base, srv, c);
-            replay_inoutbox_renames(db, srv_base, client, c);
+            if !c.exchange.manages(client.id) && !c.exchange.manages(srv.id) {
+                replay_inoutbox_renames(db, client_base, srv, c);
+                replay_inoutbox_renames(db, srv_base, client, c);
+            }
 
             // T-000190: move the pair's legacy dirs onto the InOutBox layout —
             // sender backend-requirements -> outbox/<server>, recipient
@@ -712,32 +762,7 @@ fn sync_client_to_server(
             for dir in &req_collided {
                 sides.push((dir.as_path(), srv_in.as_path()));
             }
-            let mut mig_warnings = Vec::new();
-            let held = close_before_req_migration(db, client, srv, &sides, c);
-            match sync::migrate_local_req_pair(&sides, &mut mig_warnings, &held, true) {
-                Ok(o) => {
-                    c.migrated += o.migrated;
-                    if o.channel_ready {
-                        fold_channel(
-                            sync::sync_peer_pair_after_req_check(Some(db), client, srv, &held),
-                            c,
-                        );
-                    } else {
-                        // Migration rolled back — the legacy dirs are intact;
-                        // keep the REQ channel alive on the old layout this pass.
-                        sync_req_pair_legacy(
-                            &client_req_dir,
-                            &srv_client_dir,
-                            &client_label,
-                            &srv_name,
-                            &held,
-                            c,
-                        );
-                    }
-                }
-                Err(e) => c.push(migration_issue(&client_label, e)),
-            }
-            c.extend(mig_warnings);
+            exchange_pair(db, client, srv, &sides, c);
 
             // T-000245: the server→client announcement lane migrates onto the
             // same pair — the folder name follows the SENDER's canonical, so
@@ -1041,8 +1066,10 @@ fn sync_server_to_microservice(
         let ms_srv_dir = ms_srv_parent.join(&parent_folder);
 
         // T-000190: renames replay on the InOutBox lanes too (peer-named dirs).
-        replay_inoutbox_renames(db, srv_base, &ms_server_repo, c);
-        replay_inoutbox_renames(db, ms_base, srv, c);
+        if !c.exchange.manages(srv.id) && !c.exchange.manages(ms_server_repo.id) {
+            replay_inoutbox_renames(db, srv_base, &ms_server_repo, c);
+            replay_inoutbox_renames(db, ms_base, srv, c);
+        }
 
         // T-000190: server microservice-requirements/<ms> -> outbox/<ms>,
         // microservice server-requirements/<parent> -> inbox/<parent>; then the
@@ -1059,43 +1086,7 @@ fn sync_server_to_microservice(
         for dir in &srv_req_collided {
             sides.push((dir.as_path(), ms_in.as_path()));
         }
-        let mut mig_warnings = Vec::new();
-        let held = close_before_req_migration(db, srv, &ms_server_repo, &sides, c);
-        if remote_req {
-            fold_channel(
-                sync::sync_peer_pair_after_req_check(Some(db), srv, &ms_server_repo, &held),
-                c,
-            );
-        } else {
-            match sync::migrate_local_req_pair(&sides, &mut mig_warnings, &held, true) {
-                Ok(o) => {
-                    c.migrated += o.migrated;
-                    if o.channel_ready {
-                        fold_channel(
-                            sync::sync_peer_pair_after_req_check(
-                                Some(db),
-                                srv,
-                                &ms_server_repo,
-                                &held,
-                            ),
-                            c,
-                        );
-                    } else {
-                        let srv_label = srv.display_name();
-                        sync_req_pair_legacy(
-                            &srv_ms_dir,
-                            &ms_srv_dir,
-                            &srv_label,
-                            &ms_label,
-                            &held,
-                            c,
-                        );
-                    }
-                }
-                Err(e) => c.push(migration_issue(&ms_label, e)),
-            }
-        }
-        c.extend(mig_warnings);
+        exchange_pair(db, srv, &ms_server_repo, &sides, c);
 
         // T-000245: the ms→parent announcement lane migrates onto the same
         // pair — folder named by the ms PROJECT (like microservice-api), so
@@ -1311,56 +1302,17 @@ fn sync_microservice_to_parents(
                 // T-000190: same pair migration + unified pass as the
                 // parent-driven side — an MS-initiated sync is no longer a
                 // lesser pass; idempotent when the parent already migrated.
-                replay_inoutbox_renames(db, parent_base, ms_server, c);
-                replay_inoutbox_renames(db, ms_base, parent_server, c);
+                if !c.exchange.manages(parent_server.id) && !c.exchange.manages(ms_server.id) {
+                    replay_inoutbox_renames(db, parent_base, ms_server, c);
+                    replay_inoutbox_renames(db, ms_base, parent_server, c);
+                }
                 let parent_out = sync::outbox_dir(parent_base, &ms_canonical);
                 let ms_in = sync::inbox_dir(ms_base, &parent_canonical);
-                let mut mig_warnings = Vec::new();
                 let sides = [
                     (parent_ms_dir.as_path(), parent_out.as_path()),
                     (ms_parent_dir.as_path(), ms_in.as_path()),
                 ];
-                let held = close_before_req_migration(db, parent_server, ms_server, &sides, c);
-                if sync::topology::remote_req::assigned(db, parent_server, ms_server) {
-                    fold_channel(
-                        sync::sync_peer_pair_after_req_check(
-                            Some(db),
-                            parent_server,
-                            ms_server,
-                            &held,
-                        ),
-                        c,
-                    );
-                } else {
-                    match sync::migrate_local_req_pair(&sides, &mut mig_warnings, &held, true) {
-                        Ok(o) => {
-                            c.migrated += o.migrated;
-                            if o.channel_ready {
-                                fold_channel(
-                                    sync::sync_peer_pair_after_req_check(
-                                        Some(db),
-                                        parent_server,
-                                        ms_server,
-                                        &held,
-                                    ),
-                                    c,
-                                );
-                            } else {
-                                let ms_label = ms_server.display_name();
-                                sync_req_pair_legacy(
-                                    &parent_ms_dir,
-                                    &ms_parent_dir,
-                                    &parent_label,
-                                    &ms_label,
-                                    &held,
-                                    c,
-                                );
-                            }
-                        }
-                        Err(e) => c.push(migration_issue(&parent_label, e)),
-                    }
-                }
-                c.extend(mig_warnings);
+                exchange_pair(db, parent_server, ms_server, &sides, c);
 
                 // T-000245: same announce migration as the parent-driven
                 // pass — idempotent, whichever side of the pair ran first.
@@ -1477,7 +1429,7 @@ fn sweep_codex_roots(
             continue;
         }
         let guard = sync::shared::specs_policy_guard(repo.id);
-        let _g = guard.lock().unwrap();
+        let Ok(_g) = guard.try_lock() else { continue };
         match sync::shared::codex_sweep_allowed(db, &repo, root) {
             Ok(true) => {}
             Ok(false) => continue,
@@ -1594,8 +1546,10 @@ fn sync_req_pair(db: &AppDb, sender: &Repository, recipient: &Repository, c: &mu
     // T-000190: same pair migration + unified pass — consumer
     // microservice-requirements/<codex> -> outbox/<codex>, codex
     // server-requirements/<consumer> -> inbox/<consumer>.
-    replay_inoutbox_renames(db, sender_base, recipient, c);
-    replay_inoutbox_renames(db, recipient_base, sender, c);
+    if !c.exchange.manages(sender.id) && !c.exchange.manages(recipient.id) {
+        replay_inoutbox_renames(db, sender_base, recipient, c);
+        replay_inoutbox_renames(db, recipient_base, sender, c);
+    }
     let sender_out = sync::outbox_dir(sender_base, &recipient.canonical_folder_name());
     let recipient_in = sync::inbox_dir(recipient_base, &sender.canonical_folder_name());
     let mut sides: Vec<(&Path, &Path)> = vec![
@@ -1608,32 +1562,7 @@ fn sync_req_pair(db: &AppDb, sender: &Repository, recipient: &Repository, c: &mu
     for dir in &recipient_srv_collided {
         sides.push((dir.as_path(), recipient_in.as_path()));
     }
-    let mut mig_warnings = Vec::new();
-    let held = close_before_req_migration(db, sender, recipient, &sides, c);
-    match sync::migrate_local_req_pair(&sides, &mut mig_warnings, &held, true) {
-        Ok(o) => {
-            c.migrated += o.migrated;
-            if o.channel_ready {
-                fold_channel(
-                    sync::sync_peer_pair_after_req_check(Some(db), sender, recipient, &held),
-                    c,
-                );
-            } else {
-                let sender_label = sender.display_name();
-                let recipient_label = recipient.display_name();
-                sync_req_pair_legacy(
-                    &sender_dir,
-                    &recipient_dir,
-                    &sender_label,
-                    &recipient_label,
-                    &held,
-                    c,
-                );
-            }
-        }
-        Err(e) => c.push(migration_issue(&sender.display_name(), e)),
-    }
-    c.extend(mig_warnings);
+    exchange_pair(db, sender, recipient, &sides, c);
 }
 
 /// T-000175: codex REQ channels, per-lane. Unlike the broadcast (svod content),
@@ -1651,7 +1580,7 @@ fn sync_req_pair(db: &AppDb, sender: &Repository, recipient: &Repository, c: &mu
 /// the counterpart's folder), and closed exchanges into `auto_closed` alongside
 /// the REQ pairs the same field already carries.
 fn run_peer_channels(db: &AppDb, project_id: i64, c: &mut SyncCounters) {
-    let o = sync::run_peer_channels(db, project_id);
+    let o = sync::peer_channels::run_peer_channels_with(db, project_id, &mut c.exchange);
     c.copied += o.copied;
     c.migrated += o.pruned;
     c.auto_closed.extend(o.closed);
@@ -1898,9 +1827,18 @@ pub fn run_project_sync_observed(
     db: &AppDb,
     project_id: i64,
     focus_repo: Option<i64>,
+    automatic: bool,
     observe: &dyn Fn(ProjectSyncObservation),
 ) -> Result<SyncResult, String> {
-    run_project_sync_pipeline(db, project_id, dirs::home_dir(), true, focus_repo, observe)
+    project_pass(
+        db,
+        project_id,
+        dirs::home_dir(),
+        true,
+        focus_repo,
+        !automatic,
+        observe,
+    )
 }
 
 /// The body of `run_project_sync`, with the home directory injected.
@@ -1934,6 +1872,28 @@ pub(super) fn run_project_sync_pipeline(
     focus_repo: Option<i64>,
     observe: &dyn Fn(ProjectSyncObservation),
 ) -> Result<SyncResult, String> {
+    // Explicit invocations and their claimed continuations need current refs
+    // even when maintenance fetched this same checkout a moment ago.
+    project_pass(
+        db,
+        project_id,
+        home,
+        auto_activate,
+        focus_repo,
+        true,
+        observe,
+    )
+}
+
+fn project_pass(
+    db: &AppDb,
+    project_id: i64,
+    home: Option<PathBuf>,
+    auto_activate: bool,
+    focus_repo: Option<i64>,
+    explicit: bool,
+    observe: &dyn Fn(ProjectSyncObservation),
+) -> Result<SyncResult, String> {
     let phase = |stage| observe(ProjectSyncObservation::Stage(stage));
     // F-000044 / T-000220: phase A of the shared repos (portfolio-wide) runs
     // first: it settles each shared repo's role -- and so which project it
@@ -1941,8 +1901,14 @@ pub(super) fn run_project_sync_pipeline(
     // reads or writes. Phase B (commit + push) follows the other steps.
     let git = crate::git_ops::check_git_available();
     phase(ProjectSyncStage::SharedRefs);
-    let shared =
-        sync::shared::run_phase_a_observed(db, git.as_ref(), Some(project_id), focus_repo, observe);
+    let mut shared = sync::shared::run_phase_a_observed(
+        db,
+        git.as_ref(),
+        Some(project_id),
+        focus_repo,
+        explicit,
+        observe,
+    );
 
     let all_repos = db
         .list_repos_by_project(Some(project_id))
@@ -2053,6 +2019,12 @@ pub(super) fn run_project_sync_pipeline(
     // for the same reason earlier. Real delivery failures (connected
     // microservice or parent project without a server repo) still raise
     // MissingCounterpart. Codex only delivers between matching roles.
+    if let Some(git) = git.as_ref() {
+        let issues = c
+            .exchange
+            .prepare(db, git, project_id, &mut shared, explicit);
+        c.extend(issues);
+    }
     phase(ProjectSyncStage::Exchange);
     let project_type = db
         .get_project(project_id)
@@ -2115,6 +2087,10 @@ pub(super) fn run_project_sync_pipeline(
     // F-000044: shared repos (phase A took them over) are committed and pushed
     // by `shared`, not by this block.
     phase(ProjectSyncStage::Publish);
+    if let Some(git) = git.as_ref() {
+        let issues = c.exchange.publish_neighbors(db, git);
+        c.extend(issues);
+    }
     let handled = shared.handled.clone();
     finish_shared(db, git.as_ref(), shared, &mut c, auto_activate);
     if let Some(git) = git {
@@ -2173,7 +2149,9 @@ fn autocommit_portfolio_repos(
                     continue;
                 }
                 let guard = sync::shared::specs_policy_guard(repo.id);
-                let _guard = guard.lock().unwrap();
+                let Ok(_guard) = guard.try_lock() else {
+                    continue;
+                };
                 if sync::shared::is_shared_repo(db, repo.id) {
                     continue;
                 }
@@ -2190,7 +2168,7 @@ fn autocommit_portfolio_repos(
                 }
                 #[cfg(test)]
                 autocommit_policy_probe(repo.id, path);
-                match crate::sync::autocommit_repo(git, path, &branch) {
+                match crate::sync::autocommit_bound_repo(db, &fresh, git, path, &branch) {
                     Ok(crate::git_ops::CommitOutcome::Committed { .. }) => {
                         c.committed.push(repo.display_name());
                     }
@@ -2798,7 +2776,8 @@ mod tests {
                 Some("server"),
             )
             .unwrap();
-        db.set_autocommit_branch(repo.id, Some("master")).unwrap();
+        let id = db.bump_repo_id(repo.id);
+        db.set_autocommit_branch(id, Some("master")).unwrap();
 
         let result = run_project_sync_in(&db, p.id, Some(home.path().to_path_buf())).unwrap();
 
@@ -2867,11 +2846,12 @@ mod tests {
         let repo = db
             .insert_local_repository(&dir.to_string_lossy(), "ac", Some(project.id), Some("tool"))
             .unwrap();
-        db.set_autocommit_branch(repo.id, Some("dev")).unwrap();
+        let id = db.bump_repo_id(repo.id);
+        db.set_autocommit_branch(id, Some("dev")).unwrap();
         if shared {
-            db.set_shared_mode(repo.id, true).unwrap();
+            db.set_shared_mode(id, true).unwrap();
         }
-        repo.id
+        id
     }
 
     fn autocommit_git(dir: &Path, args: &[&str]) -> String {

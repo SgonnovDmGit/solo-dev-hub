@@ -14,8 +14,8 @@ export async function initDocsForRepo(repoId: number): Promise<InitDocsOutcome> 
   return invoke<InitDocsOutcome>('init_docs_for_repo', { repoId });
 }
 
-export async function syncProject(projectId: number, focusRepo?: number): Promise<SyncResult> {
-  const result = await invoke<SyncResult>('sync_project', { projectId, focusRepo });
+export async function syncProject(projectId: number, focusRepo?: number, automatic = false): Promise<SyncResult> {
+  const result = await invoke<SyncResult>('sync_project', { projectId, focusRepo, automatic });
   void refreshProposalsSummary();
   return result;
 }
@@ -49,8 +49,9 @@ export async function confirmRequirement(
   filename: string,
   sourceRepoId: number,
   targetRepoId: number,
+  expectedRevision: string,
 ): Promise<'confirmed' | 'queued' | 'waiting_for_source'> {
-  return invoke('confirm_requirement', { projectId, filename, sourceRepoId, targetRepoId });
+  return invoke('confirm_requirement', { projectId, filename, sourceRepoId, targetRepoId, expectedRevision });
 }
 
 // ── Rename log (F-033) ────────────────────────────────────────────────────────

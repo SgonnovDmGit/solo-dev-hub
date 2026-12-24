@@ -65,6 +65,9 @@ pub fn set_setting(
         crate::commands::rule_proposals::schedule_auto_decisions(&app);
         return Ok(());
     }
+    if key.starts_with("inoutbox_") || key.starts_with("req-close/") {
+        return Err("InOutBox evidence is managed by verified exchange operations".into());
+    }
     if crate::sync::topology::remote_req::is_internal_setting(&key) {
         return Err("remote REQ settings are managed by verified route operations".into());
     }

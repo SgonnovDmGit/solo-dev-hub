@@ -95,6 +95,19 @@ pub(super) fn defer_project(pass: &RepoPass, project: i64) {
     );
 }
 
+pub(super) fn defer_neighbor(repo: &Repository, root: &Path, login: &str, project: i64) {
+    DEFERRED.lock().unwrap().insert(
+        (repo.id, project),
+        DeferredProject {
+            root: root.to_owned(),
+            generation: lifecycle_generation(repo.id, root),
+            login: login.to_owned(),
+            github: repo.github_name.clone(),
+            assignment: repo.project_id,
+        },
+    );
+}
+
 pub(super) fn forget_project(repo: i64, project: i64) {
     DEFERRED.lock().unwrap().remove(&(repo, project));
 }
@@ -128,8 +141,7 @@ pub(crate) fn resume_verified_projects(db: &AppDb, id: i64, home: Option<PathBuf
             || repo.github_name != job.github
             || repo.project_id != job.assignment
             || db.github_login().as_ref() != Some(&job.login)
-            || (repo.project_id != Some(project)
-                && !crate::sync::project_sync::local_req_git_neighbors(db, project).contains(&id))
+            || (repo.project_id != Some(project) && !super::exchange::connected(db, project, id))
         {
             continue;
         }
@@ -1457,6 +1469,27 @@ pub(super) fn require_published_at(
     head: &str,
 ) -> Result<PublishedChronology, String> {
     verify_repo_origin(git, root, repo)?;
+    let (published, pinned) = require_published_refs(db, git, repo, root)?;
+    require_committed_worktree_marker(git, root)?;
+    if protocol_blob(git, root, head)?.as_deref() != Some(&published.marker) {
+        return Err(chronology_wait(format!(
+            "{PROTOCOL_PATH}: checkout awaits the canonical marker"
+        )));
+    }
+    if published.origin.compact() && !pinned.values().any(|oid| oid == head) {
+        require_compact_addresses(git, root, head)?;
+    }
+    Ok(published)
+}
+
+/// The caller verifies the bound origin. Only the writer additionally
+/// requires a matching checkout and worktree marker.
+pub(super) fn require_published_refs(
+    db: &AppDb,
+    git: &GitBinary,
+    repo: &Repository,
+    root: &Path,
+) -> Result<(PublishedChronology, BTreeMap<String, String>), String> {
     let state = db.get_shared_state(repo.id).map_err(|e| e.to_string())?;
     let dev = ss::read_shared_import(db, repo.id)
         .pinned_dev_branch
@@ -1490,7 +1523,6 @@ pub(super) fn require_published_at(
         minimum_for_marker(git, root, &marker)?,
     )
     .map_err(chronology_wait)?;
-    require_committed_worktree_marker(git, root)?;
     for (branch, oid) in &pinned {
         origin.check_held_tip(git, root, Some(branch), oid)?;
         if protocol_blob(git, root, oid)?.as_deref() != Some(&marker) {
@@ -1502,20 +1534,15 @@ pub(super) fn require_published_at(
             require_compact_addresses(git, root, oid)?;
         }
     }
-    if protocol_blob(git, root, head)?.as_deref() != Some(&marker) {
-        return Err(chronology_wait(format!(
-            "{PROTOCOL_PATH}: checkout awaits the canonical marker"
-        )));
-    }
-    if origin.compact() && !pinned.values().any(|oid| oid == head) {
-        require_compact_addresses(git, root, head)?;
-    }
-    Ok(PublishedChronology {
-        marker,
-        structure: s,
-        origin,
-        heads: pinned.into_values().collect(),
-    })
+    Ok((
+        PublishedChronology {
+            marker,
+            structure: s,
+            origin,
+            heads: pinned.values().cloned().collect(),
+        },
+        pinned,
+    ))
 }
 
 pub(super) fn cancel_enrollment(db: &AppDb, id: i64) -> Result<(), String> {

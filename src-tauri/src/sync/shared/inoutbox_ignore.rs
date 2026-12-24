@@ -120,10 +120,7 @@ fn candidates(
         let Some(remote) = peers.get(peer) else {
             continue;
         };
-        if name.ends_with(".approved")
-            || name.ends_with(".conflict")
-            || name == "registry.md"
-            || name.starts_with("archive/")
+        if !super::exchange::channel_artifact(name)
             || (*remote && lane != "pact" && remote_req_artifact(name))
         {
             continue;

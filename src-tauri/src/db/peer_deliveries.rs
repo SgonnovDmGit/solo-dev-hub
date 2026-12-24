@@ -13,6 +13,16 @@ use super::*;
 use rusqlite::OptionalExtension;
 
 impl AppDb {
+    pub(crate) fn peer_delivery_names(&self, src: i64, dst: i64) -> SqlResult<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT rel_path FROM peer_channel_deliveries WHERE src_repo_id=?1 AND dst_repo_id=?2
+             AND rel_path NOT GLOB 'reply/*'",
+        )?;
+        let rows = stmt.query_map([src, dst], |r| r.get(0))?;
+        rows.collect()
+    }
+
     /// Remember that this install delivered `rel_path` into `dst`'s inbox
     /// lane with content hash `sha` (sha256 of the delivered bytes).
     pub fn record_peer_delivery(

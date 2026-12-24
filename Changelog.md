@@ -5,6 +5,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 ## [Unreleased]
 
 ### Fixed
+- InOutBox reads published documents from enrolled branches without switching the sender's checkout. One Sync can publish a question or reply and deliver it to a ready recipient. Unavailable sources no longer look like retractions (T-000319).
 - Shared repositories check Git's effective ignore rules before publishing InOutBox files. A confirmed repair removes only the exact user rules shown in the warning (T-000321).
 - Release publication follows the GitHub draft by ID and checks the result of interrupted uploads without repeating a write (T-000329).
 

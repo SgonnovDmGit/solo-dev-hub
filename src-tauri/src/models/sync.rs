@@ -396,6 +396,13 @@ pub struct RequirementInfo {
     pub status: String,
     pub source_repo: String,
     pub target_repo: String,
+    #[serde(default)]
+    pub source_repo_id: i64,
+    #[serde(default)]
+    pub target_repo_id: i64,
+    /// Only a confirmable reply gets a revision. Never a write credential.
+    #[serde(default)]
+    pub expected_revision: Option<String>,
     /// B-000018: true когда строка собрана reverse-lookup'ом со стороны ms-проекта
     /// (sender = parent server, recipient = текущий ms). После B-000021 confirm-✓
     /// работает с обеих сторон одинаково — поле осталось informational/audit-flag
