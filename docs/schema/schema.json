@@ -2966,6 +2966,103 @@
         }
       ],
       "def": "CREATE TABLE \"repositories\" (\n                id INTEGER PRIMARY KEY AUTOINCREMENT,\n                project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,\n                github_name TEXT UNIQUE,\n                github_url TEXT,\n                role TEXT CHECK(role IN ('server','client','test_client','admin_client','microservice','landing','tool','other','center')),\n                description TEXT,\n                language TEXT,\n                last_pushed_at DATETIME,\n                added_at DATETIME DEFAULT CURRENT_TIMESTAMP,\n                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,\n                local_path TEXT,\n                github_id INTEGER,\n                deploy_target TEXT,\n                sort_order INTEGER NOT NULL DEFAULT 0,\n                bugs_migrated_at TEXT,\n                tasks_migrated_at TEXT,\n                deploy_repo_config TEXT NOT NULL DEFAULT '{}',\n                autocommit_branch TEXT,\n                codex_source_path TEXT,\n                shared_mode INTEGER NOT NULL DEFAULT 0,\n                shared_role TEXT CHECK (shared_role IN ('main','contributor','pending')),\n                shared_status TEXT,\n                shared_import TEXT,\n                share_specs INTEGER NOT NULL DEFAULT 1,\n                rule_proposals_mode TEXT NOT NULL DEFAULT 'auto'\n                    CHECK (rule_proposals_mode IN ('auto','manual'))\n             )"
+    },
+    {
+      "name": "shared_contributor_projects",
+      "type": "table",
+      "comment": "Local contributor project created from a freshly verified source. Never grants owner publication rights or identifies projects by name.",
+      "columns": [
+        {
+          "name": "owner",
+          "type": "TEXT",
+          "nullable": false,
+          "comment": "Normalized owner login from the verified anchor."
+        },
+        {
+          "name": "project_uuid",
+          "type": "TEXT",
+          "nullable": false,
+          "comment": "Published immutable project identity scoped to its owner."
+        },
+        {
+          "name": "project_id",
+          "type": "INTEGER",
+          "nullable": false,
+          "comment": "Local project retained across repeated observations and local renames."
+        }
+      ],
+      "indexes": [
+        {
+          "name": "sqlite_autoindex_shared_contributor_projects_2",
+          "def": "PRIMARY KEY (owner, project_uuid)",
+          "table": "shared_contributor_projects",
+          "columns": [
+            "owner",
+            "project_uuid"
+          ]
+        },
+        {
+          "name": "sqlite_autoindex_shared_contributor_projects_1",
+          "def": "UNIQUE (project_id)",
+          "table": "shared_contributor_projects",
+          "columns": [
+            "project_id"
+          ]
+        }
+      ],
+      "constraints": [
+        {
+          "name": "owner",
+          "type": "PRIMARY KEY",
+          "def": "PRIMARY KEY (owner)",
+          "table": "shared_contributor_projects",
+          "columns": [
+            "owner"
+          ]
+        },
+        {
+          "name": "project_uuid",
+          "type": "PRIMARY KEY",
+          "def": "PRIMARY KEY (project_uuid)",
+          "table": "shared_contributor_projects",
+          "columns": [
+            "project_uuid"
+          ]
+        },
+        {
+          "name": "- (Foreign key ID: 0)",
+          "type": "FOREIGN KEY",
+          "def": "FOREIGN KEY (project_id) REFERENCES projects (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE",
+          "table": "shared_contributor_projects",
+          "referenced_table": "projects",
+          "columns": [
+            "project_id"
+          ],
+          "referenced_columns": [
+            "id"
+          ]
+        },
+        {
+          "name": "sqlite_autoindex_shared_contributor_projects_2",
+          "type": "PRIMARY KEY",
+          "def": "PRIMARY KEY (owner, project_uuid)",
+          "table": "shared_contributor_projects",
+          "columns": [
+            "owner",
+            "project_uuid"
+          ]
+        },
+        {
+          "name": "sqlite_autoindex_shared_contributor_projects_1",
+          "type": "UNIQUE",
+          "def": "UNIQUE (project_id)",
+          "table": "shared_contributor_projects",
+          "columns": [
+            "project_id"
+          ]
+        }
+      ],
+      "def": "CREATE TABLE shared_contributor_projects (\n            owner TEXT NOT NULL,\n            project_uuid TEXT NOT NULL,\n            project_id INTEGER NOT NULL UNIQUE REFERENCES projects(id) ON DELETE CASCADE,\n            PRIMARY KEY (owner, project_uuid)\n         )"
     }
   ],
   "relations": [
@@ -3308,6 +3405,19 @@
       ],
       "parent_cardinality": "zero_or_one",
       "def": "FOREIGN KEY (project_id) REFERENCES projects (id) ON UPDATE NO ACTION ON DELETE SET NULL MATCH NONE"
+    },
+    {
+      "table": "shared_contributor_projects",
+      "columns": [
+        "project_id"
+      ],
+      "cardinality": "zero_or_one",
+      "parent_table": "projects",
+      "parent_columns": [
+        "id"
+      ],
+      "parent_cardinality": "exactly_one",
+      "def": "FOREIGN KEY (project_id) REFERENCES projects (id) ON UPDATE NO ACTION ON DELETE CASCADE MATCH NONE"
     }
   ],
   "driver": {

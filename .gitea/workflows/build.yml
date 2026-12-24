@@ -1,0 +1,134 @@
+name: SDH builds
+
+on:
+  push:
+    branches: [dev, ci/runner-check]
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    container: public.ecr.aws/docker/library/ubuntu:22.04
+    steps:
+      - name: Bootstrap the Ubuntu container before checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get -o APT::Sandbox::User=root update -qq
+          apt-get -o APT::Sandbox::User=root install -y --no-install-recommends ca-certificates git curl xz-utils python3
+          curl -fsSL --retry 3 https://nodejs.org/dist/v22.24.0/node-v22.24.0-linux-x64.tar.xz -o /tmp/node.tar.xz
+          echo 'd97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2  /tmp/node.tar.xz' | sha256sum -c -
+          tar -xJf /tmp/node.tar.xz --strip-components=1 -C /usr/local
+      # The shared runner cannot populate its host-side cache for external actions.
+      - name: Checkout exact revision
+        shell: bash
+        env:
+          JOB_AUTH: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SERVER_URL" == https://* && "$GITHUB_REPOSITORY" =~ ^[a-zA-Z0-9_.-]+/solo-dev-hub$ ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && -n "$JOB_AUTH" ]]
+          git init -q
+          GIT_TERMINAL_PROMPT=0 git -c http.followRedirects=false -c credential.helper= \
+            -c 'credential.helper=!f() { if [ "$1" = get ]; then printf "username=x-access-token\\npassword=%s\\n" "$JOB_AUTH"; fi; }; f' \
+            fetch --no-tags --depth=2 "${GITHUB_SERVER_URL%/}/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          unset JOB_AUTH
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
+      - run: bash scripts/setup-linux-ci.sh build
+      # The runner's PID 1 is sleep. Reap orphaned descendants within each step.
+      - run: tini -s -- python3 -B scripts/test_gitea_artifacts.py
+      - run: tini -s -- npm ci
+      - run: tini -s -- npm run check
+      - run: tini -s -- npm test
+      - run: tini -s -- node --test scripts/release-tests.mjs
+      - name: Rust tests with filesystem permissions enforced
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Container root otherwise reads even mode-000 directories in clone tests.
+          restricted=(tini -s -- setpriv --bounding-set=-dac_override,-dac_read_search)
+          probe=$(mktemp -d)
+          chmod 000 "$probe"
+          "${restricted[@]}" test ! -r "$probe"
+          rmdir "$probe"
+          "${restricted[@]}" cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- --include-ignored --skip db::migrations::tests::export_fresh_schema_db
+      - run: tini -s -- node scripts/build-bundles.mjs linux
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ github.ref != 'refs/heads/ci/runner-check' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+      - run: python3 scripts/gitea_artifacts.py upload linux
+
+  windows:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/ci/runner-check'
+    runs-on: sdh-windows
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: npm.cmd ci
+        shell: powershell
+      - run: node scripts/build-bundles.mjs windows
+        shell: powershell
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ github.ref != 'refs/heads/ci/runner-check' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows
+          path: dist-ci/windows/
+          if-no-files-found: error
+
+  macos:
+    if: github.ref != 'refs/heads/ci/runner-check'
+    runs-on: sdh-macos
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: npm ci
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
+      - run: node scripts/build-bundles.mjs macos
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos
+          path: dist-ci/macos/
+          if-no-files-found: error
+
+  assemble:
+    if: github.ref != 'refs/heads/ci/runner-check' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/'))
+    needs: [linux, windows, macos]
+    runs-on: ubuntu-latest
+    container: public.ecr.aws/docker/library/node:22-bookworm
+    steps:
+      - name: Checkout exact revision
+        shell: bash
+        env:
+          JOB_AUTH: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SERVER_URL" == https://* && "$GITHUB_REPOSITORY" =~ ^[a-zA-Z0-9_.-]+/solo-dev-hub$ ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && -n "$JOB_AUTH" ]]
+          git init -q
+          GIT_TERMINAL_PROMPT=0 git -c http.followRedirects=false -c credential.helper= \
+            -c 'credential.helper=!f() { if [ "$1" = get ]; then printf "username=x-access-token\\npassword=%s\\n" "$JOB_AUTH"; fi; }; f' \
+            fetch --no-tags --depth=2 "${GITHUB_SERVER_URL%/}/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          unset JOB_AUTH
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
+      - run: bash scripts/setup-linux-ci.sh assemble
+      - run: python3 scripts/gitea_artifacts.py download
+      - run: node scripts/release-assets.mjs
+      - name: Save rehearsal for inspection
+        if: github.event_name == 'workflow_dispatch'
+        run: python3 scripts/gitea_artifacts.py upload verified-release
+      - name: Publish verified tag only
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: node scripts/publish-release.mjs
+        env:
+          GH_TOKEN: ${{ secrets.GH_RELEASE_TOKEN }}

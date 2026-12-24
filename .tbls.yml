@@ -103,6 +103,13 @@ comments:
       anchor: Normalized canonical GitHub owner/repo; a missing anchor never elects a replacement implicitly.
       dev_ref: Exact configured owner branch pinned at publication.
 
+  - table: shared_contributor_projects
+    tableComment: Local contributor project created from a freshly verified source. Never grants owner publication rights or identifies projects by name.
+    columnComments:
+      owner: Normalized owner login from the verified anchor.
+      project_uuid: Published immutable project identity scoped to its owner.
+      project_id: Local project retained across repeated observations and local renames.
+
   - table: shared_topology_projections
     tableComment: Last verified canonical owner snapshot, keyed by GitHub owner identity and immutable project UUID. It is not a repository, local relationship, or route grant.
     columnComments:

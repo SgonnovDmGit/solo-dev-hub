@@ -66,9 +66,14 @@ fn maintain_checkout(app: &AppHandle, attempt: sync::shared::ChronologyAttempt) 
     let db = app.state::<AppDb>();
     let id = attempt.id;
     let enrollment = || {
-        db.get_shared_state(id)
-            .ok()
-            .map(|s| (s.shared_role, s.shared_status))
+        let state = db.get_shared_state(id).ok()?;
+        let repo = db.get_repository(id).ok()?;
+        Some((
+            state.shared_role,
+            state.shared_status,
+            repo.project_id,
+            repo.role,
+        ))
     };
     let before = enrollment();
     if let Some(git) = crate::git_ops::cached_git() {
@@ -77,14 +82,15 @@ fn maintain_checkout(app: &AppHandle, attempt: sync::shared::ChronologyAttempt) 
         }) {
             let _ = app.emit("shared-data-imported", id);
         }
+        // Refresh the open card before a potentially slow project continuation.
+        if before != enrollment() {
+            let _ = app.emit("shared-enrollment-changed", id);
+        }
         if sync::shared::resume_verified_projects(&db, id, dirs::home_dir()) {
             let _ = app.emit("shared-data-imported", id);
             commands::rule_proposals::schedule_index_refresh(app);
             commands::rule_proposals::schedule_pending_rule_deliveries(app);
         }
-    }
-    if before != enrollment() {
-        let _ = app.emit("shared-enrollment-changed", id);
     }
 }
 

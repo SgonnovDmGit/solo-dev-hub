@@ -4,6 +4,16 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 
 ## [Unreleased]
 
+## [1.26.5] — 2026-12-24
+
+### Changed
+- Release builds run on Gitea Actions. Packages and signatures are verified before publication to GitHub Releases. The update channel stays the same (T-000326).
+
+### Fixed
+- If an enrolled contributor's repository appears under Unassigned, SDH restores its project and role after verifying the owner's data. No new join request is needed. Existing assignments and unrelated projects with the same name are preserved (T-000316, T-000325).
+- The open repository and sidebar now update after recovery. A requested Sync continues when the project is ready, even after a restart, without turning on automatic sync (T-000317).
+- Linux build containers now reap orphaned Git processes during testing and packaging (T-000328).
+
 ## [1.26.4] — 2026-12-20
 
 ### Fixed

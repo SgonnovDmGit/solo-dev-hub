@@ -1,0 +1,44 @@
+name: SDH macOS runner check
+
+on:
+  push:
+    branches: [ci/macos-check]
+
+permissions:
+  contents: read
+
+jobs:
+  macos-check:
+    runs-on: sdh-macos
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: npm ci
+      - run: node scripts/build-bundles.mjs macos
+      - name: Verify the apps inside both disk images
+        shell: bash
+        run: |
+          set -euo pipefail
+          for arch in x64 aarch64; do
+            image=(dist-ci/macos/*_"$arch".dmg)
+            [[ ${#image[@]} == 1 && -s "${image[0]}" ]]
+            hdiutil verify "${image[0]}"
+            mount=$(mktemp -d)
+            hdiutil attach -readonly -nobrowse -mountpoint "$mount" "${image[0]}"
+            trap 'hdiutil detach "$mount"' EXIT
+            app="$mount/Solo Dev Hub.app"
+            cpu=x86_64
+            if [[ "$arch" == aarch64 ]]; then cpu=arm64; fi
+            [[ $(lipo -archs "$app/Contents/MacOS/solo-dev-hub") == "$cpu" ]]
+            codesign --verify --deep --strict "$app"
+            hdiutil detach "$mount"
+            trap - EXIT
+            if [[ -d "$mount" ]]; then rmdir "$mount"; fi
+            echo "Verified $cpu DMG"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos-check
+          path: dist-ci/macos/
+          if-no-files-found: error

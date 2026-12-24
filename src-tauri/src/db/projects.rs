@@ -768,7 +768,7 @@ impl AppDb {
     /// connection so it can be reused both by the assignment gate and the type switch.
     ///
     /// Rule: role ∈ {server, admin_client}, and no other repo holds that same role.
-    fn check_codex_repo_slot(
+    pub(super) fn check_codex_repo_slot(
         conn: &rusqlite::Connection,
         project_id: i64,
         role: Option<&str>,

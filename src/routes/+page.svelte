@@ -9,7 +9,7 @@
   import { initUiScale } from '$lib/ui-scale';
   import { loadProjects } from '$lib/stores/projects';
   import { startAutoSyncTimer } from '$lib/stores/autosync';
-  import { refreshShared } from '$lib/stores/shared';
+  import { refreshAfterSync, refreshShared } from '$lib/stores/shared';
   import { loadAllRepos, backfillAutocommitDevBranch, pendingMergeCases, type AmbiguousMergeCase } from '$lib/stores/repos';
   import { addToast } from '$lib/stores/ui';
   import { resolveMergeWithLocal, forceInsertGithubRepo, takeStartupRulesReport } from '$lib/api/tauri-commands';
@@ -96,7 +96,7 @@
 
   onMount(() => {
     const listener = listen('shared-enrollment-changed', () => {
-      void Promise.all([loadProjects(), loadAllRepos(), refreshShared()]);
+      void refreshAfterSync();
     }).catch(() => undefined);
     return () => { void listener.then(unlisten => unlisten?.()); };
   });

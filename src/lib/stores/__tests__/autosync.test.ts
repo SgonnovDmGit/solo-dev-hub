@@ -4,7 +4,7 @@
  * It now reports those (rare) rule findings; other errors stay swallowed.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { writable } from 'svelte/store';
+import { get, writable } from 'svelte/store';
 
 const syncProject = vi.fn();
 const setSharedAdminVerified = vi.fn();
@@ -92,6 +92,34 @@ describe('auto-sync rule findings', () => {
     syncProject.mockResolvedValue(result({}));
     await runOneTick();
     expect(refreshAfterSync).toHaveBeenCalledTimes(1);
+  });
+
+  it('picks up a recovered project on the running timer only after both opt-ins', async ({ onTestFinished }) => {
+    const { projects } = await import('../projects');
+    const { autoSyncEnabled } = await import('../settings');
+    const original = get(projects);
+    const enabled = get(autoSyncEnabled);
+    onTestFinished(() => {
+      projects.set(original);
+      autoSyncEnabled.set(enabled);
+    });
+    const info = {
+      id: 8, name: 'Info', project_type: 'microservice', description: null,
+      created_at: '2026-12-24', auto_sync_enabled: false,
+    };
+    syncProject.mockResolvedValue(result({}));
+    projects.set([]);
+    await runOneTick();
+    projects.set([info]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(syncProject).not.toHaveBeenCalled();
+    autoSyncEnabled.set(false);
+    projects.set([{ ...info, auto_sync_enabled: true }]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(syncProject).not.toHaveBeenCalled();
+    autoSyncEnabled.set(true);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(syncProject.mock.calls).toEqual([[info.id]]);
   });
 
   it('stays quiet on ordinary errors and when no rule changed', async () => {

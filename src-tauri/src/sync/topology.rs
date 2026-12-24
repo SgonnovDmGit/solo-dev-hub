@@ -21,6 +21,8 @@ pub(crate) use privacy::{Evidence, EvidenceRequest, Privacy, PublicationStatus};
 use privacy::{RepoIdentity, Scope};
 
 pub const PATH: &str = ".sdh/topology.json";
+pub(super) const ANCHOR_FETCH_FAILED: &str = "cannot fetch topology anchor: ";
+pub(super) const SOURCE_ADVANCED: &str = "the owner ref advanced during topology verification";
 const FORMAT: u32 = 1;
 const MAX_BYTES: u64 = 256 * 1024;
 // Serializes attempt settlement across two local clones of the same project.
@@ -297,7 +299,7 @@ fn fetch_anchor(
     }
     let bare = tempfile::tempdir().map_err(|_| "cannot open a bare structural cache")?;
     let revision = git_sync::fetch_structural_tip(git, bare.path(), &url(&p.anchor), &p.dev_ref)
-        .map_err(|_| format!("cannot read {}/{}", p.anchor, p.dev_ref))?;
+        .map_err(|_| format!("{ANCHOR_FETCH_FAILED}{}/{}", p.anchor, p.dev_ref))?;
     let s = read_structure(git, bare.path(), &revision)?;
     ss::validate_structure(&s, &p.anchor, admins)?;
     if !ss::logins_equal(&s.main.login, &identity.owner)
@@ -364,7 +366,7 @@ fn structural_url(slug: &str) -> String {
 
 #[cfg(test)]
 thread_local! {
-    static TEST_ORIGINS: std::cell::RefCell<HashMap<String, String>> = Default::default();
+    pub(super) static TEST_ORIGINS: std::cell::RefCell<HashMap<String, String>> = Default::default();
 }
 
 fn read_structure(git: &GitBinary, root: &Path, rev: &str) -> Result<ss::ProjectStructure, String> {
@@ -406,7 +408,8 @@ pub(crate) fn observe(
     root: &Path,
     branch: &str,
     tip: &str,
-) -> Result<(), String> {
+    login: &str,
+) -> Result<bool, String> {
     let cached = db.topology_source_identity(repo.id).map_err(db_err)?;
     let result = (|| {
         let github = repo
@@ -419,18 +422,16 @@ pub(crate) fn observe(
         if s.main.dev_branch != branch {
             return Err("the source structure was not read from its owner ref".into());
         }
-        let login = db
-            .github_login()
-            .ok_or("there is no verified GitHub login")?;
-        if db.get_shared_state(repo.id).map_err(db_err)?.shared_mode
-            || ss::repo_owner_is(github, &login)
-            || ss::derive_role(Some(&s), Some(&login)) != Some(ss::Role::Contributor)
+        if db.github_login().as_deref() != Some(login)
+            || db.get_shared_state(repo.id).map_err(db_err)?.shared_mode
+            || ss::repo_owner_is(github, login)
+            || ss::derive_role(Some(&s), Some(login)) != Some(ss::Role::Contributor)
         {
             return Err("the source no longer enrolls this contributor".into());
         }
         let Some(pointer) = s.topology else {
             return if cached.is_none() {
-                Ok(())
+                Ok(false)
             } else {
                 Err("the owner removed the topology pointer".into())
             };
@@ -465,6 +466,14 @@ pub(crate) fn observe(
         } else {
             verify_anchor(db, git, &advertised)?
         };
+        // A fresh graph from the same ref must not be combined with an older
+        // roster: the intervening commit may have revoked this contributor.
+        if anchor.identity.pointer.anchor.eq_ignore_ascii_case(github)
+            && anchor.identity.pointer.dev_ref == branch
+            && anchor.revision != tip
+        {
+            return Err(SOURCE_ADVANCED.into());
+        }
         if !anchor
             .payload
             .parts
@@ -473,10 +482,13 @@ pub(crate) fn observe(
         {
             return Err("the canonical anchor no longer lists the source repository".into());
         }
+        if repo.project_id.is_none() {
+            super::shared::verify_bound_origin(git, root, github)?;
+        }
         let current = db.get_repository(repo.id).map_err(db_err)?;
         if current.github_name != repo.github_name
             || current.local_path != repo.local_path
-            || db.github_login().as_deref() != Some(login.as_str())
+            || db.github_login().as_deref() != Some(login)
             || db.get_shared_state(repo.id).map_err(db_err)?.shared_mode
             || ss::AdminVerified::load(db) != admins
             || git_sync::rev_parse(git, root, &format!("refs/remotes/origin/{branch}"))?.as_deref()
@@ -484,7 +496,7 @@ pub(crate) fn observe(
         {
             return Err("the topology source changed during verification".into());
         }
-        db.save_topology_projection(repo.id, &github.to_ascii_lowercase(), tip, &anchor, &admins)
+        db.save_topology_projection(repo, login, tip, &anchor, &admins)
             .map_err(db_err)
     })();
     if let Err(reason) = &result {
@@ -1535,6 +1547,179 @@ mod tests {
         }
         .key()
         .is_err());
+    }
+
+    #[test]
+    fn verified_parts_share_only_their_own_project_and_roll_back_failed_assignments() {
+        let db = local_db("helper");
+        let checkout = tempfile::tempdir().unwrap();
+        let project_uuid = Uuid::new_v4();
+        let mut graph = VerifiedAnchor {
+            identity: Identity {
+                owner: "owner".into(),
+                pointer: Pointer {
+                    format: FORMAT,
+                    project_uuid,
+                    anchor: "owner/api".into(),
+                    dev_ref: "dev".into(),
+                },
+            },
+            revision: "oid".into(),
+            payload: Payload {
+                format: FORMAT,
+                project_uuid,
+                name: "Shared".into(),
+                project_type: "standard".into(),
+                parts: vec![],
+                connections: vec![],
+                routes: vec![],
+                handover: None,
+            },
+        };
+        let mut repos = Vec::new();
+        for (slug, role) in [("owner/api", "server"), ("owner/site", "client")] {
+            graph.payload.parts.push(Part {
+                github: slug.into(),
+                role: role.into(),
+            });
+            let row = db
+                .upsert_repository(slug, None, None, None, None, None)
+                .unwrap();
+            repos.push(
+                db.set_repo_local_path(row.id, checkout.path().to_str())
+                    .unwrap(),
+            );
+        }
+        graph.payload.routes = routes(&graph.payload.parts, &[]).unwrap();
+        let apply = |repo: &Repository| {
+            db.save_topology_projection(
+                repo,
+                "helper",
+                "oid",
+                &graph,
+                &ss::AdminVerified::default(),
+            )
+        };
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_assignment BEFORE UPDATE OF project_id ON repositories
+             BEGIN SELECT RAISE(ABORT, 'fixture rollback'); END;",
+            )
+            .unwrap();
+        assert!(apply(&repos[0]).is_err());
+        assert!(db.list_projects().unwrap().is_empty());
+        assert!(db.topology_source_identity(repos[0].id).unwrap().is_none());
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_assignment")
+            .unwrap();
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| apply(&repos[0]));
+            let b = scope.spawn(|| apply(&repos[1]));
+            assert!(a.join().unwrap().unwrap());
+            assert!(b.join().unwrap().unwrap());
+        });
+        let projects = db.list_projects().unwrap();
+        assert_eq!(projects.len(), 1);
+        for repo in repos {
+            assert_eq!(
+                db.get_repository(repo.id).unwrap().project_id,
+                Some(projects[0].id)
+            );
+        }
+    }
+
+    #[test]
+    fn verified_topology_recovers_an_enrolled_unassigned_repo() {
+        let server = Origin::new("owner/info");
+        let owner = local_db("owner");
+        let project = fixture_project(&owner, &server, None, "Info");
+        owner.update_project_type(project, "microservice").unwrap();
+        let (_, mut structure) = server.snapshot();
+        structure.project.project_type = "microservice".into();
+        let uuid = Uuid::new_v4();
+        structure.topology = Some(Pointer {
+            format: FORMAT,
+            project_uuid: uuid,
+            anchor: server.slug.clone(),
+            dev_ref: "dev".into(),
+        });
+        let payload = Payload {
+            format: FORMAT,
+            project_uuid: uuid,
+            name: "Info".into(),
+            project_type: "microservice".into(),
+            parts: part_list(&structure),
+            connections: vec![],
+            routes: vec![],
+            handover: None,
+        };
+        server.publish_fixture(&structure, Some(&payload));
+        let storage = tempfile::tempdir().unwrap();
+        let file = storage.path().join("helper.db");
+        let helper = AppDb::new(file.clone()).unwrap();
+        helper.set_setting("github_login", "helper").unwrap();
+        let unrelated = helper.create_project("Info", None, "microservice").unwrap();
+        let repo = server.bind(&helper, None, None, false);
+        helper
+            .set_shared_role(repo.id, Some("contributor"))
+            .unwrap();
+        ss::pin_after_accept(&helper, repo.id, &structure).unwrap();
+        let root = server.work.path();
+        let (tip, _) = server.snapshot();
+        let observe_source =
+            |db: &AppDb, repo: &Repository| observe(db, &git(), repo, root, "dev", &tip, "helper");
+        helper.set_setting("github_login", "changed").unwrap();
+        assert!(observe_source(&helper, &repo).is_err());
+        helper.set_setting("github_login", "helper").unwrap();
+        assert!(helper.get_repository(repo.id).unwrap().project_id.is_none());
+        let check = |helper: &AppDb| {
+            let current = helper.get_repository(repo.id).unwrap();
+            observe_source(helper, &current).unwrap();
+            helper.get_repository(repo.id).unwrap()
+        };
+        let recovered = check(&helper);
+        assert!(helper.topology_source_identity(repo.id).unwrap().is_some());
+        let id = recovered
+            .project_id
+            .expect("verified source needs a local project");
+        assert_ne!(id, unrelated.id);
+        assert_eq!(helper.get_project(id).unwrap().project_type, "microservice");
+        assert!(!helper.get_project(id).unwrap().auto_sync_enabled);
+        assert_eq!(recovered.role.as_deref(), Some("server"));
+        helper.update_project(id, "My local name", None).unwrap();
+        helper.assign_repository(repo.id, None, None).unwrap();
+        drop(helper);
+        let helper = AppDb::new(file).unwrap();
+        helper.mark_topology_stale_at_startup().unwrap();
+        let url = TEST_ORIGINS.with(|urls| urls.borrow_mut().remove(&server.slug).unwrap());
+        assert!(observe_source(&helper, &repo).is_err());
+        assert!(helper.get_repository(repo.id).unwrap().project_id.is_none());
+        TEST_ORIGINS.with(|urls| urls.borrow_mut().insert(server.slug.clone(), url));
+        assert_eq!(check(&helper).project_id, Some(id));
+        assert_eq!(helper.get_project(id).unwrap().name, "My local name");
+        helper
+            .assign_repository(repo.id, Some(unrelated.id), Some("other"))
+            .unwrap();
+        let existing = check(&helper);
+        assert_eq!(existing.project_id, Some(unrelated.id));
+        assert_eq!(existing.role.as_deref(), Some("other"));
+        assert_eq!(helper.list_projects().unwrap().len(), 2);
+
+        // The anchor is the source itself. The second fetch can already see a
+        // revocation while this checkout still has the previously enrolled tip.
+        helper.assign_repository(repo.id, None, None).unwrap();
+        structure.participants.clear();
+        server.publish_fixture(&structure, Some(&payload));
+        g(root, &["update-ref", "refs/remotes/origin/dev", &tip]);
+        assert_eq!(observe_source(&helper, &repo).unwrap_err(), SOURCE_ADVANCED);
+        let latest = server.snapshot().0;
+        g(root, &["update-ref", "refs/remotes/origin/dev", &latest]);
+        assert!(observe(&helper, &git(), &repo, root, "dev", &latest, "helper").is_err());
+        assert!(helper.get_repository(repo.id).unwrap().project_id.is_none());
     }
 
     #[test]

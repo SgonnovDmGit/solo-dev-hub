@@ -1,0 +1,24 @@
+name: Prepare Git for the SDH Mac runner
+
+on:
+  push:
+    branches: [ci/macos-git]
+
+permissions:
+  contents: read
+
+jobs:
+  macos-git:
+    runs-on: sdh-macos
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: bash scripts/setup-macos-runner.sh --prepare-git
+      - name: Verify Git on the runner's normal PATH
+        shell: bash
+        run: |
+          set -euo pipefail
+          git --version
+          git worktree list --porcelain -z >/dev/null
+          git check-attr --source="$GITHUB_SHA" text -- scripts/setup-macos-runner.sh
