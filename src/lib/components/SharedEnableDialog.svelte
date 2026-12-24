@@ -12,12 +12,14 @@
     /** `true` public, `false` private, `null` unknown (no warning). */
     isPublic: boolean | null;
     blockingLines: IgnoreLine[];
+    manualRules: string[];
+    revised: boolean;
     busy?: boolean;
     onConfirm: () => void;
     onCancel: () => void;
   }
 
-  let { repoName, devBranch, isPublic, blockingLines, busy = false, onConfirm, onCancel }: Props = $props();
+  let { repoName, devBranch, isPublic, blockingLines, manualRules, revised, busy = false, onConfirm, onCancel }: Props = $props();
 
   const hasBlocking = $derived(blockingLines.length > 0);
 </script>
@@ -55,6 +57,19 @@
         <div class="banner neutral">{$tStore('shared.enable.visibilityUnknown' as any)}</div>
       {/if}
 
+      {#if revised}
+        <div class="banner warning">{$tStore('shared.enable.revised')}</div>
+      {/if}
+      {#if manualRules.length}
+        <div class="banner caution">
+          <div class="banner-title">{$tStore('shared.enable.manual')}</div>
+          <ul class="lines">
+            {#each manualRules as line}
+              <li><span class="text">{line}</span></li>
+            {/each}
+          </ul>
+        </div>
+      {/if}
       {#if hasBlocking}
         <div class="banner caution">
           <div class="banner-title">{$tStore('shared.enable.blockingTitle' as any)}</div>

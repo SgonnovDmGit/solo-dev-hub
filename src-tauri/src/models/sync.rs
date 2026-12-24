@@ -107,6 +107,10 @@ pub enum SyncIssueCode {
     SharedChronologyDeferred,
     /// The local checkout is not on this installation's enrolled branch.
     SharedCheckoutBranch,
+    /// A new channel file is ignored, or a probe found a rule for future files.
+    InoutboxIgnored,
+    InoutboxIgnoreRisk,
+    InoutboxIgnoreCheckFailed,
     /// F-000045: the picked clone target cannot be used (a file, an unreadable
     /// folder, a non-empty non-git folder, another repo's clone, a nested
     /// folder of one). Nothing was touched. subject = repo, target = path.
@@ -135,6 +139,8 @@ pub struct SyncIssue {
     /// carrying their own action populate it (`rule_unknown_skill` today).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignore: Option<IgnoreProposal>,
 }
 
 /// T-000198: what a `lookup_failed` issue was reading — the fixed `target`
@@ -164,6 +170,7 @@ impl SyncIssue {
             target: None,
             detail: None,
             repo_id: None,
+            ignore: None,
         }
     }
 
@@ -284,11 +291,28 @@ pub struct IgnoreLine {
     pub text: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IgnoreProposal {
+    pub repo_id: i64,
+    pub source: String,
+    pub lines: Vec<IgnoreLine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IgnoreFix {
+    pub changed: bool,
+    pub issues: Vec<SyncIssue>,
+}
+
 /// F-000044 / T-000220: what the owner must settle before shared mode can be
 /// switched on for a repo.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SharedPreflight {
     pub blocking_lines: Vec<IgnoreLine>,
+    pub manual_rules: Vec<String>,
+    pub snapshot_id: String,
     /// The repo belongs to no project.
     pub missing_project: bool,
     /// The repo has no auto-commit (dev) branch set.
@@ -598,6 +622,9 @@ mod tests {
             SharedClockDegraded,
             SharedChronologyDeferred,
             SharedCheckoutBranch,
+            InoutboxIgnored,
+            InoutboxIgnoreRisk,
+            InoutboxIgnoreCheckFailed,
         ];
         for code in &all {
             match code {
@@ -636,7 +663,10 @@ mod tests {
                 | CloneAttachFailed
                 | SharedClockDegraded
                 | SharedChronologyDeferred
-                | SharedCheckoutBranch => {}
+                | SharedCheckoutBranch
+                | InoutboxIgnored
+                | InoutboxIgnoreRisk
+                | InoutboxIgnoreCheckFailed => {}
             }
         }
         all

@@ -2,10 +2,68 @@
  * T-000198: sync issues arrive as codes and are translated here, one line per
  * issue. The raw detail (OS / git text) is never translated.
  */
-import { describe, it, expect } from 'vitest';
-import { formatSyncIssue, formatSyncIssues } from '../sync-issues';
+import { describe, it, expect, vi } from 'vitest';
+import { get } from 'svelte/store';
+import { addToast, dismissToast, toasts } from '$lib/stores/ui';
+import { fixInoutboxIgnore } from '$lib/api/tauri-commands/sync';
+import { formatSyncIssue, formatSyncIssues, toastSyncIssues, visibleSyncIssues } from '../sync-issues';
 import { SYNC_ISSUE_CODES, SYNC_ISSUE_LOOKUPS, type SyncIssue } from '$lib/types';
 import { translations } from '$lib/i18n/translations';
+
+vi.mock('$lib/api/tauri-commands/sync', () => ({ fixInoutboxIgnore: vi.fn() }));
+
+describe('InOutBox warnings', () => {
+  const issue = (snapshot_id?: string): SyncIssue => ({
+    code: 'inoutbox_ignored',
+    subject: 'example',
+    ignore: { repo_id: 7, source: '.gitignore', lines: [{ line_no: 26, text: '/docs/InOutBox/' }], snapshot_id },
+  });
+
+  it('shows the exact reason in both languages and distinguishes risk from real files', () => {
+    expect(formatSyncIssue(issue('v1'), 'ru')).toContain('Причина: .gitignore:26 — /docs/InOutBox/');
+    expect(formatSyncIssue(issue('v1'), 'en')).toContain('Reason: .gitignore:26 — /docs/InOutBox/');
+    expect(formatSyncIssue(issue(), 'ru')).toContain('вручную');
+    expect(formatSyncIssue({ ...issue(), code: 'inoutbox_ignore_risk' }, 'en')).toContain('could hide');
+  });
+
+  it('does not consume a background warning; replaces stale consent and reopens after close', async ({ onTestFinished }) => {
+    onTestFinished(() => toasts.set([]));
+    const warn = (version?: string) => toastSyncIssues('{0}', [issue(version)], 'warning');
+    addToast('unrelated', 'warning');
+    expect(visibleSyncIssues([issue('v1')], true)).toEqual([]);
+    warn('v1');
+    const first = get(toasts)[1];
+    expect(first.action?.confirmMessage).toContain('.gitignore:26 — /docs/InOutBox/');
+    warn('v1');
+    expect(get(toasts)).toHaveLength(2);
+    expect(get(toasts)[1].id).toBe(first.id);
+    // Cancel leaves the toast intact. Closing it removes its dedup key.
+    dismissToast(first.id);
+    warn('v1');
+    const reopened = get(toasts)[1];
+    expect(reopened.id).not.toBe(first.id);
+    expect(fixInoutboxIgnore).not.toHaveBeenCalled();
+    warn('v2');
+    expect(get(toasts)).toHaveLength(2);
+    expect(get(toasts)[1].id).not.toBe(reopened.id);
+    vi.mocked(fixInoutboxIgnore).mockResolvedValueOnce({ changed: false, issues: [issue('v3')] });
+    await get(toasts)[1].action!.run();
+    expect(fixInoutboxIgnore).toHaveBeenCalledWith(7, 'v2');
+    const next = get(toasts).find(t => t.ignore);
+    expect(next?.ignore?.snapshot).toBe('v3');
+    vi.mocked(fixInoutboxIgnore).mockResolvedValueOnce({ changed: true, issues: [issue('v4')] });
+    await next!.action!.run();
+    expect(fixInoutboxIgnore).toHaveBeenCalledWith(7, 'v3');
+    expect(get(toasts).some(t => t.type === 'success')).toBe(false);
+    vi.mocked(fixInoutboxIgnore).mockResolvedValueOnce({ changed: true, issues: [] });
+    await get(toasts).find(t => t.ignore)!.action!.run();
+    expect(fixInoutboxIgnore).toHaveBeenCalledWith(7, 'v4');
+    expect(get(toasts).filter(t => t.ignore)).toEqual([]);
+    expect(get(toasts)[0].message).toBe('unrelated');
+    warn();
+    expect(get(toasts).find(t => t.ignore)?.action).toBeUndefined();
+  });
+});
 
 describe('formatSyncIssue', () => {
   const copy: SyncIssue = {

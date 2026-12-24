@@ -547,7 +547,7 @@ fn copy_responses_back(
     }
 }
 
-fn remote_req_artifact(name: &str) -> bool {
+pub(super) fn remote_req_artifact(name: &str) -> bool {
     use super::requirements::ReqName;
     ReqName::parse(name).is_some()
         || ReqName::from_marker(name).is_some()

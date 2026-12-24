@@ -77,4 +77,13 @@ describe('mergeRerun', () => {
     expect(merged.errors).toEqual([]);
     expect(merged.admin_checks).toEqual([]);
   });
+
+  it('offers only the final ignore proposal after admin verification', () => {
+    const result = (snapshot_id: string) => base({ errors: [{
+      code: 'inoutbox_ignore_risk', subject: 'example',
+      ignore: { repo_id: 7, source: '.gitignore', lines: [{ line_no: 2, text: 'docs/InOutBox/' }], snapshot_id },
+    }] });
+    expect(mergeRerun(result('old'), result('new')).errors).toEqual(result('new').errors);
+    expect(mergeRerun(result('old'), base({})).errors).toEqual([]);
+  });
 });

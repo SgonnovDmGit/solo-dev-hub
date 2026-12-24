@@ -1,14 +1,87 @@
-// .gitignore managed-block sync. Thin wrapper over the shared dedup-aware
-// section-merge in `managed_block` — targets `<repo_root>/.gitignore`.
+// .gitignore managed-block sync. Reuse managed_block's rule selection
+// without normalizing any of the user's existing rule lines.
 
-use super::managed_block::sync_managed_block;
+use super::managed_block::render_managed_block;
+use std::fs;
 use std::path::Path;
 
+const BEGIN: &str = "# --- solo-dev-hub:begin ---";
+const END: &str = "# --- solo-dev-hub:end ---";
+
+/// Only an unambiguous pair owns the intervening lines. A single orphan
+/// still self-heals, but owns nothing beyond the marker itself.
+pub(super) fn managed_span(text: &str) -> Result<Option<std::ops::RangeInclusive<u32>>, String> {
+    let markers: Vec<_> = text
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| l.contains("solo-dev-hub:begin") || l.contains("solo-dev-hub:end"))
+        .map(|(i, l)| (i as u32 + 1, l))
+        .collect();
+    match markers.as_slice() {
+        [] => Ok(None),
+        [(i, BEGIN | END)] => Ok(Some(*i..=*i)),
+        [(i, BEGIN), (j, END)] => Ok(Some(*i..=*j)),
+        _ => Err("ambiguous Solo Dev Hub markers in .gitignore".into()),
+    }
+}
+
+pub(super) fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true; // junction or other reparse point
+        }
+    }
+    meta.is_symlink()
+}
+
+pub(super) fn read_ignore(root: &Path) -> Result<Option<Vec<u8>>, String> {
+    let path = root.join(".gitignore");
+    match path.symlink_metadata() {
+        Ok(m) if m.is_file() && !is_link(&m) => fs::read(path).map(Some).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        _ => Err(".gitignore is not a readable regular file".into()),
+    }
+}
+
+/// Shared by the mode-switch preview and the actual sync write.
+pub(super) fn render_ignore(template: &str, existing: &str) -> Result<String, String> {
+    let span = managed_span(existing)?;
+    let mut user = String::new();
+    for (i, line) in existing.split_inclusive('\n').enumerate() {
+        if !span.as_ref().is_some_and(|s| s.contains(&(i as u32 + 1))) {
+            user.push_str(line);
+        }
+    }
+    // Use the common dedup policy but retain the user's exact bytes,
+    // including CRLF, blank lines and significant trailing whitespace.
+    let rendered = render_managed_block(template, &user);
+    if let Some((_, block)) = rendered.split_once(BEGIN) {
+        if !user.is_empty() && !user.ends_with('\n') {
+            user.push('\n');
+        }
+        user.push_str(BEGIN);
+        user.push_str(block);
+    }
+    Ok(user)
+}
+
 /// Sync the managed `.gitignore` section between markers (dedup-aware).
-/// Returns true if the file was modified. See `sync_managed_block` for the
-/// full merge semantics.
+/// Returns true if the file was modified.
 pub fn sync_gitignore_section(template: &str, repo_root: &Path) -> Result<bool, String> {
-    sync_managed_block(template, &repo_root.join(".gitignore"))
+    let bytes = read_ignore(repo_root)?;
+    let existing = std::str::from_utf8(bytes.as_deref().unwrap_or_default())
+        .map_err(|_| "invalid UTF-8 in .gitignore")?;
+    let desired = render_ignore(template, existing)?;
+    if desired == existing {
+        return Ok(false);
+    }
+    if read_ignore(repo_root)? != bytes {
+        return Err(".gitignore changed during render".into());
+    }
+    fs::write(repo_root.join(".gitignore"), desired).map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -18,6 +91,21 @@ mod tests {
     use tempfile::TempDir;
 
     // ── sync_gitignore_section tests (F-016 dedup-merge) ──────────────────────
+
+    #[test]
+    fn inoutbox_ignore_does_not_consume_ambiguous_user_sections() {
+        let tmp = TempDir::new().unwrap();
+        for text in [
+            format!("{BEGIN}\n.env\n{BEGIN}\ndocs/InOutBox/*\n{END}\n"),
+            format!("{END}\n.env\n{BEGIN}\n"),
+            format!("# note about {BEGIN}\n.env\n{END}\n"),
+        ] {
+            let path = tmp.path().join(".gitignore");
+            fs::write(&path, &text).unwrap();
+            assert!(sync_gitignore_section("other", tmp.path()).is_err());
+            assert_eq!(fs::read_to_string(path).unwrap(), text);
+        }
+    }
 
     #[test]
     fn test_sync_gitignore_creates_new_file_with_block() {

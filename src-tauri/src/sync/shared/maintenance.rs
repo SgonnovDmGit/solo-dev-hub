@@ -1327,6 +1327,10 @@ pub(in crate::sync) fn verify_bound_origin(
     if cfg!(test) {
         return Ok(()); // the origin in the isolated fixtures is local
     }
+    verify_origin_urls(git, root, github)
+}
+
+pub(super) fn verify_origin_urls(git: &GitBinary, root: &Path, github: &str) -> Result<(), String> {
     for args in [
         &["remote", "get-url", "--all", "origin"][..],
         &["remote", "get-url", "--all", "--push", "origin"][..],
@@ -1335,10 +1339,18 @@ pub(in crate::sync) fn verify_bound_origin(
             git_sync::run_ok(git, root, args).map_err(|_| "cannot resolve the bound origin")?;
         let urls = std::str::from_utf8(&out.stdout).map_err(|_| "invalid bound origin")?;
         let mut urls = urls.lines();
-        if !urls
-            .next()
-            .is_some_and(|url| crate::git_ops::remote_matches_github(url, github))
-            || urls.next().is_some()
+        if !urls.next().is_some_and(|url| {
+            // The two-install harness binds both clones to this exact
+            // sibling. Exercise URL count and repointing checks in tests.
+            #[cfg(test)]
+            if root
+                .parent()
+                .is_some_and(|p| p.join("origin.git") == Path::new(url))
+            {
+                return true;
+            }
+            crate::git_ops::remote_matches_github(url, github)
+        }) || urls.next().is_some()
         {
             return Err("origin does not match the single bound GitHub repository".into());
         }

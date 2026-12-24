@@ -94,6 +94,19 @@ describe('auto-sync rule findings', () => {
     expect(refreshAfterSync).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps an ignore proposal in diagnostics without a background toast', async ({ onTestFinished }) => {
+    const debug = vi.spyOn(console, 'debug').mockImplementation(() => {});
+    onTestFinished(() => debug.mockRestore());
+    const errors = [{
+      code: 'inoutbox_ignored', subject: 'example',
+      ignore: { repo_id: 7, source: '.gitignore', lines: [{ line_no: 2, text: 'docs/InOutBox/' }], snapshot_id: 'a' },
+    }];
+    syncProject.mockResolvedValue(result({ errors }));
+    await runOneTick();
+    expect(debug).toHaveBeenCalledWith('Automatic sync diagnostics:', errors);
+    expect(addToast).not.toHaveBeenCalled();
+  });
+
   it('picks up a recovered project on the running timer only after both opt-ins', async ({ onTestFinished }) => {
     const { projects } = await import('../projects');
     const { autoSyncEnabled } = await import('../settings');

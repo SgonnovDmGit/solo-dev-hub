@@ -40,6 +40,8 @@ pub(crate) use maintenance::{
     ChronologyAttempt, ChronologyStatus,
 };
 mod edit_history;
+mod inoutbox_ignore;
+pub use inoutbox_ignore::fix_inoutbox_ignore;
 mod shortcuts;
 
 use crate::db::AppDb;
@@ -665,7 +667,9 @@ pub fn gitignore_template_for(template: &str, shared: bool, share_specs: bool) -
     }
     let mut out: Vec<&str> = template
         .lines()
-        .filter(|l| !SHARED_UNIGNORED_LINES.contains(&l.trim()))
+        .filter(|l| {
+            !SHARED_UNIGNORED_LINES.contains(&l.trim()) && !inoutbox_ignore::exact_rule(l.trim())
+        })
         .collect();
     // A trailing newline is not part of any managed rule; keep the text tidy.
     while out.last().is_some_and(|l| l.trim().is_empty()) {
@@ -5389,8 +5393,18 @@ fn fresh_issues(repo_id: i64, root: &Path, issues: Vec<SyncIssue>) -> Vec<SyncIs
     let previous = map.lock().unwrap().insert(key, current).unwrap_or_default();
     issues
         .into_iter()
-        .filter(|i| !previous.contains(&fingerprint(i)))
+        .filter(|i| inoutbox_ignore::is_diagnostic(i) || !previous.contains(&fingerprint(i)))
         .collect()
+}
+
+/// Both publication passes enumerate the same worktree. The caller holds
+/// the policy guard; this read-only probe must not try to acquire it again.
+pub(super) fn inoutbox_ignore_issues(
+    db: &AppDb,
+    git: &GitBinary,
+    repo: &Repository,
+) -> Vec<SyncIssue> {
+    inoutbox_ignore::diagnose(db, git, repo)
 }
 
 fn repo_issue(code: Code, repo: &Repository) -> SyncIssue {
@@ -10101,6 +10115,14 @@ impl SharedSync {
                     }
                 }
             }
+            // Probe after render, before either form of Phase B enumeration.
+            // Keep the result out of the delivery / retry state machine.
+            let ignore_issues = match (stale, git, pass.role) {
+                (false, Some(git), Some(Role::Main | Role::Contributor)) => {
+                    inoutbox_ignore_issues(db, git, &pass.repo)
+                }
+                _ => vec![],
+            };
             if !stale && !pass.halt {
                 if let (Some(git), Some(_)) = (git, pass.role) {
                     phase_b_repo(db, git, &mut pass);
@@ -10209,6 +10231,9 @@ impl SharedSync {
                 pass.halt && pass.committed || issues.iter().any(is_rule_delivery_retry);
             out.issues
                 .extend(fresh_issues(pass.repo.id, &pass.root, issues));
+            if !stale && !pass.cancelled {
+                out.issues.extend(ignore_issues);
+            }
             if pass.committed {
                 let name = pass.repo.display_name();
                 if !out.committed.contains(&name) {
@@ -12775,6 +12800,7 @@ fn mark_receipts_blocked(db: &AppDb, pass: &RepoPass, branch: &str) {
 fn probe_paths(share_specs: bool) -> Vec<String> {
     let mut v: Vec<String> = SHARED_UNIGNORED_LINES
         .iter()
+        .filter(|l| **l != "docs/InOutBox/")
         .filter(|l| share_specs || (**l != SPECS_IGNORE_LINE && **l != CODEX_IGNORE_LINE))
         .map(|l| {
             if l.ends_with('/') {
@@ -12789,24 +12815,6 @@ fn probe_paths(share_specs: bool) -> Vec<String> {
     v
 }
 
-fn managed_block_lines(text: &str) -> HashSet<u32> {
-    let mut inside = false;
-    let mut set = HashSet::new();
-    for (i, l) in text.lines().enumerate() {
-        let n = (i + 1) as u32;
-        if l.contains("solo-dev-hub:begin") {
-            inside = true;
-        }
-        if inside {
-            set.insert(n);
-        }
-        if l.contains("solo-dev-hub:end") {
-            inside = false;
-        }
-    }
-    set
-}
-
 /// User-section lines of the repo's own `.gitignore` that still ignore one of
 /// `probes` (a file path, probed with `git check-ignore -v`). Lines of the
 /// managed block are not reported (the sync rewrites it).
@@ -12815,66 +12823,27 @@ fn ignoring_lines(
     root: &Path,
     probes: &[String],
 ) -> Result<Vec<IgnoreLine>, String> {
-    let mut input = Vec::new();
-    for p in probes {
-        input.extend_from_slice(p.as_bytes());
-        input.push(0);
-    }
-    let out = run_with_stdin(
-        git,
-        root,
-        &["check-ignore", "-v", "-z", "--no-index", "--stdin"],
-        input,
-    )?;
-    match out.status.code() {
-        Some(0) | Some(1) => {}
-        _ => {
-            return Err(format!(
-                "git check-ignore failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ))
-        }
-    }
-    let text = std::fs::read_to_string(root.join(".gitignore")).unwrap_or_default();
-    let managed = managed_block_lines(&text);
+    let paths = probes.iter().map(|p| (p.clone(), false)).collect();
+    let hits = inoutbox_ignore::check(git, root, &paths)?;
+    let bytes = super::gitignore::read_ignore(root)?.unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes);
+    let managed = super::gitignore::managed_span(&text)?;
     let lines: Vec<&str> = text.lines().collect();
-    let fields = split_nul(&out.stdout);
     let mut found: BTreeMap<u32, String> = BTreeMap::new();
-    for rec in fields.chunks(4) {
-        if rec.len() < 4 {
-            break;
-        }
-        let (source, line_no, pattern) = (&rec[0], &rec[1], &rec[2]);
-        if source != ".gitignore" || pattern.starts_with('!') {
-            continue;
-        }
-        let Ok(n) = line_no.parse::<u32>() else {
-            continue;
-        };
-        if managed.contains(&n) {
+    for (source, n, pattern) in hits.into_values() {
+        if source != ".gitignore" || managed.as_ref().is_some_and(|s| s.contains(&n)) {
             continue;
         }
         let text = lines
             .get((n - 1) as usize)
             .map(|l| l.to_string())
-            .unwrap_or_else(|| pattern.clone());
+            .unwrap_or(pattern);
         found.insert(n, text);
     }
     Ok(found
         .into_iter()
         .map(|(line_no, text)| IgnoreLine { line_no, text })
         .collect())
-}
-
-/// User-section lines of the repo's own `.gitignore` that still ignore a shared
-/// path. T-000243: `share_specs` filters the specs folder out of the probe set
-/// when the policy is off (see `probe_paths`).
-pub fn blocking_ignore_lines(
-    git: &GitBinary,
-    root: &Path,
-    share_specs: bool,
-) -> Result<Vec<IgnoreLine>, String> {
-    ignoring_lines(git, root, &probe_paths(share_specs))
 }
 
 /// T-000243 review: user-section lines that still ignore `docs/superpowers/`
@@ -12954,6 +12923,8 @@ pub fn shared_mode_preflight(
     git: &GitBinary,
     repo_id: i64,
 ) -> Result<SharedPreflight, String> {
+    let guard = specs_policy_guard(repo_id);
+    let _guard = guard.lock().unwrap();
     let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
     // T-000227: the owner or a verified administrator only (the frontend
     // verifies the install's own login against GitHub before it asks).
@@ -12962,51 +12933,20 @@ pub fn shared_mode_preflight(
             return Err(ss::refusal_not_owner_or_admin(&login, gh));
         }
     }
-    let root = repo_root(&repo)?;
-    let branch = db
-        .get_autocommit_branch(repo_id)
-        .map_err(|e| e.to_string())?
-        .map(|b| b.trim().to_string())
-        .filter(|b| !b.is_empty());
-    // T-000243: the owner's own stored policy — preflight also runs before a
-    // role exists, and with specs opted out the folder is not a shared path,
-    // so a user rule ignoring it is not a blocker to offer for removal.
-    let share_specs = own_share_specs(db, repo_id);
-    Ok(SharedPreflight {
-        blocking_lines: blocking_ignore_lines(git, &root, share_specs)?,
-        missing_project: repo.project_id.is_none(),
-        missing_dev_branch: branch.is_none(),
-    })
+    inoutbox_ignore::preflight(db, git, &repo)
 }
 
-/// Remove exactly the given 1-based lines (and only when they still read the
-/// same) from `<root>/.gitignore`.
-fn remove_ignore_lines(root: &Path, lines: &[IgnoreLine]) -> Result<(), String> {
-    let path = root.join(".gitignore");
-    let text = std::fs::read_to_string(&path).map_err(|e| format!(".gitignore: {}", e))?;
-    let drop: HashMap<u32, &str> = lines.iter().map(|l| (l.line_no, l.text.as_str())).collect();
-    let mut out = String::with_capacity(text.len());
-    for (i, l) in text.split_inclusive('\n').enumerate() {
-        let n = (i + 1) as u32;
-        if let Some(expect) = drop.get(&n) {
-            if l.trim_end_matches(['\r', '\n']) == *expect {
-                continue;
-            }
-        }
-        out.push_str(l);
-    }
-    std::fs::write(&path, out).map_err(|e| format!(".gitignore: {}", e))
-}
-
+#[cfg(test)]
 pub fn enable_shared_mode(
     db: &AppDb,
     git: &GitBinary,
     repo_id: i64,
     remove_lines: bool,
 ) -> Result<(), String> {
-    configure_shared_mode(db, git, repo_id, remove_lines, cfg!(test))
+    configure_shared_mode(db, git, repo_id, remove_lines, true)
 }
 
+#[cfg(test)]
 pub(super) fn configure_shared_mode(
     db: &AppDb,
     git: &GitBinary,
@@ -13014,14 +12954,23 @@ pub(super) fn configure_shared_mode(
     remove_lines: bool,
     fixture_write_structure: bool,
 ) -> Result<(), String> {
-    let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
-    let login = db.github_login().ok_or_else(|| {
-        "the GitHub login of this install is unknown - save the token again".to_string()
-    })?;
-    let gh = repo
-        .github_name
-        .clone()
-        .ok_or_else(|| "shared mode needs a GitHub repository".to_string())?;
+    let pre = shared_mode_preflight(db, git, repo_id)?;
+    if !remove_lines && !pre.blocking_lines.is_empty() {
+        return Err(".gitignore still ignores shared files".into());
+    }
+    if enable_confirmed(db, git, repo_id, &pre.snapshot_id, fixture_write_structure)?.is_some() {
+        return Err(".gitignore changed after preflight".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn enable_confirmed(
+    db: &AppDb,
+    git: &GitBinary,
+    repo_id: i64,
+    snapshot_id: &str,
+    fixture_write_structure: bool,
+) -> Result<Option<SharedPreflight>, String> {
     // T-000243 review (second pass): the whole read→build→write sequence of
     // the POLICY-BEARING structure runs under the per-repo guard (see
     // `specs_policy_guard`). Without it an enable could interleave with a
@@ -13036,21 +12985,21 @@ pub(super) fn configure_shared_mode(
     // a repath that completed while this command queued must not leave the
     // structure work (or the generation bump) on the obsolete checkout.
     let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
+    let login = db.github_login().ok_or_else(|| {
+        "the GitHub login of this install is unknown - save the token again".to_string()
+    })?;
+    let gh = repo
+        .github_name
+        .clone()
+        .ok_or_else(|| "shared mode needs a GitHub repository".to_string())?;
     let root = repo_root(&repo)?;
     let existing = ss::read_structure_file(&root, &gh, &ss::AdminVerified::load(db))?;
     // Validates: owner or administrator, project, dev branch.
     let built = ss::build_structure(db, repo_id, &login, existing.as_ref())?;
     // T-000243: the blocking check follows the policy being published — with
     // specs opted out the folder stays ignored and its rules are no blocker.
-    let blocking = blocking_ignore_lines(git, &root, own_share_specs(db, repo_id))?;
-    if !blocking.is_empty() {
-        if !remove_lines {
-            return Err(format!(
-                "{} .gitignore line(s) still ignore shared files",
-                blocking.len()
-            ));
-        }
-        remove_ignore_lines(&root, &blocking)?;
+    if let Some(next) = inoutbox_ignore::confirm_enable(db, git, &repo, snapshot_id)? {
+        return Ok(Some(next));
     }
     db.set_shared_mode(repo_id, true)
         .map_err(|e| e.to_string())?;
@@ -13072,7 +13021,7 @@ pub(super) fn configure_shared_mode(
     if imp.disabling.take().is_some() {
         ss::write_shared_import(db, repo_id, &imp)?;
     }
-    Ok(())
+    Ok(None)
 }
 
 /// T-000243: store the owner's `docs/superpowers/` choice for `repo_id`.
@@ -15627,6 +15576,19 @@ mod tests {
 
     const GITIGNORE_TMPL: &str = include_str!("../../templates/_global/.gitignore.tmpl");
     const GITATTRIBUTES_TMPL: &str = include_str!("../../templates/_global/.gitattributes.tmpl");
+
+    #[test]
+    fn inoutbox_ignore_filters_only_the_shared_template_copy() {
+        let keep = ".env\n*\n/docs/\n!docs/InOutBox/\ndocs/InOutBox/*/secret\nother/docs/InOutBox/";
+        let template =
+            format!("{keep}\n/docs/InOutBox/\ndocs/InOutBox/*\n/docs/InOutBox/**\ndocs/InOutBox\n");
+        assert_eq!(gitignore_template_for(&template, false, true), template);
+        assert_eq!(gitignore_template_for(&template, true, true), keep);
+        assert_eq!(
+            gitignore_template_for(&template, true, false),
+            format!("{keep}\ndocs/superpowers/\ndocs/codex/")
+        );
+    }
 
     #[test]
     fn gitignore_block_for_a_shared_repo_drops_exactly_the_shared_paths() {

@@ -12,7 +12,7 @@
   import { sharedModePreflight, enableSharedMode, disableSharedMode, setRepoShareSpecs, setRepoRuleProposalsMode, getRepoSharedState } from '$lib/api/tauri-commands';
   import { isRepoPublic, splitRepoFullName } from '$lib/api/github';
   import { saveSpecsToggle, chipActionAllowed } from '$lib/utils/specs-toggle';
-  import type { IgnoreLine } from '$lib/types';
+  import type { SharedPreflight } from '$lib/types';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import SharedEnableDialog from './SharedEnableDialog.svelte';
 
@@ -42,7 +42,8 @@
   let busy = $state(false);
   let showEnable = $state(false);
   let showDisable = $state(false);
-  let blockingLines = $state<IgnoreLine[]>([]);
+  let preflight = $state<SharedPreflight | null>(null);
+  let revised = $state(false);
   let isPublic = $state<boolean | null>(null);
 
   // T-000243: the owner's "Делиться спеками и планами" checkbox. The flag is
@@ -193,7 +194,8 @@
         onPreflightErrors(problems);
         return;
       }
-      blockingLines = pre.blocking_lines;
+      preflight = pre;
+      revised = false;
       isPublic = await checkPublic();
       if (!alive) return;
       showEnable = true;
@@ -205,13 +207,19 @@
   }
 
   async function confirmEnable() {
-    if (!chipActionAllowed({ specs, specsBusy, modeBusy: busy }, 'enableMode')) {
+    if (!preflight || !chipActionAllowed({ specs, specsBusy, modeBusy: busy }, 'enableMode')) {
       showEnable = false;
       return;
     }
     busy = true;
     try {
-      await enableSharedMode(repoId, blockingLines.length > 0);
+      const next = await enableSharedMode(repoId, preflight.snapshot_id);
+      if (!alive) return;
+      if (next) {
+        preflight = next;
+        revised = true;
+        return;
+      }
       showEnable = false;
       addToast($tStore('shared.enable.done' as any), 'success');
       onChanged();
@@ -292,12 +300,14 @@
 </label>
 {/if}
 
-{#if showEnable}
+{#if showEnable && preflight}
   <SharedEnableDialog
     {repoName}
     {devBranch}
     {isPublic}
-    {blockingLines}
+    blockingLines={preflight.blocking_lines}
+    manualRules={preflight.manual_rules}
+    {revised}
     busy={busy || specsBusy}
     onConfirm={confirmEnable}
     onCancel={() => (showEnable = false)}
