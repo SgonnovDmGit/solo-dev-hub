@@ -1,6 +1,5 @@
 <script lang="ts">
   import { formatSyncIssues, toastSyncIssues } from '$lib/utils/sync-issues';
-  import SharedTopology from './SharedTopology.svelte';
   import { open } from '@tauri-apps/plugin-dialog';
   import { listen } from '@tauri-apps/api/event';
   import { onMount } from 'svelte';
@@ -908,7 +907,6 @@
       {/if}
     </div>
 
-    <SharedTopology repoId={repo.id} />
     <!-- F-021: Tabs navigation. Order: Bugs → Tasks → Secrets → Stats (B-003). -->
     <div class="tabs-nav">
       <button

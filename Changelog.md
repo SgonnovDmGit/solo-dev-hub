@@ -4,6 +4,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 
 ## [Unreleased]
 
+### Changed
+- Removed the read-only owner project summary from repository cards and the project's Connections tab. The assigned project and role remain visible (T-000330).
+
 ## [1.26.5] — 2026-12-24
 
 ### Changed
