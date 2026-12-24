@@ -2249,6 +2249,15 @@ mod tests {
         AppDb::new(PathBuf::from(":memory:")).unwrap()
     }
 
+    // Policy locks are process-wide, unlike these tests' independent databases.
+    // Move the first repo into a private id range before adding any dependent rows.
+    fn first_repo(db: &AppDb, path: &Path, name: &str, project: i64, role: &str) -> i64 {
+        let repo = db
+            .insert_local_repository(&path.to_string_lossy(), name, Some(project), Some(role))
+            .unwrap();
+        db.bump_repo_id(repo.id)
+    }
+
     #[test]
     fn center_project_sync_delivers_and_distinguishes_unset_and_missing_checkouts() {
         let temp = TempDir::new().unwrap();
@@ -2343,13 +2352,7 @@ mod tests {
         let home = TempDir::new().unwrap();
         let repo_dir = TempDir::new().unwrap();
         let project = db.create_project("P", None, "standard").unwrap();
-        db.insert_local_repository(
-            &repo_dir.path().to_string_lossy(),
-            "handback",
-            Some(project.id),
-            Some("tool"),
-        )
-        .unwrap();
+        first_repo(&db, repo_dir.path(), "handback", project.id, "tool");
 
         // The repo already carries its rendered copies, as any synced repo does.
         sync::render_skills_to_repo(&db, repo_dir.path()).unwrap();
@@ -2405,13 +2408,7 @@ mod tests {
         let home = TempDir::new().unwrap();
         let repo_dir = TempDir::new().unwrap();
         let project = db.create_project("NoServer", None, "standard").unwrap();
-        db.insert_local_repository(
-            &repo_dir.path().to_string_lossy(),
-            "only-tool",
-            Some(project.id),
-            Some("tool"),
-        )
-        .unwrap();
+        first_repo(&db, repo_dir.path(), "only-tool", project.id, "tool");
 
         let result = run_project_sync_in(&db, project.id, Some(home.path().to_path_buf())).unwrap();
 
@@ -2434,10 +2431,8 @@ mod tests {
     fn contributor_project(db: &AppDb, dir: &Path, others: &[(&str, &str)]) -> i64 {
         db.set_setting("github_login", "helper").unwrap();
         let p = db.create_project("Shared", None, "standard").unwrap();
-        let mine = db
-            .insert_local_repository(&dir.to_string_lossy(), "tool", Some(p.id), Some("tool"))
-            .unwrap();
-        db.set_shared_role(mine.id, Some("contributor")).unwrap();
+        let mine = first_repo(db, dir, "tool", p.id, "tool");
+        db.set_shared_role(mine, Some("contributor")).unwrap();
         for (gh, role) in others {
             let r = db
                 .upsert_repository(gh, None, None, None, None, None)
@@ -2479,13 +2474,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         db.set_setting("github_login", "helper").unwrap();
         let p = db.create_project("Plain", None, "standard").unwrap();
-        db.insert_local_repository(
-            &dir.path().to_string_lossy(),
-            "tool",
-            Some(p.id),
-            Some("tool"),
-        )
-        .unwrap();
+        first_repo(&db, dir.path(), "tool", p.id, "tool");
         let r = db
             .upsert_repository("owner/web", None, None, None, None, None)
             .unwrap();
@@ -2537,13 +2526,7 @@ mod tests {
         let b_dir = TempDir::new().unwrap();
         let pa = db.create_project("A", None, "standard").unwrap();
         let pb = db.create_project("B", None, "standard").unwrap();
-        db.insert_local_repository(
-            &a_dir.path().to_string_lossy(),
-            "alpha",
-            Some(pa.id),
-            Some("tool"),
-        )
-        .unwrap();
+        first_repo(&db, a_dir.path(), "alpha", pa.id, "tool");
         db.insert_local_repository(
             &b_dir.path().to_string_lossy(),
             "beta",
@@ -2582,13 +2565,7 @@ mod tests {
         let ms_dir = TempDir::new().unwrap();
         let p = db.create_project("P", None, "standard").unwrap();
         let ms = db.create_project("M", None, "microservice").unwrap();
-        db.insert_local_repository(
-            &srv_dir.path().to_string_lossy(),
-            "srv",
-            Some(p.id),
-            Some("server"),
-        )
-        .unwrap();
+        first_repo(&db, srv_dir.path(), "srv", p.id, "server");
         db.insert_local_repository(
             &ms_dir.path().to_string_lossy(),
             "ms-srv",
@@ -2618,13 +2595,7 @@ mod tests {
         let b_dir = TempDir::new().unwrap();
         let c_dir = TempDir::new().unwrap();
         let p = db.create_project("P", None, "standard").unwrap();
-        db.insert_local_repository(
-            &a_dir.path().to_string_lossy(),
-            "alpha",
-            Some(p.id),
-            Some("tool"),
-        )
-        .unwrap();
+        first_repo(&db, a_dir.path(), "alpha", p.id, "tool");
         // Two GitHub repos of different owners sharing a last segment: their
         // held copies are distinct and must not merge into one line.
         for (dir, gh) in [(&b_dir, "a/foo"), (&c_dir, "b/foo")] {
@@ -2667,14 +2638,15 @@ mod tests {
         let (db, _db_dir, home) = seeded_db();
         let dirs = [TempDir::new().unwrap(), TempDir::new().unwrap()];
         let p = db.create_project("P", None, "standard").unwrap();
-        for (i, dir) in dirs.iter().enumerate() {
-            db.insert_local_repository(
-                &dir.path().to_string_lossy(),
-                &format!("r{}", i),
-                Some(p.id),
-                Some("tool"),
-            )
-            .unwrap();
+        first_repo(&db, dirs[0].path(), "r0", p.id, "tool");
+        db.insert_local_repository(
+            &dirs[1].path().to_string_lossy(),
+            "r1",
+            Some(p.id),
+            Some("tool"),
+        )
+        .unwrap();
+        for dir in &dirs {
             sync::render_skills_to_repo(&db, dir.path()).unwrap();
             hand_back_edit(dir.path(), "sdh-retro");
         }
@@ -2707,13 +2679,7 @@ mod tests {
         let ms_dir = TempDir::new().unwrap();
         let p = db.create_project("P", None, "standard").unwrap();
         let ms = db.create_project("M", None, "microservice").unwrap();
-        db.insert_local_repository(
-            &srv_dir.path().to_string_lossy(),
-            "srv",
-            Some(p.id),
-            Some("server"),
-        )
-        .unwrap();
+        first_repo(&db, srv_dir.path(), "srv", p.id, "server");
         db.insert_local_repository(
             &ms_dir.path().to_string_lossy(),
             "ms-srv",
@@ -2768,15 +2734,7 @@ mod tests {
             "init",
         ]);
         let p = db.create_project("P", None, "standard").unwrap();
-        let repo = db
-            .insert_local_repository(
-                &dir.path().to_string_lossy(),
-                "wb",
-                Some(p.id),
-                Some("server"),
-            )
-            .unwrap();
-        let id = db.bump_repo_id(repo.id);
+        let id = first_repo(&db, dir.path(), "wb", p.id, "server");
         db.set_autocommit_branch(id, Some("master")).unwrap();
 
         let result = run_project_sync_in(&db, p.id, Some(home.path().to_path_buf())).unwrap();
@@ -2843,10 +2801,7 @@ mod tests {
         fs::create_dir_all(&api).unwrap();
         fs::write(api.join("api.md"), "# api\n").unwrap();
         let project = db.create_project("P", None, "standard").unwrap();
-        let repo = db
-            .insert_local_repository(&dir.to_string_lossy(), "ac", Some(project.id), Some("tool"))
-            .unwrap();
-        let id = db.bump_repo_id(repo.id);
+        let id = first_repo(db, dir, "ac", project.id, "tool");
         db.set_autocommit_branch(id, Some("dev")).unwrap();
         if shared {
             db.set_shared_mode(id, true).unwrap();
@@ -2941,13 +2896,7 @@ mod tests {
         let (db, _db_dir, home) = seeded_db();
         let dir = TempDir::new().unwrap();
         let p = db.create_project("P", None, "standard").unwrap();
-        db.insert_local_repository(
-            &dir.path().to_string_lossy(),
-            "lostrepo",
-            Some(p.id),
-            Some("tool"),
-        )
-        .unwrap();
+        first_repo(&db, dir.path(), "lostrepo", p.id, "tool");
         sync::render_skills_to_repo(&db, dir.path()).unwrap();
         fs::write(marker_of(dir.path(), "sdh-debugging"), "").unwrap();
 
@@ -2980,13 +2929,13 @@ mod tests {
 
         // Consumer (standard) with a server repo; codex with a server-lane repo.
         let consumer = db.create_project("Consumer", None, "standard").unwrap();
-        db.insert_local_repository(
-            consumer_base.to_str().unwrap(),
+        first_repo(
+            &db,
+            consumer_base,
             "consumer-backend",
-            Some(consumer.id),
-            Some("server"),
-        )
-        .unwrap();
+            consumer.id,
+            "server",
+        );
         let codex = db.create_project("Practices", None, "codex").unwrap();
         db.insert_local_repository(
             codex_base.to_str().unwrap(),
@@ -3082,13 +3031,13 @@ mod tests {
         let codex_base = codex_dir.path();
 
         let consumer = db.create_project("Consumer", None, "standard").unwrap();
-        db.insert_local_repository(
-            consumer_base.to_str().unwrap(),
+        first_repo(
+            &db,
+            consumer_base,
             "consumer-admin",
-            Some(consumer.id),
-            Some("admin_client"),
-        )
-        .unwrap();
+            consumer.id,
+            "admin_client",
+        );
         let codex = db.create_project("Practices", None, "codex").unwrap();
         db.insert_local_repository(
             codex_base.to_str().unwrap(),
@@ -3165,13 +3114,13 @@ mod tests {
         let codex_base = codex_dir.path();
 
         let consumer = db.create_project("Consumer", None, "standard").unwrap();
-        db.insert_local_repository(
-            consumer_srv_base.to_str().unwrap(),
+        first_repo(
+            &db,
+            consumer_srv_base,
             "consumer-backend",
-            Some(consumer.id),
-            Some("server"),
-        )
-        .unwrap();
+            consumer.id,
+            "server",
+        );
         db.insert_local_repository(
             consumer_adm_base.to_str().unwrap(),
             "consumer-admin",
@@ -3241,13 +3190,13 @@ mod tests {
         let codex_adm_base = codex_adm_dir.path();
 
         let consumer = db.create_project("Consumer", None, "standard").unwrap();
-        db.insert_local_repository(
-            consumer_srv_base.to_str().unwrap(),
+        first_repo(
+            &db,
+            consumer_srv_base,
             "consumer-backend",
-            Some(consumer.id),
-            Some("server"),
-        )
-        .unwrap();
+            consumer.id,
+            "server",
+        );
         db.insert_local_repository(
             consumer_adm_base.to_str().unwrap(),
             "consumer-admin",
@@ -3352,13 +3301,7 @@ mod tests {
         let srv_dir = TempDir::new().unwrap();
         let cli_dir = TempDir::new().unwrap();
         let p = db.create_project("App", None, "standard").unwrap();
-        db.insert_local_repository(
-            srv_dir.path().to_str().unwrap(),
-            "srv",
-            Some(p.id),
-            Some("server"),
-        )
-        .unwrap();
+        first_repo(&db, srv_dir.path(), "srv", p.id, "server");
         db.insert_local_repository(
             cli_dir.path().to_str().unwrap(),
             "cli",
@@ -3406,14 +3349,7 @@ mod tests {
         let other_dir = TempDir::new().unwrap();
 
         let p = db.create_project("Peers", None, "standard").unwrap();
-        let a = db
-            .insert_local_repository(
-                a_dir.path().to_str().unwrap(),
-                "alpha",
-                Some(p.id),
-                Some("client"),
-            )
-            .unwrap();
+        let a = first_repo(&db, a_dir.path(), "alpha", p.id, "client");
         let b = db
             .insert_local_repository(
                 b_dir.path().to_str().unwrap(),
@@ -3438,7 +3374,7 @@ mod tests {
             "a shared role opens no channel on its own"
         );
 
-        db.add_peer_link(a.id, b.id).unwrap();
+        db.add_peer_link(a, b.id).unwrap();
         run_project_sync(&db, p.id).unwrap();
 
         let a_out = a_dir.path().join("docs/InOutBox/outbox/beta");
@@ -3487,14 +3423,7 @@ mod tests {
 
         let p1 = db.create_project("Lensa", None, "standard").unwrap();
         let p2 = db.create_project("DLemma", None, "standard").unwrap();
-        let a = db
-            .insert_local_repository(
-                a_dir.path().to_str().unwrap(),
-                "lensa-srv",
-                Some(p1.id),
-                Some("server"),
-            )
-            .unwrap();
+        let a = first_repo(&db, a_dir.path(), "lensa-srv", p1.id, "server");
         let b = db
             .insert_local_repository(
                 b_dir.path().to_str().unwrap(),
@@ -3510,7 +3439,7 @@ mod tests {
             "no link, no channel"
         );
 
-        db.add_peer_link(a.id, b.id).unwrap();
+        db.add_peer_link(a, b.id).unwrap();
         run_project_sync(&db, p1.id).unwrap();
         let a_pact = a_dir.path().join("docs/InOutBox/pact/dlemma-srv");
         let b_pact = b_dir.path().join("docs/InOutBox/pact/lensa-srv");
@@ -3526,7 +3455,7 @@ mod tests {
         }
 
         // Unlinking stops future syncing without deleting what was exchanged.
-        db.remove_peer_link(a.id, b.id).unwrap();
+        db.remove_peer_link(a, b.id).unwrap();
         fs::write(a_pact.join("PACT-002_next.md"), "second").unwrap();
         run_project_sync(&db, p1.id).unwrap();
         assert!(
@@ -3551,15 +3480,8 @@ mod tests {
         let db = make_db();
         let project = db.create_project("P", None, "standard").unwrap();
         let dir = TempDir::new().unwrap();
-        let repo = db
-            .insert_local_repository(
-                dir.path().to_string_lossy().as_ref(),
-                "render",
-                Some(project.id),
-                Some("tool"),
-            )
-            .unwrap();
-        let repo_id = repo.id;
+        let repo_id = first_repo(&db, dir.path(), "render", project.id, "tool");
+        let repo = db.get_repository(repo_id).unwrap();
         db.set_shared_mode(repo_id, true).unwrap();
         db.set_shared_role(repo_id, Some("main")).unwrap();
         // The owner opts out: the render must keep the specs folder ignored.
@@ -3624,11 +3546,12 @@ mod tests {
         let repo = db
             .upsert_repository("Owner/api", None, None, None, None, None)
             .unwrap();
-        db.set_repo_local_path(repo.id, Some(dir.path().to_string_lossy().as_ref()))
+        let repo_id = db.bump_repo_id(repo.id);
+        db.set_repo_local_path(repo_id, Some(dir.path().to_string_lossy().as_ref()))
             .unwrap();
-        db.assign_repository(repo.id, Some(project.id), Some("tool"))
+        db.assign_repository(repo_id, Some(project.id), Some("tool"))
             .unwrap();
-        db.set_shared_role(repo.id, Some("contributor")).unwrap();
+        db.set_shared_role(repo_id, Some("contributor")).unwrap();
         // The last render kept the specs folder ignored.
         fs::write(
             dir.path().join(".gitignore"),
@@ -3642,7 +3565,7 @@ mod tests {
             bug_reports: String::new(),
         };
         let base = dir.path().to_path_buf();
-        let repo = db.get_repository(repo.id).unwrap();
+        let repo = db.get_repository(repo_id).unwrap();
         let mut c = SyncCounters::new();
         let shared = sync::shared::SharedSync::empty();
         write_repo_skeletons(
