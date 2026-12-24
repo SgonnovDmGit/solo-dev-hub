@@ -155,6 +155,7 @@ Start with [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — the layer map, the l
 
 **Shipped**
 
+- **v1.26.6** *(2026-12-25)* — InOutBox delivers published requests and replies without switching the sender's branch. Sync identifies Git rules that hide new documents and asks before removing them.
 - **v1.26.5** *(2026-12-24)* — enrolled contributors recover their project and role without reapplying. Builds run on Gitea Actions; updates still come from GitHub Releases.
 - **v1.26.4** *(2026-12-20)* — shared Sync uses the saved SDH token. Join requests and approvals retry in the background without a separate Git sign-in.
 - **v1.26.3** *(2026-12-17)* — retry failed join requests in the background, keep Sync controls in place and accept ordinary receipts for the current announcement text. Server-only projects no longer need an admin client to receive practices.
