@@ -21,4 +21,4 @@ jobs:
           set -euo pipefail
           git --version
           git worktree list --porcelain -z >/dev/null
-          git check-attr --source="$GITHUB_SHA" text -- scripts/setup-macos-runner.sh
+          git merge-tree --write-tree HEAD HEAD >/dev/null

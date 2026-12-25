@@ -17,12 +17,60 @@ use std::process::Command;
 pub struct GitBinary(
     pub PathBuf,
     pub(crate) Option<crate::git_sync::github::Authority>,
+    /// What `git --version` reported (`2.39.5`, `2.52.0.windows.1`).
+    Option<String>,
 );
 
 impl GitBinary {
     pub fn new(path: PathBuf) -> Self {
-        Self(path, None)
+        Self(path, None, None)
     }
+
+    /// The installed version when it cannot serve shared mode. A version that
+    /// was not recognized never blocks.
+    pub fn too_old_for_shared(&self) -> Option<String> {
+        #[cfg(test)]
+        let fixture = FIXTURE_VERSION.with(|v| v.borrow().clone());
+        #[cfg(not(test))]
+        let fixture: Option<String> = None;
+        fixture
+            .or_else(|| self.2.clone())
+            .filter(|v| version_too_old_for_shared(v))
+    }
+}
+
+/// T-000327: shared mode merges with `git merge-tree --write-tree`, new in 2.38.
+const SHARED_GIT_MIN: (u32, u32) = (2, 38);
+
+/// The version token of `git --version` output.
+fn reported_version(stdout: &str) -> Option<String> {
+    let version = stdout.trim().strip_prefix("git version ")?;
+    version.split_whitespace().next().map(str::to_string)
+}
+
+fn version_too_old_for_shared(version: &str) -> bool {
+    let mut parts = version.split('.').map(|n| n.parse::<u32>().ok());
+    match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(major), Some(minor)) => (major, minor) < SHARED_GIT_MIN,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FIXTURE_VERSION: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Every `GitBinary` read on this thread reports `version` until the guard drops.
+#[cfg(test)]
+pub(crate) fn fixture_git_version(version: &str) -> impl Drop {
+    struct Restore(Option<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FIXTURE_VERSION.with(|v| v.replace(self.0.take()));
+        }
+    }
+    Restore(FIXTURE_VERSION.with(|v| v.replace(Some(version.to_string()))))
 }
 
 // B-000014: on Windows release builds a bare `Command::new("git")` flashes a
@@ -72,13 +120,13 @@ pub fn check_git_available() -> Option<GitBinary> {
         .iter()
         .map(PathBuf::from)
         .filter(|path| !path.is_absolute() || path.exists())
-        .find(|path| {
-            spawn_cmd(path)
-                .arg("--version")
-                .output()
-                .is_ok_and(|out| out.status.success())
+        .find_map(|path| {
+            let out = spawn_cmd(&path).arg("--version").output().ok()?;
+            out.status.success().then(|| {
+                let version = reported_version(&String::from_utf8_lossy(&out.stdout));
+                GitBinary(path, None, version)
+            })
         })
-        .map(GitBinary::new)
 }
 
 /// `check_git_available`, probed once per process: the first successful probe
@@ -92,6 +140,16 @@ pub fn cached_git() -> Option<GitBinary> {
     }
     let git = check_git_available()?;
     Some(GIT.get_or_init(|| git).clone())
+}
+
+/// Git for an action of shared mode, or why there is none. The UI translates
+/// `git_too_old:<installed version>`.
+pub fn shared_git() -> Result<GitBinary, String> {
+    let git = cached_git().ok_or("git is not available on this machine")?;
+    match git.too_old_for_shared() {
+        Some(version) => Err(format!("git_too_old:{version}")),
+        None => Ok(git),
+    }
 }
 
 /// True if `local_path` looks like a git work tree (has a `.git` entry).
@@ -1150,6 +1208,42 @@ mod tests {
         // Test machines (CI included) have git on PATH.
         let g = check_git_available();
         assert!(g.is_some(), "expected git on PATH for tests");
+    }
+
+    #[test]
+    fn shared_mode_needs_git_2_38_and_an_unknown_version_does_not_block() {
+        for (output, version, too_old) in [
+            (
+                "git version 2.52.0.windows.1\n",
+                Some("2.52.0.windows.1"),
+                false,
+            ),
+            (
+                "git version 2.39.5 (Apple Git-154)\n",
+                Some("2.39.5"),
+                false,
+            ),
+            ("git version 2.38.0", Some("2.38.0"), false),
+            ("git version 2.37.7", Some("2.37.7"), true),
+            ("git version 2.34.1\n", Some("2.34.1"), true),
+            ("git version 3.0.0", Some("3.0.0"), false),
+            ("git version unknown", Some("unknown"), false),
+            ("nonsense", None, false),
+            ("", None, false),
+        ] {
+            let reported = reported_version(output);
+            assert_eq!(reported.as_deref(), version, "{output:?}");
+            let git = GitBinary("git".into(), None, reported);
+            assert_eq!(git.too_old_for_shared().is_some(), too_old, "{output:?}");
+        }
+    }
+
+    #[test]
+    fn shared_actions_refuse_an_old_git_that_still_serves_ordinary_ones() {
+        assert!(shared_git().is_ok());
+        let _old = fixture_git_version("2.34.1");
+        assert_eq!(shared_git().unwrap_err(), "git_too_old:2.34.1");
+        assert!(cached_git().is_some());
     }
 
     #[test]

@@ -107,6 +107,8 @@ pub enum SyncIssueCode {
     SharedChronologyDeferred,
     /// The local checkout is not on this installation's enrolled branch.
     SharedCheckoutBranch,
+    /// T-000327: the installed Git cannot serve shared mode. detail = its version.
+    GitTooOld,
     /// A new channel file is ignored, or a probe found a rule for future files.
     InoutboxIgnored,
     InoutboxIgnoreRisk,
@@ -629,6 +631,7 @@ mod tests {
             SharedClockDegraded,
             SharedChronologyDeferred,
             SharedCheckoutBranch,
+            GitTooOld,
             InoutboxIgnored,
             InoutboxIgnoreRisk,
             InoutboxIgnoreCheckFailed,
@@ -671,6 +674,7 @@ mod tests {
                 | SharedClockDegraded
                 | SharedChronologyDeferred
                 | SharedCheckoutBranch
+                | GitTooOld
                 | InoutboxIgnored
                 | InoutboxIgnoreRisk
                 | InoutboxIgnoreCheckFailed => {}

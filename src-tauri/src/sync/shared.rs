@@ -5292,6 +5292,8 @@ pub struct SharedSync {
     /// them against GitHub (T-000227). Covers both the structures refused for
     /// lack of a verification and those currently trusted through one.
     pub admin_checks: Vec<AdminCheck>,
+    /// Findings about the pass as a whole, not about one repo.
+    issues: Vec<SyncIssue>,
 }
 
 impl SharedSync {
@@ -5302,6 +5304,17 @@ impl SharedSync {
             handled: HashSet::new(),
             canon_changed: Vec::new(),
             admin_checks: Vec::new(),
+            issues: Vec::new(),
+        }
+    }
+
+    /// T-000327: the installed Git cannot serve shared mode. A known shared
+    /// repo is left alone, but stays out of the ordinary auto-commit.
+    fn skip_for_old_git(&mut self, repo_id: i64, version: &str, requested: bool) {
+        self.handled.insert(repo_id);
+        if requested && self.issues.is_empty() {
+            self.issues
+                .push(SyncIssue::new(Code::GitTooOld, "Git").detail(version));
         }
     }
 
@@ -5967,6 +5980,7 @@ fn run_phase_a_with(
         .map(|id| super::project_sync::local_req_git_neighbors(db, id))
         .unwrap_or_default();
     let login = db.github_login();
+    let old_git = git.too_old_for_shared();
     let now = unix_now();
     let mut checked_focus = false;
     for mut repo in repos {
@@ -6053,6 +6067,10 @@ fn run_phase_a_with(
             if !in_scope {
                 continue;
             }
+            if let Some(version) = &old_git {
+                sync.skip_for_old_git(repo.id, version, true);
+                continue;
+            }
             let Some(login) = login.as_deref() else {
                 // Shared mode on, but this install does not know its login.
                 let mut pass = new_pass(&repo, &root, "");
@@ -6111,6 +6129,15 @@ fn run_phase_a_with(
             && repo.project_id.is_none()
             && state.shared_role.as_deref() == Some("pending");
         if known && !in_scope && !explicit_probe && !pending_probe {
+            continue;
+        }
+        if let Some(version) = &old_git {
+            // A status without a role is a structure that was found and
+            // refused, maybe in another project. An ordinary foreign clone
+            // keeps its auto-commit.
+            if known || state.shared_status.is_some() {
+                sync.skip_for_old_git(repo.id, version, known || in_scope || explicit_probe);
+            }
             continue;
         }
         // A repo that was shared and is not any more may still have a clean-up to
@@ -10179,7 +10206,10 @@ impl SharedSync {
         requested: Option<i64>,
     ) -> SharedOutcome {
         let passes = std::mem::take(&mut self.passes);
-        let mut out = SharedOutcome::default();
+        let mut out = SharedOutcome {
+            issues: std::mem::take(&mut self.issues),
+            ..Default::default()
+        };
         for mut pass in passes {
             // T-000243 review (fourth pass): ONE guard hold covers phase B
             // AND the status settlement — a writer that flipped the repo's

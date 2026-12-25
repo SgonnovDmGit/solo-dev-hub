@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { formatSyncIssues, toastSyncIssues } from '$lib/utils/sync-issues';
+  import { formatSyncIssues, sharedErrorText, toastSyncIssues } from '$lib/utils/sync-issues';
   import { open } from '@tauri-apps/plugin-dialog';
   import { listen } from '@tauri-apps/api/event';
   import { onMount } from 'svelte';
@@ -239,7 +239,7 @@
       );
       await handleSharedChanged();
     } catch (err) {
-      addToast($tStore('shared.approveFailed' as any).replace('{0}', String(err)), 'error');
+      addToast($tStore('shared.approveFailed' as any).replace('{0}', sharedErrorText(err)), 'error');
     } finally {
       approving = null;
     }

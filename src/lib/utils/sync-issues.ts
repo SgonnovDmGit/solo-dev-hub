@@ -62,6 +62,14 @@ export function formatSyncIssue(issue: SyncIssue, loc: Locale = get(locale)): st
   return line;
 }
 
+/** T-000327: the error of a shared-mode button as toast text. An outdated Git
+ *  arrives as `git_too_old:<version>` and reads the same as in a sync. */
+export function sharedErrorText(err: unknown): string {
+  const text = String(err);
+  const old = /^git_too_old:(.+)$/.exec(text);
+  return old ? formatSyncIssue({ code: 'git_too_old', subject: 'Git', detail: old[1] }) : text;
+}
+
 function fill(text: string, placeholder: string, value: string): string {
   return text.split(placeholder).join(value);
 }
@@ -214,6 +222,7 @@ export function visibleSyncIssues(issues: SyncIssue[], background = false): Sync
       case 'inoutbox_ignore_check_failed':
         if (background) console.debug('InOutBox ignore diagnostic:', issue);
         return !background;
+      case 'git_too_old':
       case 'no_local_path':
       case 'center_lane_conflict':
       case 'missing_counterpart':

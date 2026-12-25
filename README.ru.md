@@ -85,6 +85,8 @@ Solo Dev Hub — десктопное приложение в одном окн�
 2. **Сборка пока не нотаризована** (подпись Apple — в roadmap'е v2.0.0), поэтому первый запуск блокируется. Открыть один раз через «Системные настройки» → «Конфиденциальность и безопасность» → «Всё равно открыть» или выполнить `xattr -dr com.apple.quarantine "/Applications/Solo Dev Hub.app"`. Обновления ставятся без этого шага.
 3. git: приложение находит git из Homebrew (`/opt/homebrew/bin/git` или `/usr/local/bin/git`) или из Command Line Tools (`xcode-select --install`). Токен хранится в связке ключей входа.
 
+**Git.** Контрибуторскому режиму и обмену требованиями между разными установками нужен Git 2.38 или новее на каждой машине (в Ubuntu 22.04 стоит 2.34: новый ставится из `ppa:git-core/ppa`). Всё остальное работает и со старым Git.
+
 ### Первичная настройка
 
 1. **Сгенерировать GitHub Personal Access Token** на [github.com/settings/tokens](https://github.com/settings/tokens) с такими scope'ами:

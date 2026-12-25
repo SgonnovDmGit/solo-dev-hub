@@ -28,7 +28,7 @@ fn auto_accept_enabled(global: bool, mode: &str) -> bool {
 }
 
 fn git() -> Result<GitBinary, String> {
-    crate::git_ops::cached_git().ok_or_else(|| "git not found".to_string())
+    crate::git_ops::shared_git()
 }
 
 fn repo_root(repo: &crate::models::Repository) -> Result<PathBuf, String> {

@@ -42,10 +42,12 @@ download() {
 }
 
 check_git() {
-  local tree
+  local tree commit
   "$1" -C "$stage/test-repo" worktree list --porcelain -z >/dev/null || return 1
   tree=$("$1" -C "$stage/test-repo" mktree </dev/null) || return 1
-  "$1" -C "$stage/test-repo" check-attr --source="$tree" merge -- docs/todo.md >/dev/null
+  commit=$("$1" -C "$stage/test-repo" -c user.name=probe -c user.email=probe@example.com \
+    commit-tree "$tree" -m probe </dev/null) || return 1
+  "$1" -C "$stage/test-repo" merge-tree --write-tree "$commit" "$commit" >/dev/null
 }
 
 git init -q "$stage/test-repo"
@@ -55,8 +57,12 @@ if [[ -n "${1:-}" ]]; then
   export CARGO_HOME="$work/cargo" RUSTUP_HOME="$work/rustup"
   export PATH="$work/bin:$work/node/bin:$CARGO_HOME/bin:/usr/bin:/bin:/usr/sbin:/sbin"
   mkdir -p "$work/bin" "$work/node"
-  # Xcode 16.1 ships Git 2.39.5, which cannot read attributes from a pinned tree.
-  if ! check_git git 2>/dev/null; then
+  # CI must run on the oldest supported Git: prefer the stock one (2.39.5 in
+  # Xcode 16.1) and drop our link to a newer build left by an earlier setup.
+  if check_git /usr/bin/git 2>/dev/null; then
+    if [[ -L "$work/bin/git" ]]; then rm "$work/bin/git"; fi
+    hash -r
+  elif ! check_git git 2>/dev/null; then
     git --version
     prefix="$work/git-2.56.1"
     download 'https://www.kernel.org/pub/software/scm/git/git-2.56.1.tar.xz' git.tar.xz \

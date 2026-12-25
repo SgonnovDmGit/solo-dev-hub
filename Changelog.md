@@ -9,6 +9,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 - `docs/bug-reports.md` with an unreadable row, such as an unescaped `|`, is left unchanged and the bug list shows what to fix. Previously the row was silently replaced from the database, losing the status and comment (T-000332).
 - Sync no longer reports an error when project links may not be published to a private repository. Nothing is published in that case, as before (T-000322).
 - The folder picker on a repository card opens in the folder already assigned to that repository (T-000320).
+- Contributor mode works with Git 2.38 and newer, including the Git that ships with macOS. With an older Git, SDH names the version it needs, and ordinary repositories keep syncing (T-000327).
 
 ## [1.26.6] — 2026-12-25
 

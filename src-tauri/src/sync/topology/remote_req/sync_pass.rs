@@ -405,10 +405,17 @@ pub(crate) fn run_project(db: &AppDb, git: &GitBinary, project_id: i64) -> Vec<S
         Ok(rows) => rows,
         Err(e) => return vec![e],
     };
-    let mut issues = shared_lane::participant_pass(db, git, project_id, &auth);
+    // T-000327: an outdated Git delivers nothing through shared branches, but
+    // must not strand a withdrawal of consent.
+    let delivers = git.too_old_for_shared().is_none();
+    let mut issues = Vec::new();
+    if delivers {
+        issues = shared_lane::participant_pass(db, git, project_id, &auth);
+    }
     for mut row in rows
         .into_iter()
         .filter(|r| r.installed.project_id == project_id)
+        .filter(|r| delivers || r.installed.revoked)
     {
         let mut ticket = None;
         let status = match run_route(db, git, &mut row, &auth, &mut ticket) {

@@ -4,6 +4,7 @@
   import { confirmRemoteReq, listRemoteReq, publishPublicRemoteReq,
     type RemoteReqRoute, type RemoteReqRequest } from '$lib/api/tauri-commands/remote-req';
   import { runProjectSync } from '$lib/sync-run';
+  import { sharedErrorText } from '$lib/utils/sync-issues';
 
   let { projectId }: { projectId: number } = $props();
   let routes = $state<RemoteReqRoute[]>([]);
@@ -45,7 +46,7 @@
       await runProjectSync(id);
       await load(id);
     } catch (e) {
-      addToast(String(e), 'error');
+      addToast(sharedErrorText(e), 'error');
     } finally {
       busy = false;
     }

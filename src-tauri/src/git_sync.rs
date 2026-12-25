@@ -1929,6 +1929,31 @@ fn commit_tree_onto(
     Ok(Some(new))
 }
 
+/// The `merge` attribute of `paths` as `rev` itself defines it, in the raw
+/// `check-attr -z` form `<path>\0merge\0<value>\0`. Read through a throw-away
+/// index: `check-attr --source` needs Git 2.40 (T-000327). The work tree and
+/// the real index stay untouched and are not consulted.
+pub(crate) fn merge_attributes_at(
+    git: &GitBinary,
+    repo: &Path,
+    rev: &str,
+    paths: &[&str],
+) -> Result<Vec<u8>, String> {
+    validate_rev(rev)?;
+    let index = TempIndex(temp_index_path(git, repo)?);
+    let env: [(&str, &OsStr); 1] = [("GIT_INDEX_FILE", index.0.as_os_str())];
+    let mut opts = RunOpts {
+        env: &env,
+        ..RunOpts::LOCAL
+    };
+    let _ = std::fs::remove_file(&index.0);
+    run_ok_with(git, repo, &["read-tree", rev], &opts)?;
+    let input: String = paths.iter().map(|path| format!("{path}\0")).collect();
+    opts.stdin = Some(input.as_bytes());
+    let args = ["check-attr", "--cached", "-z", "--stdin", "merge"];
+    Ok(run_ok_with(git, repo, &args, &opts)?.stdout)
+}
+
 fn tree_with_changes(
     git: &GitBinary,
     repo: &Path,
@@ -3461,6 +3486,34 @@ mod tests {
             leftovers.is_empty(),
             "temp index left behind: {leftovers:?}"
         );
+    }
+
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
+    #[test]
+    fn merge_attributes_come_from_the_commit_not_from_the_work_tree() {
+        let fx = fixture();
+        commit_file(
+            &fx.a,
+            ".gitattributes",
+            "*.md merge=sdh\n\"with space.json\" merge=sdhclocks\n",
+            "attributes",
+        );
+        let rev = g(&fx.a, &["rev-parse", "HEAD"]);
+        // Neither the work tree nor the real index may answer for the commit.
+        fs::write(fx.a.join(".gitattributes"), "* merge=staged\n").unwrap();
+        g(&fx.a, &["add", ".gitattributes"]);
+        fs::write(fx.a.join(".gitattributes"), "* merge=worktree\n").unwrap();
+        let snap = snapshot(&fx.a);
+        let paths = ["docs/absent.md", "with space.json", "plain.txt"];
+        let actual = merge_attributes_at(&gb(), &fx.a, &rev, &paths).unwrap();
+        assert_eq!(
+            String::from_utf8(actual).unwrap(),
+            "docs/absent.md\0merge\0sdh\0\
+             with space.json\0merge\0sdhclocks\0\
+             plain.txt\0merge\0unspecified\0"
+        );
+        assert_untouched(&snap, &fx.a);
+        assert!(merge_attributes_at(&gb(), &fx.a, "--source=HEAD", &paths).is_err());
     }
 
     #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]

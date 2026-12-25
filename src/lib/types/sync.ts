@@ -39,6 +39,7 @@ export const SYNC_ISSUE_CODES = [
   'shared_clock_degraded',
   'shared_chronology_deferred',
   'shared_checkout_branch',
+  'git_too_old',
   'inoutbox_ignored',
   'inoutbox_ignore_risk',
   'inoutbox_ignore_check_failed',

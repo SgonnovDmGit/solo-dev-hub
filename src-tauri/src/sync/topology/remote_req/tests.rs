@@ -860,6 +860,8 @@ fn revoke_cleanup_without_the_canonical_edge_or_peer_access() {
         .contains("no longer acknowledges"));
     parent.disconnect_microservice(p, m).unwrap();
     set_revoked(&parent, p, &route_id).unwrap();
+    // T-000327: a withdrawal does not wait for a newer Git either.
+    let _old_git = crate::git_ops::fixture_git_version("2.34.1");
     topology::TEST_ORIGINS.with(|origins| {
         origins.borrow_mut().insert(MICROSERVICE.into(), b.bare.path().join("inaccessible").to_str().unwrap().into());
     });

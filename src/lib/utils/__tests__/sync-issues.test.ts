@@ -6,11 +6,25 @@ import { describe, it, expect, vi } from 'vitest';
 import { get } from 'svelte/store';
 import { addToast, dismissToast, toasts } from '$lib/stores/ui';
 import { fixInoutboxIgnore } from '$lib/api/tauri-commands/sync';
-import { formatSyncIssue, formatSyncIssues, toastSyncIssues, visibleSyncIssues } from '../sync-issues';
+import { formatSyncIssue, formatSyncIssues, sharedErrorText, toastSyncIssues, visibleSyncIssues } from '../sync-issues';
 import { SYNC_ISSUE_CODES, SYNC_ISSUE_LOOKUPS, type SyncIssue } from '$lib/types';
 import { translations } from '$lib/i18n/translations';
 
 vi.mock('$lib/api/tauri-commands/sync', () => ({ fixInoutboxIgnore: vi.fn() }));
+
+describe('outdated Git', () => {
+  it('names the installed version after a button and after a manual sync only', () => {
+    const issue: SyncIssue = { code: 'git_too_old', subject: 'Git', detail: '2.34.1' };
+    expect(formatSyncIssue(issue, 'ru')).toBe(
+      'Для общего режима нужен Git 2.38 или новее, установлен 2.34.1. Обновите Git и перезапустите SDH.');
+    expect(formatSyncIssue(issue, 'en')).toBe(
+      'Shared mode needs Git 2.38 or newer, 2.34.1 is installed. Update Git and restart SDH.');
+    expect(sharedErrorText('git_too_old:2.34.1')).toBe(formatSyncIssue(issue));
+    expect(sharedErrorText('no local checkout')).toBe('no local checkout');
+    expect(visibleSyncIssues([issue])).toEqual([issue]);
+    expect(visibleSyncIssues([issue], true)).toEqual([]);
+  });
+});
 
 describe('InOutBox warnings', () => {
   const issue = (snapshot_id?: string): SyncIssue => ({

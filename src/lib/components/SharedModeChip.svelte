@@ -9,6 +9,7 @@
   import { verifyAdmin } from '$lib/sync-core';
   import { needsOwnAdminCheck } from '$lib/utils/shared-admin';
   import { addToast } from '$lib/stores/ui';
+  import { sharedErrorText } from '$lib/utils/sync-issues';
   import { sharedModePreflight, enableSharedMode, disableSharedMode, setRepoShareSpecs, setRepoRuleProposalsMode, getRepoSharedState } from '$lib/api/tauri-commands';
   import { isRepoPublic, splitRepoFullName } from '$lib/api/github';
   import { saveSpecsToggle, chipActionAllowed } from '$lib/utils/specs-toggle';
@@ -200,7 +201,7 @@
       if (!alive) return;
       showEnable = true;
     } catch (err) {
-      if (alive) addToast($tStore('shared.preflight.failed' as any).replace('{0}', String(err)), 'error');
+      if (alive) addToast($tStore('shared.preflight.failed' as any).replace('{0}', sharedErrorText(err)), 'error');
     } finally {
       busy = false;
     }
@@ -224,7 +225,7 @@
       addToast($tStore('shared.enable.done' as any), 'success');
       onChanged();
     } catch (err) {
-      addToast($tStore('shared.enable.failed' as any).replace('{0}', String(err)), 'error');
+      addToast($tStore('shared.enable.failed' as any).replace('{0}', sharedErrorText(err)), 'error');
     } finally {
       busy = false;
     }

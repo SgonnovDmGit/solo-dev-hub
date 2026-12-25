@@ -85,6 +85,8 @@ Built for solo developers, indie hackers, and freelancers running 5+ active GitH
 2. **The build is not notarized yet** (Apple signing is on the v2.0.0 roadmap), so the first launch is blocked. Open it once through System Settings → Privacy & Security → "Open Anyway", or run `xattr -dr com.apple.quarantine "/Applications/Solo Dev Hub.app"`. Updates install without this step.
 3. git: the app finds Homebrew's git (`/opt/homebrew/bin/git` or `/usr/local/bin/git`) or the Command Line Tools one (`xcode-select --install`). The token is kept in the login Keychain.
 
+**Git.** Contributor mode and requirement exchange between separate installations need Git 2.38 or newer on each machine (Ubuntu 22.04 ships 2.34: install a newer one from `ppa:git-core/ppa`). Everything else works with an older Git.
+
 ### First-time setup
 
 1. **Generate a GitHub Personal Access Token** at [github.com/settings/tokens](https://github.com/settings/tokens) with these scopes:

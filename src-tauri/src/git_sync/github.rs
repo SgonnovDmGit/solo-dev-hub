@@ -35,14 +35,13 @@ pub(crate) fn with_account(git: &GitBinary, db: &AppDb, login: &str) -> GitBinar
     }
     let account = crate::sync::topology::remote_req::rule_proposal_account(db)
         .filter(|(current, _)| current.eq_ignore_ascii_case(login));
-    GitBinary(
-        git.0.clone(),
-        Some(Authority {
-            conn: db.conn.clone(),
-            account,
-            binding: None,
-        }),
-    )
+    let mut git = git.clone();
+    git.1 = Some(Authority {
+        conn: db.conn.clone(),
+        account,
+        binding: None,
+    });
+    git
 }
 
 fn invalid(message: impl Into<String>) -> NetError {

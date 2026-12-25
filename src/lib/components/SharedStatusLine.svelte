@@ -5,6 +5,7 @@
   // главного" for a changed owner's branch.
   import { tStore } from '$lib/i18n';
   import { addToast } from '$lib/stores/ui';
+  import { sharedErrorText } from '$lib/utils/sync-issues';
   import { mergeSharedUpstream, acceptNewMainBranch } from '$lib/api/tauri-commands';
   import type { RepoSharedState } from '$lib/types';
   import { describeSharedStatus, fillParams, parseMergeDetail } from '$lib/utils/shared-mode';
@@ -55,7 +56,7 @@
       }
       onRefresh();
     } catch (err) {
-      addToast($tStore('shared.merge.failed' as any).replace('{0}', String(err)), 'error');
+      addToast($tStore('shared.merge.failed' as any).replace('{0}', sharedErrorText(err)), 'error');
     } finally {
       busy = false;
     }

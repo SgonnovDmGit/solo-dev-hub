@@ -130,6 +130,7 @@ impl Exchange {
                 // A peer or a Codex outside phase A needs read access, not
                 // portfolio-wide enrollment, task publication or checkout FF.
                 if passes.handled.contains(&id)
+                    || git.too_old_for_shared().is_some()
                     || repo.project_id == Some(project)
                     || !is_shared_repo(db, id)
                 {
