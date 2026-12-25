@@ -2303,15 +2303,23 @@ mod tests {
         .unwrap();
     }
 
+    /// A checkout registered under an id no other test uses. The policy guards are
+    /// process-wide and keyed by repo id: with the id 1 of every fresh database, a
+    /// parallel test holding "its" guard makes the marker sweep skip this one.
+    fn insert_checkout(db: &AppDb, dir: &Path, name: &str) -> Repository {
+        let repo = db
+            .insert_local_repository(&dir.to_string_lossy(), name, None, None)
+            .unwrap();
+        db.get_repository(db.bump_repo_id(repo.id)).unwrap()
+    }
+
     // ── T-000205: taking an approved edit back out of a repo's copy ──────────
 
     /// A repo with its skill copies already rendered. Returns the `Repository`
     /// row and the `docs/sdh_skills` directory.
     fn rendered_repo(db: &AppDb, dir: &TempDir, name: &str) -> (Repository, std::path::PathBuf) {
         render_skills_to_repo(db, dir.path()).unwrap();
-        let repo = db
-            .insert_local_repository(&dir.path().to_string_lossy(), name, None, None)
-            .unwrap();
+        let repo = insert_checkout(db, dir.path(), name);
         (repo, dir.path().join("docs/sdh_skills"))
     }
 
@@ -3340,9 +3348,7 @@ mod tests {
     // ── F-000044 / Р16: a contributor's repo takes no rule copies ───────────────
 
     fn repo_with_role(db: &AppDb, dir: &TempDir, name: &str, role: Option<&str>) -> Repository {
-        let repo = db
-            .insert_local_repository(&dir.path().to_string_lossy(), name, None, None)
-            .unwrap();
+        let repo = insert_checkout(db, dir.path(), name);
         db.set_shared_role(repo.id, role).unwrap();
         db.get_repository(repo.id).unwrap()
     }
@@ -4217,8 +4223,7 @@ mod tests {
         fs::write(dir.join("docs/sdh_skills").join(marker), note).unwrap();
         git(dir, &["add", "-A", "."]);
         git(dir, &["commit", "-q", "-m", "marker committed by an agent"]);
-        db.insert_local_repository(&dir.to_string_lossy(), name, None, None)
-            .unwrap()
+        insert_checkout(db, dir, name)
     }
 
     fn marker_sweep(db: &AppDb) -> RulesRefresh {
@@ -4317,8 +4322,7 @@ mod tests {
             "approved\n",
         )
         .unwrap();
-        db.insert_local_repository(&tmp.path().to_string_lossy(), "acme/three", None, None)
-            .unwrap();
+        insert_checkout(&db, tmp.path(), "acme/three");
 
         let report = marker_sweep(&db);
 
@@ -4502,8 +4506,7 @@ mod tests {
             "approved\n",
         )
         .unwrap();
-        db.insert_local_repository(&plain.path().to_string_lossy(), "acme/plain", None, None)
-            .unwrap();
+        insert_checkout(&db, plain.path(), "acme/plain");
         insert_repo(&db, "acme/ghost", "F:/definitely/not/cloned/here");
 
         let report = marker_sweep(&db);
@@ -4617,8 +4620,7 @@ mod tests {
         .unwrap();
         git(&wt, &["add", "-A", "."]);
         git(&wt, &["commit", "-q", "-m", "marker"]);
-        db.insert_local_repository(&wt.to_string_lossy(), "acme/wt", None, None)
-            .unwrap();
+        insert_checkout(&db, &wt, "acme/wt");
 
         let report = marker_sweep(&db);
 
@@ -4642,8 +4644,7 @@ mod tests {
         .unwrap();
         git(other.path(), &["add", "-A", "."]);
         git(other.path(), &["commit", "-q", "-m", "reason file"]);
-        db.insert_local_repository(&other.path().to_string_lossy(), "acme/other", None, None)
-            .unwrap();
+        insert_checkout(&db, other.path(), "acme/other");
 
         let second = marker_sweep(&db);
 
@@ -4670,9 +4671,7 @@ mod tests {
             "gitdir: F:/definitely/not/a/repository\n",
         )
         .unwrap();
-        let repo = db
-            .insert_local_repository(&tmp.path().to_string_lossy(), "acme/broken", None, None)
-            .unwrap();
+        let repo = insert_checkout(&db, tmp.path(), "acme/broken");
 
         let report = marker_sweep(&db);
 
