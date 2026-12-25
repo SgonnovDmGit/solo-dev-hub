@@ -21,7 +21,7 @@ function ignoreLines(p: IgnoreProposal): string {
 export function formatSyncIssue(issue: SyncIssue, loc: Locale = get(locale)): string {
   const table = translations[loc] as Record<string, string>;
   if (isGitAccessIssue(issue)) {
-    const key = issue.code === 'shared_fetch_failed' ? 'syncIssue.gitFetchAccess' : 'syncIssue.gitPushAccess';
+    const key = issue.code === 'shared_push_failed' ? 'syncIssue.gitPushAccess' : 'syncIssue.gitFetchAccess';
     return fill(table[key], '{subject}', issue.subject);
   }
   const template = table[`syncIssue.${issue.code}`];
@@ -235,6 +235,6 @@ export function visibleSyncIssues(issues: SyncIssue[], background = false): Sync
 
 function isGitAccessIssue(issue: SyncIssue): boolean {
   // NetError's serialized kind, not a match on Git's OS-dependent stderr.
-  return (issue.code === 'shared_fetch_failed' || issue.code === 'shared_push_failed')
+  return ['shared_fetch_failed', 'shared_push_failed', 'clone_failed'].includes(issue.code)
     && issue.detail?.startsWith('Auth:') === true;
 }

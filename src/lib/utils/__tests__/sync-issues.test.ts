@@ -196,6 +196,22 @@ describe('formatSyncIssue', () => {
     );
   });
 
+  it('explains a token refused while cloning, not the raw Git output', () => {
+    const refused: SyncIssue = {
+      code: 'clone_failed',
+      subject: 'owner/repo',
+      target: 'D:\\repos\\target',
+      detail: 'Auth: git clone failed: remote: Permission denied',
+    };
+    expect(formatSyncIssue(refused, 'ru')).toBe(
+      'owner/repo: не удалось прочитать ветки через GitHub. Проверьте токен в настройках SDH и его доступ к репозиторию.',
+    );
+    expect(formatSyncIssue(refused, 'en')).toBe(
+      'owner/repo: Could not read branches from GitHub. Check the token in SDH settings and its access to the repository.',
+    );
+    expect(visibleSyncIssues([refused])).toEqual([refused]);
+  });
+
   it('appends a target the clone templates do not place, keeping the raw detail', () => {
     const failed: SyncIssue = {
       code: 'clone_failed',

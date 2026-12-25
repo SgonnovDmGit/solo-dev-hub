@@ -378,7 +378,7 @@ fn clone_repo_to_impl_with_url(
     target_dir: String,
     url: Option<&str>,
 ) -> Result<Repository, SyncIssue> {
-    let repo = db.get_repository(id).map_err(|e| {
+    let mut repo = db.get_repository(id).map_err(|e| {
         SyncIssue::new(SyncIssueCode::CloneFailed, format!("#{}", id)).detail(e.to_string())
     })?;
     let subject = repo.display_name();
@@ -432,8 +432,15 @@ fn clone_repo_to_impl_with_url(
     // a local bare-repo path so the whole orchestration runs offline.
     let url = match url {
         Some(url) => url.to_string(),
-        None => git_sync::github_clone_url(&github_name),
+        None => git_sync::github::canonical_url(&github_name).map_err(|e| {
+            SyncIssue::new(SyncIssueCode::CloneTargetInvalid, &subject)
+                .target(&target_dir)
+                .detail(e.message)
+        })?,
     };
+    repo.github_name = Some(github_name.clone());
+    let login = db.github_login().unwrap_or_default();
+    let git = git_sync::github::for_repo(&git, db, &repo, &login);
 
     // FreshClone and ExistingClone both end in a bindable clone; for the
     // latter the origin check inside `prepare_clone_target` already proved it
@@ -454,17 +461,26 @@ fn clone_repo_to_impl_with_url(
                 // by design, so the issue names the actual marker path and
                 // what to delete. `net_err.message` is already
                 // credential-redacted by git_sync.
-                let marker = git_sync::clone_incomplete_marker(&target_path)
-                    .map(|m| m.display().to_string())
-                    .unwrap_or_else(|| ".sdh-clone-incomplete-*".to_string());
-                SyncIssue::new(SyncIssueCode::CloneFailed, subject)
-                    .target(&target_dir)
-                    .detail(format!(
-                        "{} — an incomplete-clone marker ({}) was left next to the clone \
+                // An attempt refused before it started left no marker.
+                let mut detail = match net_err.kind {
+                    // The kind prefix marks a refused token for the frontend,
+                    // the same way as in the shared transfer issues.
+                    git_sync::NetErrorKind::Auth => net_err.to_string(),
+                    _ => net_err.message,
+                };
+                if let Some(marker) =
+                    git_sync::clone_incomplete_marker(&target_path).filter(|m| m.exists())
+                {
+                    detail.push_str(&format!(
+                        " — an incomplete-clone marker ({}) was left next to the clone \
                          leftovers; delete the marker and the leftovers by hand before \
                          retrying",
-                        net_err.message, marker
-                    ))
+                        marker.display()
+                    ));
+                }
+                SyncIssue::new(SyncIssueCode::CloneFailed, subject)
+                    .target(&target_dir)
+                    .detail(detail)
             }
         });
     }
@@ -1152,6 +1168,7 @@ uation.git
     }
 
     fn untracked_repo(db: &AppDb, github_name: &str) -> i64 {
+        db.set_setting("github_login", "owner").unwrap();
         let repo = db
             .upsert_repository(github_name, None, None, None, None, None)
             .unwrap();
@@ -1185,6 +1202,49 @@ uation.git
                 .expect("target has a parent")
                 .exists(),
             "a successful preparation leaves no marker"
+        );
+    }
+
+    /// T-000324: the clone runs under the SDH account and for this repository
+    /// only; without a token it is not even started.
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
+    #[test]
+    fn clone_repo_to_needs_the_sdh_account_and_leaves_no_marker_without_it() {
+        use crate::{git_sync::github::seam, sync::topology::remote_req::change_pat};
+        let db = make_db();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let remote = bare_remote(&tmp, "remote.git", "dev", &[]);
+        let url = remote.to_string_lossy().into_owned();
+        let id = untracked_repo(&db, "name_corp/repo");
+        let target = tmp.path().join("t");
+        let clone = || {
+            let target = target.to_string_lossy().into_owned();
+            seam::record(|| clone_repo_to_impl_with_url(&db, id, target, Some(&url)))
+        };
+
+        change_pat(&db, true, || Ok(())).unwrap();
+        let (refused, calls) = clone();
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.code, SyncIssueCode::CloneFailed);
+        let detail = refused.detail.unwrap();
+        assert!(
+            detail.starts_with("Auth: ") && !detail.contains("marker"),
+            "{detail}"
+        );
+        assert!(calls.is_empty());
+        assert!(!target.exists());
+        assert!(!git_sync::clone_incomplete_marker(&target).unwrap().exists());
+
+        change_pat(&db, false, || Ok(())).unwrap();
+        let (bound, calls) = clone();
+        bound.unwrap();
+        assert_eq!(
+            calls,
+            [seam::Call {
+                operation: "clone".into(),
+                login: Some("owner".into()),
+                binding: Some((id, "name_corp/repo".into())),
+            }]
         );
     }
 
