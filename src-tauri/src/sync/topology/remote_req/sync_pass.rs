@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     git_sync,
+    models::{SyncIssue, SyncIssueCode},
     sync::{
         self,
         topology::exchange::{
@@ -437,6 +438,41 @@ pub(crate) fn run_project(db: &AppDb, git: &GitBinary, project_id: i64) -> Vec<S
     issues
 }
 
+/// One reported error of `run_project` as a sync issue. A transfer that
+/// GitHub refused to the SDH token is marked like the shared ones: the user
+/// can act on it. Everything else stays a diagnostic.
+pub(crate) fn issue(error: String) -> SyncIssue {
+    let refused = if error.starts_with("Auth: ") {
+        Some(0)
+    } else {
+        error.find(": Auth: ").map(|i| i + 2)
+    };
+    let Some(at) = refused else {
+        return SyncIssue::new(SyncIssueCode::PeerChannelFailed, "Remote REQ").detail(error);
+    };
+    let (before, detail) = error.split_at(at);
+    // Exchange and anchor errors name `owner/repo/ref`; any other concerns
+    // the local writer that every line of the pass starts with.
+    let last = before.rsplit("; ").next().unwrap_or_default();
+    let named = |mark| {
+        let (_, target) = last.rsplit_once(mark)?;
+        let mut parts = target.splitn(3, '/');
+        Some(format!("{}/{}", parts.next()?, parts.next()?))
+    };
+    let write = named("REQ write ");
+    let repo = write
+        .clone()
+        .or_else(|| named("REQ read "))
+        .or_else(|| named(super::super::ANCHOR_FETCH_FAILED))
+        .unwrap_or_else(|| before.split([' ', ':']).next().unwrap_or_default().into());
+    let code = if write.is_some() || detail.starts_with("Auth: git push ") {
+        SyncIssueCode::SharedPushFailed
+    } else {
+        SyncIssueCode::SharedFetchFailed
+    };
+    SyncIssue::new(code, repo).detail(detail)
+}
+
 fn run_route(
     db: &AppDb,
     git: &GitBinary,
@@ -468,6 +504,7 @@ fn run_route(
         // share being disabled must not strand active consent.
         let (repo, writer) =
             registration::revocation_writer(db, git, &route, &facts, ticket.issued)?;
+        let git = &git_sync::github::for_repo(git, db, &repo, &ticket.credentials.login);
         let mut problems = Vec::new();
         let root = Path::new(repo.local_path.as_deref().unwrap());
         let ticket_deadline = ticket.issued + FRESH;
@@ -576,6 +613,7 @@ fn run_route(
         &route.login,
         Some(&evidence),
     )?;
+    let git = &git_sync::github::for_repo(git, db, &repo, &ticket.credentials.login);
     sync::shared::verify_req_sender_checkout(
         git,
         Path::new(repo.local_path.as_deref().unwrap()),
@@ -1790,6 +1828,7 @@ pub(crate) fn confirm(
         save_doc(db, &mut row, &ticket, root, i, &name, &doc)
     };
     if shared_lane::installed(db, &route)? {
+        let git = &git_sync::github::for_repo(git, db, &repo, &ticket.credentials.login);
         let snap = Snapshot::fetch(db, git, &repo, root, &ticket.credentials.login)?;
         let installed =
             shared_lane::require_installed(&shared_lane::Scope::new(&route, reverse), &snap)?;
@@ -1901,6 +1940,7 @@ pub(crate) fn publish_public(
     if shared_lane::installed(db, route)? {
         let scope = shared_lane::Scope::new(route, reverse);
         owner_binding_current(db, route)?;
+        let git = &git_sync::github::for_repo(git, db, &repo, &ticket.credentials.login);
         registration::canonical(db, git, &route.link)?;
         let snap = Snapshot::fetch(db, git, &repo, root, &ticket.credentials.login)?;
         shared_lane::require_installed(&scope, &snap)?;
@@ -2067,6 +2107,48 @@ pub(crate) fn list(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refused_transfers_name_their_repository_and_direction() {
+        use SyncIssueCode::{PeerChannelFailed, SharedFetchFailed, SharedPushFailed};
+        for (error, code, subject, detail) in [
+            (
+                "a/s → b/m: REQ read b/m/sdh/req-exchange: Auth: git fetch structural ref failed: x",
+                SharedFetchFailed,
+                "b/m",
+                "Auth: git fetch structural ref failed: x",
+            ),
+            (
+                "a/s → b/m: b/m → a/s: moved; a/s → b/m: REQ write a/s/sdh/req-exchange: push not dispatched: Auth: no token",
+                SharedPushFailed,
+                "a/s",
+                "Auth: no token",
+            ),
+            (
+                "a/s → b/m: b/m → a/s: remote REQ shared push already dispatched; refetch before retry: Auth: git push failed: 403",
+                SharedPushFailed,
+                "a/s",
+                "Auth: git push failed: 403",
+            ),
+            (
+                "a/s → b/m: cannot fetch topology anchor: o/anchor/dev: Auth: git fetch structural ref failed: x",
+                SharedFetchFailed,
+                "o/anchor",
+                "Auth: git fetch structural ref failed: x",
+            ),
+            ("a/s: Auth: git fetch failed: x", SharedFetchFailed, "a/s", "Auth: git fetch failed: x"),
+            (
+                "a/s → b/m: REQ exchange ref moved; refetch and retry",
+                PeerChannelFailed,
+                "Remote REQ",
+                "a/s → b/m: REQ exchange ref moved; refetch and retry",
+            ),
+        ] {
+            let issue = issue(error.into());
+            assert_eq!((issue.code, issue.subject.as_str()), (code, subject), "{error}");
+            assert_eq!(issue.detail.as_deref(), Some(detail));
+        }
+    }
 
     #[test]
     fn revocation_status_is_completion_only_when_every_flag_is_done() {

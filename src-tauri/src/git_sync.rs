@@ -703,8 +703,8 @@ fn fetch_structural_ref(
             "origin".into(),
             format!("+refs/heads/{branch}:refs/sdh/structural-tip"),
         ]);
-        let out =
-            github::run_structural(git, bare, url, &args, deadline).map_err(|e| e.to_string())?;
+        let out = github::run_structural(git, bare, url, &args, None, deadline)
+            .map_err(|e| e.to_string())?;
         if !out.status.success() {
             return Err(net_error_from_output("fetch structural ref", &out).to_string());
         }
@@ -849,88 +849,18 @@ fn remote_urls(
     Ok(urls)
 }
 
-/// Lightweight existence check of one remote branch: no object transfer.
-/// `Ok(None)` means the remote answered and the branch is not there.
-/// Redirects are refused the same way as in the structural fetch: an empty
-/// answer at a redirected destination is not evidence about the bound
-/// repository. The pattern argument can tail-match unrelated refs, so every
-/// record is parsed and only the exact ref answers; malformed or merely
-/// nonmatching output is a contradiction to retry, never an absence.
-pub(crate) fn ls_remote_branch_until(
-    git: &GitBinary,
-    repo: &Path,
-    remote: &str,
-    branch: &str,
-    deadline: Instant,
-) -> Result<Option<String>, NetError> {
-    validate_branch(branch).map_err(|message| NetError {
-        kind: NetErrorKind::Other,
-        message,
-    })?;
-    let spec = format!("refs/heads/{branch}");
-    let out = if github::authenticated(git, "ls-remote")? {
-        github::run_repo(
-            git,
-            repo,
-            remote,
-            &["ls-remote".into(), remote.into(), spec.clone()],
-            None,
-            deadline,
-        )?
-    } else {
-        let policy = redirect_parameters(&remote_urls(git, repo, remote, false, deadline)?);
-        run_git(
-            git,
-            repo,
-            &["ls-remote", remote, &spec],
-            &net_opts(
-                &redirect_env(&policy),
-                deadline.saturating_duration_since(Instant::now()),
-            ),
-        )
-        .map_err(net_error_from_run)?
-    };
-    if !out.status.success() {
-        return Err(net_error_from_output("ls-remote", &out));
-    }
-    let text = stdout_text(&out);
-    let mut found = None;
-    for line in text.lines() {
-        let Some((oid, name)) = line.split_once('\t') else {
-            return Err(NetError {
-                kind: NetErrorKind::Other,
-                message: "malformed ls-remote record".into(),
-            });
-        };
-        if name == spec {
-            if found.is_some() {
-                return Err(NetError {
-                    kind: NetErrorKind::Other,
-                    message: "ambiguous ls-remote answer".into(),
-                });
-            }
-            found = Some(oid.to_owned());
-        }
-    }
-    if found.is_none() && !text.is_empty() {
-        return Err(NetError {
-            kind: NetErrorKind::Other,
-            message: "ls-remote answered without the exact ref".into(),
-        });
-    }
-    Ok(found)
-}
-
 /// Fetch exactly one remote branch into its tracking ref. Unlike an
 /// all-heads fetch this costs one ref negotiation, so a revocation pass
-/// does not spend its authority window on unrelated refs.
+/// does not spend its authority window on unrelated refs. `Ok(false)`: the
+/// remote answered and has no such branch. Only Git's exact sentence proves
+/// that; redirects are refused, and any other failure is an error to retry.
 pub(crate) fn fetch_one_head_until(
     git: &GitBinary,
     repo: &Path,
     remote: &str,
     branch: &str,
     deadline: Instant,
-) -> Result<(), NetError> {
+) -> Result<bool, NetError> {
     validate_branch(branch).map_err(|message| NetError {
         kind: NetErrorKind::Other,
         message,
@@ -959,7 +889,9 @@ pub(crate) fn fetch_one_head_until(
         .map_err(net_error_from_run)?
     };
     if out.status.success() {
-        Ok(())
+        Ok(true)
+    } else if stderr_text(&out) == format!("fatal: couldn't find remote ref refs/heads/{branch}") {
+        Ok(false)
     } else {
         Err(net_error_from_output("fetch", &out))
     }
@@ -2199,6 +2131,8 @@ fn push_refs_with_leases_until(
     )
 }
 
+/// `remote` is a remote name, or the canonical GitHub URL when `repo` is a bare
+/// store of the caller that has no remote of its own.
 fn push_refspecs(
     git: &GitBinary,
     repo: &Path,
@@ -2228,19 +2162,18 @@ fn push_refspecs(
         args.push("--atomic".into());
     }
     args.extend_from_slice(leases);
-    args.push(remote.into());
+    let structural = remote.starts_with("https://");
+    args.push(if structural { "origin" } else { remote }.into());
     for (src, b) in refs {
         args.push(format!("{}:refs/heads/{}", src, b));
     }
     let out = if github::authenticated(git, "push")? {
-        github::run_repo(
-            git,
-            repo,
-            remote,
-            &args,
-            at_spawn,
-            deadline.unwrap_or_else(|| Instant::now() + NET_TIMEOUT),
-        )?
+        let deadline = deadline.unwrap_or_else(|| Instant::now() + NET_TIMEOUT);
+        if structural {
+            github::run_structural(git, repo, remote, &args, at_spawn, deadline)?
+        } else {
+            github::run_repo(git, repo, remote, &args, at_spawn, deadline)?
+        }
     } else {
         let policy = redirect_parameters(&remote_urls(
             git,
@@ -4143,6 +4076,19 @@ mod tests {
             "{e:?}"
         );
         assert!(clone_incomplete_marker(&target).unwrap().exists());
+    }
+
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
+    #[test]
+    fn fetching_one_head_tells_an_absent_branch_from_a_failure() {
+        let fx = fixture();
+        let until = || Instant::now() + NET_TIMEOUT;
+        let one = |remote, branch| fetch_one_head_until(&gb(), &fx.a, remote, branch, until());
+        assert_eq!(one("origin", "dev"), Ok(true));
+        assert_eq!(one("origin", "absent"), Ok(false));
+        let dead = fx._tmp.path().join("dead.git");
+        g(&fx.a, &["remote", "add", "dead", dead.to_str().unwrap()]);
+        assert!(one("dead", "dev").is_err());
     }
 
     #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]

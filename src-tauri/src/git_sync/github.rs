@@ -577,11 +577,14 @@ pub(super) fn run_repo(
     Ok(out)
 }
 
+/// A fetch or push of one bare store that belongs to the caller, against the
+/// canonical `url` as its `origin`.
 pub(super) fn run_structural(
     git: &GitBinary,
     dir: &Path,
     url: &str,
     args: &[String],
+    at_spawn: Option<&mut PushSpawn<'_>>,
     deadline: Instant,
 ) -> Result<Output, NetError> {
     let auth = bound(git)?;
@@ -610,7 +613,7 @@ pub(super) fn run_structural(
         None,
         deadline,
     )?;
-    let out = network_command(git, auth, dir, None, None, url, args, None, deadline)?;
+    let out = network_command(git, auth, dir, None, None, url, args, at_spawn, deadline)?;
     require_same_account(auth, &out)?;
     Ok(out)
 }

@@ -2106,7 +2106,7 @@ fn project_pass(
         // The remote REQ lane may move an enrolled ref. Finish the
         // ordinary shared pass first so it does not publish from stale pins.
         for detail in sync::topology::remote_req::run_project(db, &git, project_id) {
-            c.push(SyncIssue::new(Code::PeerChannelFailed, "Remote REQ").detail(detail));
+            c.push(sync::topology::remote_req::issue(detail));
         }
         phase(ProjectSyncStage::OtherRepos);
         autocommit_portfolio_repos(db, &git, &handled, &mut c);

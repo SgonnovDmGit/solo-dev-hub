@@ -951,7 +951,8 @@ pub(super) fn participant_pass(
             let root = Path::new(repo.local_path.as_deref()?);
             let guard = shared::specs_policy_guard(repo.id);
             let _lock = guard.lock().unwrap();
-            participant(db, git, repo, root, auth).err()
+            let e = participant(db, git, repo, root, auth).err()?;
+            Some(format!("{}: {e}", repo.github_name.as_deref()?))
         })
         .collect()
 }
@@ -985,6 +986,7 @@ fn participant(
     if out.stdout.is_empty() {
         return Ok(());
     }
+    let git = &git_sync::github::for_repo(git, db, repo, &auth.login);
     let snap = Snapshot::fetch(db, git, repo, root, &auth.login)?;
     if snap.is_owner() {
         return Err("owner is not a remote REQ participant".into());
@@ -1143,6 +1145,7 @@ pub(super) fn approve_participant(
             .as_deref()
             .ok_or("participant checkout no longer exists")?,
     );
+    let git = &git_sync::github::for_repo(git, db, &repo, &auth.login);
     let snap = Snapshot::fetch(db, git, &repo, root, &auth.login)?;
     if snap.is_owner() {
         return Err("use the enrolled participant checkout to approve this draft".into());

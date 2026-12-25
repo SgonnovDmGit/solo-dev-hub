@@ -299,7 +299,7 @@ fn fetch_anchor(
     }
     let bare = tempfile::tempdir().map_err(|_| "cannot open a bare structural cache")?;
     let revision = git_sync::fetch_structural_tip(git, bare.path(), &url(&p.anchor), &p.dev_ref)
-        .map_err(|_| format!("{ANCHOR_FETCH_FAILED}{}/{}", p.anchor, p.dev_ref))?;
+        .map_err(|e| format!("{ANCHOR_FETCH_FAILED}{}/{}: {e}", p.anchor, p.dev_ref))?;
     let s = read_structure(git, bare.path(), &revision)?;
     ss::validate_structure(&s, &p.anchor, admins)?;
     if !ss::logins_equal(&s.main.login, &identity.owner)

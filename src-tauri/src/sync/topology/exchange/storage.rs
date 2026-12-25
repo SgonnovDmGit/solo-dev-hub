@@ -253,6 +253,22 @@ impl<'a> ExchangeStorage<'a> {
         self
     }
 
+    /// The local transport of a fixture needs what the app's isolated one has.
+    #[cfg(test)]
+    fn fixture_remote(&self, cache: &Path, url: &str) -> std::result::Result<String, String> {
+        let remote = format!("sdh-req-{}", uuid::Uuid::new_v4().simple());
+        let hooks = cache.join("sdh-empty-hooks");
+        std::fs::create_dir_all(&hooks).map_err(|e| e.to_string())?;
+        for (key, value) in [
+            (format!("remote.{remote}.url"), url),
+            ("push.followTags".into(), "false"),
+            ("core.hooksPath".into(), hooks.to_str().unwrap()),
+        ] {
+            git_sync::config_set(self.git, cache, &key, value)?;
+        }
+        Ok(remote)
+    }
+
     pub fn snapshot(&self) -> Result<Session<'_, 'a>> {
         self.check()?;
         // The existing Git adapter invokes Git in the given directory. Do
@@ -382,45 +398,14 @@ impl<'a> ExchangeStorage<'a> {
             repo: self.writer.repo.clone(),
             detail,
         };
-        let url = self.url(self.approval.side);
-        let remote = format!("sdh-req-{}", uuid::Uuid::new_v4().simple());
-        let hooks = cache.join("sdh-empty-hooks");
-        std::fs::create_dir_all(&hooks)
-            .map_err(|_| write_error("cannot isolate Git hooks".into()))?;
-        let hooks = hooks
-            .to_str()
-            .ok_or_else(|| write_error("invalid Git hooks directory".into()))?;
-        let keys = [
-            (format!("remote.{remote}.url"), url.as_str()),
-            (format!("remote.{remote}.pushurl"), url.as_str()),
-            (format!("remote.{remote}.mirror"), "false"),
-            (format!("http.{url}.followRedirects"), "false"),
-            ("http.followRedirects".into(), "false"),
-            ("protocol.allow".into(), "never"),
-            ("protocol.https.allow".into(), "always"),
-            ("push.followTags".into(), "false"),
-            ("push.recurseSubmodules".into(), "no"),
-            ("core.hooksPath".into(), hooks),
-        ];
-        for (key, value) in keys {
-            git_sync::config_set(self.git, cache, &key, value).map_err(write_error)?;
-        }
+        // The structural transport isolates the config, hooks and redirects.
+        let remote = self.url(self.approval.side);
         #[cfg(test)]
-        if self.fixture_urls.is_some() {
-            git_sync::config_set(self.git, cache, "protocol.file.allow", "always")
-                .map_err(write_error)?;
-        }
-        let resolved = command(
-            self.git,
-            cache,
-            &["remote", "get-url", "--push", "--all", &remote],
-        )
-        .map_err(write_error)?;
-        if resolved != url {
-            return Err(write_error(
-                "Git rewrote the exact bound REQ push URL".into(),
-            ));
-        }
+        let remote = if self.fixture_urls.is_some() {
+            self.fixture_remote(cache, &remote).map_err(write_error)?
+        } else {
+            remote
+        };
         let mut peer_error = None;
         let mut recheck_then_spawn = |cmd: &mut std::process::Command| {
             if let Some(expected) = peer_expected {

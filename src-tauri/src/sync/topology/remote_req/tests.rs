@@ -25,6 +25,53 @@ fn git() -> GitBinary {
 fn list(db: &AppDb, project: i64) -> Result<Vec<RouteStatus>, String> {
     super::list(db, &git(), project)
 }
+
+/// T-000324: whatever `f` transfers, it does under the account the operation
+/// started with. An unbound call is refused here exactly as in the app.
+fn under_account<T>(db: &AppDb, f: impl FnOnce() -> T) -> (T, Vec<git_sync::github::seam::Call>) {
+    let account = rule_proposal_account(db).map(|(login, _)| login);
+    let (result, calls) = git_sync::github::seam::record(f);
+    for call in &calls {
+        assert_eq!(call.login, account, "{call:?}");
+    }
+    (result, calls)
+}
+
+fn run_project(db: &AppDb, git: &GitBinary, project: i64) -> Vec<String> {
+    under_account(db, || super::run_project(db, git, project)).0
+}
+
+fn confirm(
+    db: &AppDb,
+    git: &GitBinary,
+    project: i64,
+    id: &str,
+    filename: &str,
+    revision: Revision,
+) -> Result<(), String> {
+    under_account(db, || {
+        super::confirm(db, git, project, id, filename, revision)
+    })
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_public(
+    db: &AppDb,
+    git: &GitBinary,
+    project: i64,
+    id: &str,
+    filename: &str,
+    sender: &str,
+    revision: Revision,
+    review: Option<PublicReview>,
+) -> Result<(), String> {
+    under_account(db, || {
+        super::publish_public(db, git, project, id, filename, sender, revision, review)
+    })
+    .0
+}
+
 fn g(root: &Path, args: &[&str]) -> String {
     String::from_utf8(git_sync::run_ok(&git(), root, args).unwrap().stdout)
         .unwrap()
@@ -373,6 +420,36 @@ fn cleanup_pass(db: &AppDb, project: i64, facts: &Evidence) -> Vec<String> {
         eprintln!("{:?}: {issues:#?}", db.github_login());
     }
     issues
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
+fn remote_req_exchange_transfers_under_the_sdh_account() {
+    let fx = exchange_fixture();
+    let (db, git) = (&fx.parent, git());
+    let route = list(db, fx.p).unwrap().remove(0);
+    fs::write(
+        fx.a.work.path().join(&route.outbox).join("REQ-001_a.md"),
+        "body",
+    )
+    .unwrap();
+    let run = || {
+        db.remote_req.0.lock().unwrap().clear();
+        fresh(db, Visibility::Private);
+        let (issues, calls) = under_account(db, || super::run_project(db, &git, fx.p));
+        assert!(issues.is_empty(), "{issues:?}");
+        for call in &calls {
+            assert_eq!(call.login.as_deref(), Some("parentowner"));
+            assert_eq!(call.binding, Some((fx.a_id, SERVER.into())), "{call:?}");
+        }
+        calls.into_iter().map(|c| c.operation).collect::<Vec<_>>()
+    };
+    let active = run();
+    assert!(active.contains(&"fetch".into()) && active.contains(&"push".into()));
+    set_revoked(db, fx.p, &route.id).unwrap();
+    let revoked = run();
+    assert!(revoked.contains(&"fetch".into()) && revoked.contains(&"push".into()));
+    assert_eq!(list(db, fx.p).unwrap()[0].status, "revoked");
 }
 
 #[test]

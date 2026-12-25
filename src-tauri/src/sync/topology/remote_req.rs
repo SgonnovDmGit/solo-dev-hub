@@ -25,7 +25,9 @@ pub(crate) use registration::{
     approve, prepare, review_status, Registration, Review, ReviewStatus,
 };
 pub(crate) use shared_lane::PublicReview;
-pub(crate) use sync_pass::{confirm, list, publish_public, run_project, set_revoked, RouteStatus};
+pub(crate) use sync_pass::{
+    confirm, issue, list, publish_public, run_project, set_revoked, RouteStatus,
+};
 
 const PREFIX: &str = "remote_req.v1.";
 const PUBLIC_DRAFT: &str = "remote_req.public_draft.v1.";
