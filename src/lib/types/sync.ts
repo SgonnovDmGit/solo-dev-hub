@@ -94,6 +94,15 @@ export interface SyncResult {
   /** T-000227: shared repos whose structure names a main that is not the repo owner;
    *  the frontend verifies each one against GitHub (see `sync-core.ts`). */
   admin_checks: AdminCheck[];
+  /** T-000334: repos this manual sync skipped because another operation held them;
+   *  `runProjectSync` waits for them and repeats. Always empty for an automatic sync. */
+  busy: BusyRepo[];
+}
+
+/** T-000334: one repo a manual sync had to skip (`BusyRepo`). */
+export interface BusyRepo {
+  id: number;
+  name: string;
 }
 
 /** T-000227: one administrator check the frontend has to make (`AdminCheck`). */

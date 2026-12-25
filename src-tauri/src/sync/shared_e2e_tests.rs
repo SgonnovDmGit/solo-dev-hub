@@ -963,8 +963,12 @@ fn external_peer_retries_only_its_own_unpublished_replica() {
     write(&fx.main_dir, unrelated, "not a message\n");
     let guard = specs_policy_guard(fx.main_repo);
     let busy = guard.lock().unwrap();
-    sync();
+    let skipped = sync().busy;
     drop(busy);
+    assert_eq!(
+        skipped.iter().map(|b| b.id).collect::<Vec<_>>(),
+        [fx.main_repo]
+    );
     assert!(!fx.main_dir.join(target).exists());
     let deny = fx.origin.join("hooks/pre-receive");
     fs::write(&deny, "#!/bin/sh\nexit 1\n").unwrap();

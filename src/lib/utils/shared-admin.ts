@@ -55,8 +55,8 @@ export function needsOwnAdminCheck(githubName: string | null | undefined, login:
 /**
  * Combine the results of a run and of its one re-run: the counters add up (the
  * first run really did that work), the lists are joined without repeats, and the
- * issues and the remaining checks are those of the second run -- it saw the
- * state after the verification.
+ * issues, the remaining checks and the busy repos are those of the second run --
+ * it saw the state after the verification.
  */
 export function mergeRerun(first: SyncResult, second: SyncResult): SyncResult {
   const join = (a: string[], b: string[]) => [...a, ...b.filter((x) => !a.includes(x))];
@@ -70,5 +70,6 @@ export function mergeRerun(first: SyncResult, second: SyncResult): SyncResult {
     rules_taken: join(first.rules_taken, second.rules_taken),
     rules_lost: join(first.rules_lost, second.rules_lost),
     admin_checks: second.admin_checks ?? [],
+    busy: second.busy,
   };
 }

@@ -209,6 +209,8 @@ pub struct SharedOutcome {
     pub issues: Vec<SyncIssue>,
     /// Display names of repos that received an SDH commit this pass.
     pub committed: Vec<String>,
+    /// Repos either phase skipped because another operation held them.
+    pub busy: BTreeSet<i64>,
     retry_rule_delivery: bool,
     requested_activation: Option<Result<ActivationOutcome, String>>,
 }
@@ -5294,6 +5296,7 @@ pub struct SharedSync {
     pub admin_checks: Vec<AdminCheck>,
     /// Findings about the pass as a whole, not about one repo.
     issues: Vec<SyncIssue>,
+    busy: BTreeSet<i64>,
 }
 
 impl SharedSync {
@@ -5305,6 +5308,7 @@ impl SharedSync {
             canon_changed: Vec::new(),
             admin_checks: Vec::new(),
             issues: Vec::new(),
+            busy: BTreeSet::new(),
         }
     }
 
@@ -6036,6 +6040,7 @@ fn run_phase_a_with(
                 }
                 Err(_) if project_id.is_some() => {
                     sync.handled.insert(repo.id);
+                    sync.busy.insert(repo.id);
                     continue;
                 }
                 Err(_) => guard.lock().unwrap(),
@@ -10208,6 +10213,7 @@ impl SharedSync {
         let passes = std::mem::take(&mut self.passes);
         let mut out = SharedOutcome {
             issues: std::mem::take(&mut self.issues),
+            busy: std::mem::take(&mut self.busy),
             ..Default::default()
         };
         for mut pass in passes {
@@ -10222,7 +10228,10 @@ impl SharedSync {
             {
                 // A neighbour may have become busy since selection. Leave
                 // both its publication and its status for a later pass.
-                let Ok(hold) = guard.try_lock() else { continue };
+                let Ok(hold) = guard.try_lock() else {
+                    out.busy.insert(pass.repo.id);
+                    continue;
+                };
                 hold
             } else {
                 guard.lock().unwrap()

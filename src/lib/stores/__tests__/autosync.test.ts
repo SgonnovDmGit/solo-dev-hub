@@ -56,6 +56,7 @@ function result(extra: Record<string, unknown>) {
     rules_taken: [],
     rules_lost: [],
     admin_checks: [],
+    busy: [],
     ...extra,
   };
 }

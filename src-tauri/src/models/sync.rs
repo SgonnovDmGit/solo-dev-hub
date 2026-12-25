@@ -273,6 +273,18 @@ pub struct SyncResult {
     /// `set_shared_admin_verified`; the backend never calls GitHub itself.
     #[serde(default)]
     pub admin_checks: Vec<AdminCheck>,
+    /// T-000334: repos of this manual sync that another operation held, so part
+    /// of their work was skipped. Not an issue: the frontend waits for them
+    /// (`wait_for_repos`) and repeats the sync. Always empty for an automatic one.
+    #[serde(default)]
+    pub busy: Vec<BusyRepo>,
+}
+
+/// T-000334: one repo a manual sync had to skip.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct BusyRepo {
+    pub id: i64,
+    pub name: String,
 }
 
 /// T-000227: one administrator check the frontend has to make.

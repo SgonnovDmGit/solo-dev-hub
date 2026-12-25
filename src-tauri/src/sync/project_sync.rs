@@ -16,7 +16,9 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::db::AppDb;
-use crate::models::{lookup, AdminCheck, Repository, SyncIssue, SyncIssueCode as Code, SyncResult};
+use crate::models::{
+    lookup, AdminCheck, BusyRepo, Repository, SyncIssue, SyncIssueCode as Code, SyncResult,
+};
 use crate::sync;
 
 /// Mutable accumulator for one `run_project_sync` pass. `copied` counts REQ /
@@ -41,6 +43,9 @@ struct SyncCounters {
     /// T-000227: administrator checks the frontend has to make (see
     /// `SyncResult::admin_checks`).
     admin_checks: Vec<AdminCheck>,
+    /// T-000334: ids of the repos a step skipped because they were busy; only
+    /// `finish_pass` decides which of them the user hears about.
+    busy: BTreeSet<i64>,
 }
 
 impl SyncCounters {
@@ -56,6 +61,7 @@ impl SyncCounters {
             auto_closed: Vec::new(),
             committed: Vec::new(),
             admin_checks: Vec::new(),
+            busy: BTreeSet::new(),
         }
     }
 
@@ -86,6 +92,7 @@ impl SyncCounters {
             auto_closed: self.auto_closed,
             committed: self.committed,
             admin_checks: self.admin_checks,
+            busy: Vec::new(),
         }
     }
 }
@@ -277,6 +284,7 @@ fn write_repo_skeletons(
     // .gitattributes) stay inside the one hold.
     let policy_guard = sync::shared::specs_policy_guard(repo.id);
     let Ok(_policy) = policy_guard.try_lock() else {
+        c.busy.insert(repo.id);
         return;
     };
     // T-000243 review (sixteenth pass): the binding itself is lifecycle
@@ -1704,6 +1712,7 @@ fn finish_shared(
     }
     let out = shared.finish_with_activation(db, git, auto_activate);
     c.extend(out.issues);
+    c.busy.extend(out.busy);
     for name in out.committed {
         if !c.committed.contains(&name) {
             c.committed.push(name);
@@ -2044,7 +2053,7 @@ fn project_pass(
                 c.push(root_missing(srv));
                 phase(ProjectSyncStage::Publish);
                 finish_shared(db, git.as_ref(), shared, &mut c, auto_activate);
-                return Ok(c.into_result());
+                return Ok(finish_pass(db, project_id, explicit, c));
             }
 
             sync_client_to_server(db, srv, srv_base, &clients, git.as_ref(), &mut c);
@@ -2112,7 +2121,36 @@ fn project_pass(
         Some(&format!(r#"{{"project_id":{}}}"#, project_id)),
     );
 
-    Ok(c.into_result())
+    Ok(finish_pass(db, project_id, explicit, c))
+}
+
+/// T-000334: the result of a pass, naming the skipped repos this sync was meant
+/// to cover. Portfolio-wide steps also skip checkouts of unrelated projects;
+/// those are nobody's loss here.
+fn finish_pass(db: &AppDb, project_id: i64, explicit: bool, mut c: SyncCounters) -> SyncResult {
+    let mut busy = std::mem::take(&mut c.busy);
+    busy.append(&mut c.exchange.busy);
+    let mut result = c.into_result();
+    if !explicit || busy.is_empty() {
+        return result;
+    }
+    let mut scope = local_req_git_neighbors(db, project_id);
+    let own = db.list_repos_by_project(Some(project_id));
+    scope.extend(own.unwrap_or_default().iter().map(|r| r.id));
+    let microservices = db.list_project_microservices(project_id);
+    for ms in microservices.unwrap_or_default() {
+        scope.extend(db.server_repo_of_microservice(ms).map(|r| r.id));
+    }
+    result.busy = busy
+        .into_iter()
+        .filter(|id| scope.contains(id) || sync::shared::exchange::connected(db, project_id, *id))
+        .filter_map(|id| db.get_repository(id).ok())
+        .map(|repo| BusyRepo {
+            id: repo.id,
+            name: repo.display_name(),
+        })
+        .collect();
+    result
 }
 
 #[cfg(test)]
@@ -2150,6 +2188,7 @@ fn autocommit_portfolio_repos(
                 }
                 let guard = sync::shared::specs_policy_guard(repo.id);
                 let Ok(_guard) = guard.try_lock() else {
+                    c.busy.insert(repo.id);
                     continue;
                 };
                 if sync::shared::is_shared_repo(db, repo.id) {
@@ -2817,6 +2856,95 @@ mod tests {
             .unwrap();
         assert!(out.status.success(), "git {:?}: {:?}", args, out);
         String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn a_manual_sync_names_only_its_own_busy_repos() {
+        let db = std::sync::Arc::new(make_db());
+        let tmp = TempDir::new().unwrap();
+        let app = db.create_project("App", None, "standard").unwrap().id;
+        let ms = db.create_project("Ms", None, "microservice").unwrap().id;
+        let far = db.create_project("Far", None, "standard").unwrap().id;
+        db.connect_microservice(app, ms).unwrap();
+        // No `.git`: only the skeleton and auto-commit steps look at these.
+        let add = |name: &str, project: i64, role: &str| {
+            let root = tmp.path().join(name);
+            fs::create_dir(&root).unwrap();
+            let id = first_repo(&db, &root, name, project, role);
+            db.set_autocommit_branch(id, Some("dev")).unwrap();
+            id
+        };
+        let own = add("own", app, "server");
+        let service = add("service", ms, "server");
+        let peer = add("peer", far, "server");
+        let unrelated = add("unrelated", far, "tool");
+        db.add_peer_link(own, peer).unwrap();
+        let guards = [own, service, peer, unrelated].map(sync::shared::specs_policy_guard);
+        let sync = |explicit: bool| {
+            let db = db.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let r = project_pass(&db, app, None, false, None, explicit, &|_| {}).unwrap();
+                tx.send(r).unwrap();
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(60))
+                .expect("a sync must not wait for a busy repo")
+        };
+        let holds = guards.each_ref().map(|g| g.lock().unwrap());
+        let manual = sync(true);
+        let automatic = sync(false);
+        drop(holds);
+        let mut names: Vec<_> = manual.busy.iter().map(|b| b.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["own", "peer", "service"]);
+        assert!(!manual.busy.iter().any(|b| b.id == unrelated));
+        assert!(automatic.busy.is_empty(), "{:?}", automatic.busy);
+
+        // The early exit reports through the same place.
+        fs::remove_dir_all(tmp.path().join("own")).unwrap();
+        let holds = guards.each_ref().map(|g| g.lock().unwrap());
+        let early = sync(true);
+        drop(holds);
+        let names: Vec<_> = early.busy.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["service"]);
+        assert!(sync(true).busy.is_empty());
+    }
+
+    #[test]
+    fn skeletons_and_autocommit_each_name_a_busy_repo() {
+        let db = make_db();
+        let project = db.create_project("P", None, "standard").unwrap();
+        let dir = TempDir::new().unwrap();
+        let id = first_repo(&db, dir.path(), "busy", project.id, "tool");
+        db.set_autocommit_branch(id, Some("dev")).unwrap();
+        let guard = sync::shared::specs_policy_guard(id);
+        let hold = guard.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let base = dir.path().to_path_buf();
+        let job = std::thread::spawn(move || {
+            let repo = db.get_repository(id).unwrap();
+            let mut skeletons = SyncCounters::new();
+            write_repo_skeletons(
+                &db,
+                project.id,
+                &base,
+                &repo,
+                &load_skeleton_templates(&db),
+                &[],
+                &sync::shared::SharedSync::empty(),
+                None,
+                &mut skeletons,
+            );
+            let git = crate::git_ops::check_git_available().expect("git available");
+            let mut autocommit = SyncCounters::new();
+            autocommit_portfolio_repos(&db, &git, &Default::default(), &mut autocommit);
+            tx.send((skeletons.busy, autocommit.busy)).unwrap();
+        });
+        let skipped = rx.recv_timeout(std::time::Duration::from_secs(30));
+        drop(hold);
+        job.join().unwrap();
+        let only = BTreeSet::from([id]);
+        assert_eq!(skipped.unwrap(), (only.clone(), only));
     }
 
     /// T-000243 review (thirteenth pass): the portfolio autocommit loop

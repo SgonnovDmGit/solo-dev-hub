@@ -668,7 +668,7 @@ pub(crate) fn snapshot(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::test_support::*;
     use super::*;
 
@@ -685,7 +685,7 @@ mod tests {
     }
 
     // Build published trees directly: no merge driver, fetch or sync pass.
-    fn activated() -> TwoInstalls {
+    pub(in crate::sync::shared) fn activated() -> TwoInstalls {
         let fx = two_installs();
         let (db, id, dir) = (&fx.main_db, fx.main_repo, &fx.main_dir);
         db.set_shared_mode(id, true).unwrap();

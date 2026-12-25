@@ -20,6 +20,11 @@ export async function syncProject(projectId: number, focusRepo?: number, automat
   return result;
 }
 
+/** T-000334: resolves once every one of these repos has been free at least once. */
+export async function waitForRepos(ids: number[]): Promise<void> {
+  return invoke<void>('wait_for_repos', { ids });
+}
+
 /** F-000044: probe the repos that are in no shared project yet for the owner's
  *  shared structure and sync every project they land in (the contributor's
  *  join: project created, role assigned, join request sent). */

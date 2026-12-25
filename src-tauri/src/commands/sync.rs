@@ -504,6 +504,23 @@ pub fn probe_shared_repos(
     result
 }
 
+/// T-000334: returns once every repo in `ids` has been free at least once, so
+/// the frontend can repeat a sync that skipped them. One guard at a time, let go
+/// at once: the wait never holds up another sync.
+#[tauri::command]
+pub async fn wait_for_repos(ids: Vec<i64>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || wait_until_free(&ids))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn wait_until_free(ids: &[i64]) {
+    for &id in ids {
+        let guard = sync::shared::specs_policy_guard(id);
+        drop(guard.lock().unwrap_or_else(|p| p.into_inner()));
+    }
+}
+
 struct LaneStatus<'a> {
     repo: &'a Repository,
     source: Rc<StatusSource>,
@@ -1405,6 +1422,33 @@ mod tests {
 
     fn make_db() -> AppDb {
         AppDb::new(PathBuf::from(":memory:")).unwrap()
+    }
+
+    #[test]
+    fn wait_for_repos_returns_only_after_the_release() {
+        use std::time::Duration;
+        let db = make_db();
+        let tmp = TempDir::new().unwrap();
+        let [free, busy] = ["free", "busy"].map(|name| {
+            let path = tmp.path().join(name);
+            let repo = db
+                .insert_local_repository(path.to_str().unwrap(), name, None, None)
+                .unwrap();
+            db.bump_repo_id(repo.id)
+        });
+        let guard = sync::shared::specs_policy_guard(busy);
+        let hold = guard.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tauri::async_runtime::block_on(wait_for_repos(vec![free, busy])).unwrap();
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        let first = sync::shared::specs_policy_guard(free);
+        assert!(first.try_lock().is_ok(), "only one repo is held at a time");
+        drop(hold);
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("the wait ends with the release");
     }
 
     #[test]

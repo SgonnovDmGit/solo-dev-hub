@@ -11,6 +11,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 - The folder picker on a repository card opens in the folder already assigned to that repository (T-000320).
 - Contributor mode works with Git 2.38 and newer, including the Git that ships with macOS. With an older Git, SDH names the version it needs, and ordinary repositories keep syncing (T-000327).
 - The Sync screen no longer shows requirements as new or pending while their repository is busy. A pair that could not be checked is marked "Not verified" (T-000333).
+- A manual sync names the repositories that were busy and repeats itself once they are free (T-000334).
 
 ## [1.26.6] — 2026-12-25
 

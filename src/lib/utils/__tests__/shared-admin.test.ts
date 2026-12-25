@@ -62,6 +62,7 @@ describe('mergeRerun', () => {
     rules_taken: [],
     rules_lost: [],
     admin_checks: [],
+    busy: [],
     ...over,
   });
 
@@ -76,6 +77,12 @@ describe('mergeRerun', () => {
     expect(merged.committed).toEqual(['a', 'c']);
     expect(merged.errors).toEqual([]);
     expect(merged.admin_checks).toEqual([]);
+  });
+
+  it('names only the repos that are still busy after the second run', () => {
+    const busy = (id: number) => base({ busy: [{ id, name: `repo-${id}` }] });
+    expect(mergeRerun(busy(1), busy(2)).busy).toEqual([{ id: 2, name: 'repo-2' }]);
+    expect(mergeRerun(busy(1), base({})).busy).toEqual([]);
   });
 
   it('offers only the final ignore proposal after admin verification', () => {
