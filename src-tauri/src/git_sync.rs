@@ -693,7 +693,7 @@ fn fetch_structural_ref(
     validate_branch(branch)?;
     refuse_protected(branch)?;
     let local_opts = || net_opts(&[], deadline.saturating_duration_since(Instant::now()));
-    if git.1.is_some() {
+    if github::authenticated(git, "fetch").map_err(|e| e.to_string())? {
         let mut args = LOW_SPEED_ARGS.map(str::to_owned).to_vec();
         args.extend([
             "fetch".into(),
@@ -868,7 +868,7 @@ pub(crate) fn ls_remote_branch_until(
         message,
     })?;
     let spec = format!("refs/heads/{branch}");
-    let out = if git.1.is_some() {
+    let out = if github::authenticated(git, "ls-remote")? {
         github::run_repo(
             git,
             repo,
@@ -943,7 +943,7 @@ pub(crate) fn fetch_one_head_until(
             .iter()
             .map(|a| a.to_string()),
     );
-    let out = if git.1.is_some() {
+    let out = if github::authenticated(git, "fetch")? {
         github::run_repo(git, repo, remote, &args, None, deadline)?
     } else {
         let policy = redirect_parameters(&remote_urls(git, repo, remote, false, deadline)?);
@@ -1047,7 +1047,7 @@ fn fetch_args_observed(
         .chain(extra.iter().copied())
         .collect();
     observe(&args);
-    let out = if git.1.is_some() {
+    let out = if github::authenticated(git, "fetch")? {
         let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
         github::run_repo(git, repo, remote, &args, None, Instant::now() + timeout)?
     } else {
@@ -2060,7 +2060,7 @@ pub fn push_branches_with_timeout(
     for b in branches {
         args.push(format!("refs/heads/{0}:refs/heads/{0}", b));
     }
-    let out = if git.1.is_some() {
+    let out = if github::authenticated(git, "push")? {
         github::run_repo(git, repo, remote, &args, None, Instant::now() + timeout)?
     } else {
         run_git(git, repo, &args, &net_opts(&net_env(), timeout)).map_err(net_error_from_run)?
@@ -2232,7 +2232,7 @@ fn push_refspecs(
     for (src, b) in refs {
         args.push(format!("{}:refs/heads/{}", src, b));
     }
-    let out = if git.1.is_some() {
+    let out = if github::authenticated(git, "push")? {
         github::run_repo(
             git,
             repo,

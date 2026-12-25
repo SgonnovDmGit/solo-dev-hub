@@ -19,9 +19,6 @@ pub(crate) struct Authority {
 }
 
 pub(crate) fn for_repo(git: &GitBinary, db: &AppDb, repo: &Repository, login: &str) -> GitBinary {
-    if cfg!(test) {
-        return git.clone();
-    }
     let mut git = with_account(git, db, login);
     if let Some(authority) = &mut git.1 {
         authority.binding = Some((repo.id, repo.github_name.clone().unwrap_or_default()));
@@ -30,7 +27,7 @@ pub(crate) fn for_repo(git: &GitBinary, db: &AppDb, repo: &Repository, login: &s
 }
 
 pub(crate) fn with_account(git: &GitBinary, db: &AppDb, login: &str) -> GitBinary {
-    if cfg!(test) || git.1.is_some() {
+    if git.1.is_some() {
         return git.clone();
     }
     let account = crate::sync::topology::remote_req::rule_proposal_account(db)
@@ -56,6 +53,25 @@ fn missing_token() -> NetError {
         kind: NetErrorKind::Auth,
         message: "the GitHub credential in Solo Dev Hub is unavailable".into(),
     }
+}
+
+/// Every network function of `git_sync` picks its transport here: the SDH
+/// account bound in `Authority`, or the local one of a caller without it.
+/// Tests get `Ok(false)`, whatever is bound.
+pub(super) fn authenticated(git: &GitBinary, operation: &str) -> Result<bool, NetError> {
+    #[cfg(test)]
+    return seam::observe(operation, bound(git));
+    #[cfg(not(test))]
+    {
+        let _ = operation;
+        Ok(git.1.is_some())
+    }
+}
+
+fn bound(git: &GitBinary) -> Result<&Authority, NetError> {
+    git.1
+        .as_ref()
+        .ok_or_else(|| invalid("internal error: network call without a GitHub binding"))
 }
 
 fn canonical_url(slug: &str) -> Result<String, NetError> {
@@ -232,6 +248,9 @@ fn network_command(
     mut at_spawn: Option<&mut PushSpawn<'_>>,
     deadline: Instant,
 ) -> Result<Output, NetError> {
+    if cfg!(test) {
+        return Err(invalid("tests never use the GitHub transport"));
+    }
     let (login, _) = auth.account.as_ref().ok_or_else(missing_token)?;
     let pat = crate::keyring_store::get_pat()
         .ok()
@@ -386,10 +405,7 @@ pub(super) fn run_repo(
     at_spawn: Option<&mut PushSpawn<'_>>,
     deadline: Instant,
 ) -> Result<Output, NetError> {
-    let auth = git
-        .1
-        .as_ref()
-        .ok_or_else(|| invalid("missing GitHub authority"))?;
+    let auth = bound(git)?;
     if remote != "origin" {
         return Err(invalid(
             "a shared GitHub operation must use the bound origin",
@@ -545,10 +561,7 @@ pub(super) fn run_structural(
     args: &[String],
     deadline: Instant,
 ) -> Result<Output, NetError> {
-    let auth = git
-        .1
-        .as_ref()
-        .ok_or_else(|| invalid("missing GitHub authority"))?;
+    let auth = bound(git)?;
     let slug = url
         .strip_prefix("https://github.com/")
         .and_then(|suffix| suffix.strip_suffix(".git"))
@@ -583,6 +596,55 @@ pub(super) fn run_structural(
         auth.check(&conn, None).map_err(invalid)?;
     }
     Ok(out)
+}
+
+/// What the fixtures can prove about the transport they never use: which
+/// operations asked for it, for which repository and under which account.
+#[cfg(test)]
+pub(crate) mod seam {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct Call {
+        pub operation: String,
+        /// `None`: no `Authority` at all.
+        pub login: Option<String>,
+        pub binding: Option<(i64, String)>,
+    }
+
+    thread_local! {
+        static CALLS: RefCell<Option<Vec<Call>>> = const { RefCell::new(None) };
+    }
+
+    /// Record the calls `f` makes on this thread. While recording, a call that
+    /// is unbound or has no account is refused exactly as it is in the app.
+    pub(crate) fn record<T>(f: impl FnOnce() -> T) -> (T, Vec<Call>) {
+        CALLS.with(|calls| assert!(calls.replace(Some(Vec::new())).is_none()));
+        let result = f();
+        (result, CALLS.with(|calls| calls.take().unwrap()))
+    }
+
+    pub(super) fn observe(
+        operation: &str,
+        authority: Result<&Authority, NetError>,
+    ) -> Result<bool, NetError> {
+        CALLS.with(|calls| {
+            let mut calls = calls.borrow_mut();
+            let Some(calls) = calls.as_mut() else {
+                return Ok(false);
+            };
+            let auth = authority.as_ref().ok();
+            let login = auth.and_then(|auth| auth.account.as_ref());
+            calls.push(Call {
+                operation: operation.into(),
+                login: login.map(|(login, _)| login.clone()),
+                binding: auth.and_then(|auth| auth.binding.clone()),
+            });
+            authority?.account.as_ref().ok_or_else(missing_token)?;
+            Ok(false)
+        })
+    }
 }
 
 #[cfg(test)]
