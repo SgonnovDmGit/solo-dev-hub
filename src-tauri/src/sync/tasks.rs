@@ -184,6 +184,11 @@ fn read_with_mtime(path: &Path, what: &str) -> Result<(Option<String>, String), 
     }
     let content =
         crate::export::read_to_string_lossy(path).map_err(|e| format!("read {}: {}", what, e))?;
+    // UTF-16 read as UTF-8 keeps its NULs and matches no row at all, which
+    // would read as "every task was deleted".
+    if content.contains('\0') {
+        return Err(format!("read {}: the file is not UTF-8 text", what));
+    }
     let mtime = std::fs::metadata(path)
         .ok()
         .and_then(|m| m.modified().ok())
@@ -481,9 +486,9 @@ fn sync_tasks_core(
     // entries without one; `done_mtime` is used for historical done entries
     // whose `## YYYY-MM-DD` section header is missing - `todo_mtime` was wrong
     // here because the entry came from done.md, not todo.md (review H5).
-    let todo_tasks = match todo {
-        Some(content) => export::parse_todo_tasks(content).0,
-        None => Vec::new(),
+    let (todo_tasks, unread_todo) = match todo {
+        Some(content) => export::parse_todo_tasks(content),
+        None => Default::default(),
     };
     let done_tasks = match done {
         Some(content) => export::parse_done_tasks(content).0,
@@ -844,7 +849,9 @@ fn sync_tasks_core(
     // row whose task_id is no longer in MD is an orphan and gets dropped here.
     // task_events cascade via FK. Done rows are append-only and untouched.
     // T-000331: an absent todo.md (a branch without docs) is not a verdict on
-    // its rows; only an existing file can drop one.
+    // its rows; only an existing file can drop one. Nor is a line the parser
+    // could not read a deletion of the task it names; an unrelated checklist
+    // line protects nothing.
     if opts.cleanup {
         if todo.is_some() {
             let md_todo_ids: HashSet<&str> = todo_tasks.iter().map(|t| t.id.as_str()).collect();
@@ -852,7 +859,9 @@ fn sync_tasks_core(
                 .list_tasks_by_repo(repo_id, "todo")
                 .map_err(|e| e.to_string())?;
             for t in &db_todos_now {
-                if !md_todo_ids.contains(t.task_id.as_str()) {
+                if !md_todo_ids.contains(t.task_id.as_str())
+                    && !unread_todo.iter().any(|line| line.contains(&t.task_id))
+                {
                     db.delete_task(t.id).map_err(|e| e.to_string())?;
                 }
             }
@@ -1321,6 +1330,34 @@ mod tests {
 
         // An existing file without the row still deletes it (B-000004).
         std::fs::write(root.join("docs/todo.md"), "# Tasks\n").unwrap();
+        sync_tasks_for_repo(&db, rid).unwrap();
+        assert!(db.list_tasks_by_repo(rid, "todo").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_utf16_todo_file_keeps_tasks_and_is_left_alone() {
+        let (db, _tmp, root, rid) = repo_with_task_history();
+        let path = root.join("docs/todo.md");
+        let utf16: Vec<u8> = std::iter::once(0xFEFF)
+            .chain(std::fs::read_to_string(&path).unwrap().encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        std::fs::write(&path, &utf16).unwrap();
+
+        assert!(sync_tasks_for_repo(&db, rid).is_err());
+        assert_task_history_kept(&db, rid);
+        assert_eq!(std::fs::read(&path).unwrap(), utf16);
+    }
+
+    #[test]
+    fn an_unreadable_line_keeps_only_the_task_it_names() {
+        let (db, _tmp, root, rid) = repo_with_task_history();
+        let path = root.join("docs/todo.md");
+        std::fs::write(&path, "- [ ] T-000001 | Task\n").unwrap();
+        sync_tasks_for_repo(&db, rid).unwrap();
+        assert_task_history_kept(&db, rid);
+
+        std::fs::write(&path, "- [ ] buy milk\n").unwrap();
         sync_tasks_for_repo(&db, rid).unwrap();
         assert!(db.list_tasks_by_repo(rid, "todo").unwrap().is_empty());
     }
