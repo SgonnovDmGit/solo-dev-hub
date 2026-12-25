@@ -407,10 +407,19 @@
 
   async function handleSetLocalPath() {
     if (!repo) return;
-    const selected = await open({ directory: true, title: $tStore('repo.selectFolder' as any) });
-    if (selected) {
-      await setRepoLocalPath(repo.id, selected as string);
+    // The dialog is async: the choice belongs to the card it was opened from.
+    const { id, local_path } = repo;
+    try {
+      const selected = await open({
+        directory: true,
+        title: $tStore('repo.selectFolder' as any),
+        defaultPath: local_path ?? undefined,
+      });
+      if (!selected) return;
+      await setRepoLocalPath(id, selected as string);
       await loadAllRepos();
+    } catch (err) {
+      addToast(String(err), 'error');
     }
   }
 

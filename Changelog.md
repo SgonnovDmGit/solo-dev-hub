@@ -8,6 +8,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 - A missing repository folder or an absent `docs/todo.md` no longer deletes open tasks and their history. A missing folder is not recreated, and a missing `docs/bug-reports.md` no longer archives confirmed bugs. A `docs/todo.md` that is not UTF-8 is left alone, and an unreadable line no longer deletes the task it names (T-000331).
 - `docs/bug-reports.md` with an unreadable row, such as an unescaped `|`, is left unchanged and the bug list shows what to fix. Previously the row was silently replaced from the database, losing the status and comment (T-000332).
 - Sync no longer reports an error when project links may not be published to a private repository. Nothing is published in that case, as before (T-000322).
+- The folder picker on a repository card opens in the folder already assigned to that repository (T-000320).
 
 ## [1.26.6] — 2026-12-25
 
