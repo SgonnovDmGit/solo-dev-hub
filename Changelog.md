@@ -12,6 +12,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 - Contributor mode works with Git 2.38 and newer, including the Git that ships with macOS. With an older Git, SDH names the version it needs, and ordinary repositories keep syncing (T-000327).
 - The Sync screen no longer shows requirements as new or pending while their repository is busy. A pair that could not be checked is marked "Not verified" (T-000333).
 - A manual sync names the repositories that were busy and repeats itself once they are free (T-000334).
+- Cloning, switching contributor mode off and requirement exchange between installations now use only the GitHub token saved in SDH (T-000324).
 
 ## [1.26.6] — 2026-12-25
 

@@ -736,16 +736,6 @@ fn fetch_structural_ref(
     let policy = redirect_parameters(url);
     let env = redirect_env(&policy);
     let mut args: Vec<String> = LOW_SPEED_ARGS.iter().map(|a| a.to_string()).collect();
-    if !cfg!(test) {
-        for fixed in [
-            "-c",
-            "protocol.allow=never",
-            "-c",
-            "protocol.https.allow=always",
-        ] {
-            args.push(fixed.to_string());
-        }
-    }
     for fixed in [
         "fetch".to_string(),
         "--no-tags".to_string(),

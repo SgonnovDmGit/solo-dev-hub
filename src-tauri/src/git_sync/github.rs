@@ -55,16 +55,18 @@ fn missing_token() -> NetError {
     }
 }
 
-/// Every network function of `git_sync` picks its transport here: the SDH
-/// account bound in `Authority`, or the local one of a caller without it.
-/// Tests get `Ok(false)`, whatever is bound.
+/// Every network function of `git_sync` picks its transport here. The app has
+/// one: the SDH account bound in `Authority`. A caller that forgot to bind it
+/// is refused instead of running under the system's Git login. Tests get
+/// `Ok(false)`, the local transport of their fixtures, whatever is bound.
 pub(super) fn authenticated(git: &GitBinary, operation: &str) -> Result<bool, NetError> {
+    let authority = bound(git);
     #[cfg(test)]
-    return seam::observe(operation, bound(git));
+    return seam::observe(operation, authority);
     #[cfg(not(test))]
     {
         let _ = operation;
-        Ok(git.1.is_some())
+        authority.map(|_| true)
     }
 }
 
@@ -770,6 +772,70 @@ mod tests {
             canonical_url("name_corp/repo").unwrap(),
             "https://github.com/name_corp/repo.git"
         );
+    }
+
+    #[test]
+    fn an_unbound_network_call_is_refused_before_any_process() {
+        let git = GitBinary::new("sdh-no-such-git".into());
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, target) = (tmp.path(), tmp.path().join("clone"));
+        let deadline = Instant::now() + LOCAL_TIMEOUT;
+        let url = canonical_url("Owner/repo").unwrap();
+        let refs = [("HEAD", "dev", None)];
+        let mut spawn =
+            |_: &mut Command| -> Result<Child, String> { panic!("must not reach the spawn") };
+        let (errors, calls) = seam::record(|| {
+            let net = |e: NetError| {
+                assert_eq!(
+                    e.kind,
+                    NetErrorKind::Other,
+                    "not a reason to change the token"
+                );
+                e.message
+            };
+            [
+                net(fetch(&git, root, "origin").unwrap_err()),
+                net(fetch_shared_heads(&git, root).unwrap_err()),
+                net(fetch_one_head_until(&git, root, "origin", "dev", deadline).unwrap_err()),
+                net(deepen_enrolled_heads(&git, root, &["dev"]).unwrap_err()),
+                fetch_structural_tip(&git, root, &url, "dev").unwrap_err(),
+                deepen_structural_tip(&git, root, &url, "dev").unwrap_err(),
+                net(push_branches(&git, root, "origin", &["dev"]).unwrap_err()),
+                net(push_refs(&git, root, "origin", &[("HEAD", "dev")]).unwrap_err()),
+                net(push_refs_checked(&git, root, "origin", &refs).unwrap_err()),
+                net(push_refs_checked_atomic(&git, root, "origin", &refs).unwrap_err()),
+                {
+                    let (sent, e) = push_refs_checked_at_spawn(&git, root, &url, &refs, &mut spawn)
+                        .unwrap_err();
+                    assert!(!sent);
+                    net(e)
+                },
+                net(clone_repo(&git, &url, root, &target).unwrap_err()),
+            ]
+        });
+        for e in &errors {
+            assert!(e.contains("network call without a GitHub binding"), "{e}");
+        }
+        assert_eq!(calls.len(), errors.len());
+        assert!(calls
+            .iter()
+            .all(|c| c.login.is_none() && c.binding.is_none()));
+        assert!(network_command(
+            &git,
+            &Authority {
+                conn: Arc::new(Mutex::new(Connection::open_in_memory().unwrap())),
+                account: Some(("owner".into(), String::new())),
+                binding: None,
+            },
+            root,
+            None,
+            None,
+            &url,
+            &[],
+            None,
+            deadline,
+        )
+        .is_err());
     }
 
     /// The two steps as the app runs them: an isolated `clone --no-checkout`,
