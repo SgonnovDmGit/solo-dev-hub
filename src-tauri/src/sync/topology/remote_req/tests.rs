@@ -125,7 +125,7 @@ impl Remote {
     }
 }
 
-fn add(db: &AppDb, project: i64, slug: &str, id: i64, checkout: Option<&Path>) -> i64 {
+pub(super) fn add(db: &AppDb, project: i64, slug: &str, id: i64, checkout: Option<&Path>) -> i64 {
     let repo = db
         .force_insert_github_repo(slug, None, None, None, None, Some(id))
         .unwrap();
@@ -1523,13 +1523,11 @@ fn enrolled_third_checkout(visibility: Visibility) {
         // A full Windows run can outlive the fixture's one-hour evidence
         // window. Answer an actual new probe as the UI would, never a consent
         // request, then require the same result as a pass with fresh evidence.
+        // One round must serve both active directions.
+        let expired = ": awaiting fresh GitHub evidence for the enrolled REQ writer repo";
         let helper_pass = || {
             let issues = sync_pass(&helper, h);
-            if !issues.is_empty()
-                && issues.iter().all(|e| {
-                    e == "awaiting fresh GitHub evidence for the enrolled REQ writer repo"
-                })
-            {
+            if !issues.is_empty() && issues.iter().all(|e| e.ends_with(expired)) {
                 submit_helper(&helper);
                 return sync_pass(&helper, h);
             }
@@ -1703,6 +1701,11 @@ fn enrolled_third_checkout(visibility: Visibility) {
         approve_draft(&ms, remote_project, reverse_name, MICROSERVICE);
         // Also exercise renewal on fast runners, without waiting for expiry.
         helper.remote_req.0.lock().unwrap().clear();
+        let issues = helper_pass();
+        assert!(
+            !issues.iter().any(|e| e.contains("awaiting fresh")),
+            "{issues:?}"
+        );
         pump();
         absent(
             a.bare.path(),

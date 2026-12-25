@@ -951,7 +951,14 @@ pub(super) fn participant_pass(
             let root = Path::new(repo.local_path.as_deref()?);
             let guard = shared::specs_policy_guard(repo.id);
             let _lock = guard.lock().unwrap();
-            let e = participant(db, git, repo, root, auth).err()?;
+            let mut lanes = BTreeSet::new();
+            let result = participant(db, git, repo, root, auth, &mut lanes);
+            // A failure before the lanes were read says nothing about them.
+            if result.is_ok() || !lanes.is_empty() {
+                let mut runtime = db.remote_req.0.lock().unwrap();
+                runtime.retain(|key, p| p.participant != Some(repo.id) || lanes.contains(key));
+            }
+            let e = result.err()?;
             Some(format!("{}: {e}", repo.github_name.as_deref()?))
         })
         .collect()
@@ -963,6 +970,7 @@ fn participant(
     repo: &Repository,
     root: &Path,
     auth: &Credentials,
+    lanes: &mut BTreeSet<String>,
 ) -> Result<(), String> {
     if !auth.ready() {
         return Ok(());
@@ -991,16 +999,30 @@ fn participant(
     if snap.is_owner() {
         return Err("owner is not a remote REQ participant".into());
     }
+    // Ask about every active lane before the first one can stop the pass: one
+    // round of evidence then serves them all. A broken descriptor stops only
+    // the lanes after it.
+    let mut scopes = Vec::new();
+    let mut broken = Ok(());
     for path in snap.paths(snap.owner_tip(), CONTROL)? {
-        let Some(scope) = read_scope(repo, &path, || {
+        match read_scope(repo, &path, || {
             snap.read_blob(snap.owner_tip(), &path, CONTROL_CAP)
-        })?
-        else {
-            continue;
-        };
-        if !scope.active {
-            continue;
+        }) {
+            Ok(Some(scope)) if scope.active => scopes.push(scope),
+            Ok(_) => {}
+            Err(e) => {
+                broken = Err(e);
+                break;
+            }
         }
+    }
+    {
+        let mut runtime = db.remote_req.0.lock().unwrap();
+        for scope in &scopes {
+            lanes.insert(participant_probe(&mut runtime, &snap.branch, repo, scope, auth)?.0);
+        }
+    }
+    for scope in scopes {
         let (key, ticket, account_id) = participant_ticket(db, &snap, repo, &scope, auth)?;
         if let Some(link) = scope.public_link() {
             registration::canonical(db, git, &link)?;
@@ -1040,10 +1062,10 @@ fn participant(
             &mut spawn,
             |next, path, bytes| fence(&mut || snap.adopt_draft(next, path, bytes)),
         )? {
-            break;
+            return Ok(());
         }
     }
-    Ok(())
+    broken
 }
 
 fn read_scope(
@@ -1097,6 +1119,23 @@ fn check_participant(conn: &Connection, repo: &Repository) -> Result<(), String>
         return Err("remote REQ participant checkout registration changed".into());
     }
     Ok(())
+}
+
+/// Whether the checkout a probe was issued for is still an enrolled
+/// participant of the same writer.
+pub(super) fn still_enrolled(
+    conn: &Connection,
+    repo_id: i64,
+    req: &EvidenceRequest,
+) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM repositories WHERE id=?1 AND project_id=?2
+          AND role='server' AND shared_role='contributor'
+          AND github_name=?3 COLLATE NOCASE)",
+        rusqlite::params![repo_id, req.project_id, req.destination],
+        |r| r.get(0),
+    )
+    .map_err(db_error)
 }
 
 const PUBLIC_PARTICIPANT: &str = "shared-public:";
@@ -1285,13 +1324,14 @@ pub(super) fn participant_statuses(
     Ok(routes)
 }
 
-fn participant_ticket(
-    db: &AppDb,
-    snap: &Snapshot<'_>,
+/// The current probe of one participant lane, issued on first use.
+fn participant_probe<'a>(
+    runtime: &'a mut BTreeMap<String, Probe>,
+    branch: &str,
     repo: &Repository,
     scope: &Scope,
     auth: &Credentials,
-) -> Result<(String, Ticket, i64), String> {
+) -> Result<(String, &'a Probe), String> {
     let slug = repo
         .github_name
         .as_ref()
@@ -1302,12 +1342,11 @@ fn participant_ticket(
     // Preserve the private same-writer proof. A public descriptor needs a
     // distinct exact ticket for its owner-published route and generation.
     let link = scope.public_link();
-    let mut key = format!("participant:{}:{}:{id}", repo.id, snap.branch);
+    let mut key = format!("participant:{}:{branch}:{id}", repo.id);
     if link.is_some() {
         let digest = Revision::of(&serde_json::to_vec(scope).map_err(|e| e.to_string())?);
         key.push_str(&format!(":{}", String::from(digest)));
     }
-    let mut runtime = db.remote_req.0.lock().unwrap();
     if runtime
         .get(&key)
         .is_some_and(|probe| probe.credentials != *auth || probe.issued.elapsed() >= FRESH)
@@ -1333,7 +1372,21 @@ fn participant_ticket(
         issued: Instant::now(),
         submitted: None,
         review: None,
+        participant: Some(repo.id),
     });
+    Ok((key, probe))
+}
+
+fn participant_ticket(
+    db: &AppDb,
+    snap: &Snapshot<'_>,
+    repo: &Repository,
+    scope: &Scope,
+    auth: &Credentials,
+) -> Result<(String, Ticket, i64), String> {
+    let mut runtime = db.remote_req.0.lock().unwrap();
+    let (key, probe) = participant_probe(&mut runtime, &snap.branch, repo, scope, auth)?;
+    let link = scope.public_link();
     let facts = probe
         .submitted
         .as_ref()
@@ -1355,8 +1408,10 @@ fn participant_ticket(
             .as_ref()
             .filter(|a| a.id > 0 && a.login.eq_ignore_ascii_case(&auth.login))
             .filter(|_| {
-                matches!(facts.repos.as_slice(), [fact] if fact.github_id == id
-            && fact.full_name.eq_ignore_ascii_case(slug) && fact.visibility == Visibility::Private)
+                matches!((facts.repos.as_slice(), probe.req.repos.as_slice()), ([fact], [asked])
+                    if Some(fact.github_id) == asked.github_id
+                        && fact.full_name.eq_ignore_ascii_case(&asked.full_name)
+                        && fact.visibility == Visibility::Private)
             })
         else {
             return Err(
@@ -1388,6 +1443,61 @@ mod tests {
         .unwrap();
         scope.binding.validate().unwrap();
         scope
+    }
+
+    #[test]
+    fn expired_participant_lanes_are_asked_about_again_until_the_enrollment_ends() {
+        let db = AppDb::new(std::path::PathBuf::from(":memory:")).unwrap();
+        on_login_change(&db, "helper").unwrap();
+        let auth = credentials(&db.conn.lock().unwrap()).unwrap();
+        let project = db.create_project("Shared", None, "standard").unwrap().id;
+        let id = super::super::tests::add(&db, project, "parentowner/parent-repo", 11, None);
+        db.set_shared_role(id, Some("contributor")).unwrap();
+        let repo = db.get_repository(id).unwrap();
+        let scopes = [false, true].map(|reverse| {
+            let mut scope = fixture_scope();
+            scope.sender = !reverse;
+            scope.public = Some(PublicMetadata {
+                format: 1,
+                anchor_id: 11,
+                reverse,
+            });
+            scope
+        });
+        {
+            let mut runtime = db.remote_req.0.lock().unwrap();
+            for scope in &scopes {
+                participant_probe(&mut runtime, "helper-dev", &repo, scope, &auth).unwrap();
+            }
+        }
+        let expire_all = || {
+            for probe in db.remote_req.0.lock().unwrap().values_mut() {
+                probe.issued = Instant::now().checked_sub(FRESH).unwrap();
+            }
+        };
+        let evidence: Evidence =
+            serde_json::from_value(serde_json::json!({ "account": null, "repos": [] })).unwrap();
+        let asked = super::super::requests(&db);
+        assert_eq!(asked.len(), 2, "one round asks about every lane");
+        for req in &asked {
+            assert!(submit(&db, req.request_id, &evidence));
+        }
+        assert!(super::super::requests(&db).is_empty());
+
+        expire_all();
+        let renewed = super::super::requests(&db);
+        assert_eq!(renewed.len(), 2);
+        for req in &renewed {
+            assert!(asked.iter().all(|old| old.request_id != req.request_id));
+            assert_eq!(req.repos.len(), asked[0].repos.len());
+        }
+        assert!(!submit(&db, asked[0].request_id, &evidence));
+        assert!(submit(&db, renewed[0].request_id, &evidence));
+
+        expire_all();
+        db.set_shared_role(id, None).unwrap();
+        assert!(super::super::requests(&db).is_empty());
+        assert!(db.remote_req.0.lock().unwrap().is_empty());
     }
 
     #[test]
