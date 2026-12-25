@@ -675,6 +675,59 @@ impl<'a> LaneStatus<'a> {
     }
 }
 
+/// Read the folders of one pair without its repository guards: the screen
+/// must not wait for a sync, nor report a busy checkout as undelivered.
+/// The first two lanes stand for the two sides. Refs that moved before the
+/// recheck get one fresh read; the flags say which sides are proven current.
+fn read_lanes<'a, const N: usize>(
+    db: &AppDb,
+    sources: &mut StatusCache,
+    read: impl Fn(&mut StatusCache) -> [LaneStatus<'a>; N],
+) -> ([LaneStatus<'a>; N], [bool; 2]) {
+    let check = |sources: &mut StatusCache| {
+        let lanes = read(sources);
+        #[cfg(test)]
+        status_probe::fire();
+        let current = [lanes[0].current(db), lanes[1].current(db)];
+        (lanes, current)
+    };
+    let (lanes, current) = check(sources);
+    let mut moved = false;
+    for (side, current) in lanes.iter().zip(current) {
+        if !current && side.source.published.is_some() {
+            sources.remove(&side.repo.id);
+            moved = true;
+        }
+    }
+    if moved {
+        check(sources)
+    } else {
+        (lanes, current)
+    }
+}
+
+/// Runs a test's step between the read of a pair and its recheck.
+#[cfg(test)]
+pub(crate) mod status_probe {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static PROBE: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn set(probe: Option<Box<dyn FnMut()>>) {
+        PROBE.with(|p| *p.borrow_mut() = probe);
+    }
+
+    pub(super) fn fire() {
+        PROBE.with(|p| {
+            if let Some(probe) = p.borrow_mut().as_mut() {
+                probe();
+            }
+        });
+    }
+}
+
 /// Project the exact same ordered delivery for the direct and reverse
 /// screens. Nothing from a sender's response replica proves a shared reply.
 fn requirement_rows(
@@ -683,17 +736,6 @@ fn requirement_rows(
     sender: &Repository,
     recipient: &Repository,
     reverse: bool,
-) -> Vec<RequirementInfo> {
-    read_rows(db, sources, sender, recipient, reverse, false)
-}
-
-fn read_rows(
-    db: &AppDb,
-    sources: &mut StatusCache,
-    sender: &Repository,
-    recipient: &Repository,
-    reverse: bool,
-    locked: bool,
 ) -> Vec<RequirementInfo> {
     let (Some(src), Some(dst)) = (
         sender.local_path.as_deref(),
@@ -705,18 +747,16 @@ fn read_rows(
         return Vec::new();
     }
     let (src, dst) = (Path::new(src), Path::new(dst));
-    let source = status_source(db, sources, sender);
-    let target = status_source(db, sources, recipient);
-    let mut a = LaneStatus::new(
-        sender,
-        &source,
-        sync::outbox_dir(src, &recipient.canonical_folder_name()),
-    );
-    let mut b = LaneStatus::new(
-        recipient,
-        &target,
-        sync::inbox_dir(dst, &sender.canonical_folder_name()),
-    );
+    let ([mut a, mut b], current) = read_lanes(db, sources, |sources| {
+        let source = status_source(db, sources, sender);
+        let target = status_source(db, sources, recipient);
+        let outbox = sync::outbox_dir(src, &recipient.canonical_folder_name());
+        let inbox = sync::inbox_dir(dst, &sender.canonical_folder_name());
+        [
+            LaneStatus::new(sender, &source, outbox),
+            LaneStatus::new(recipient, &target, inbox),
+        ]
+    });
     let shared = a.source.shared || b.source.shared;
     // Legacy residue is still live on ordinary pairs. It cannot establish
     // delivery or replace a winner of the published lane.
@@ -739,16 +779,7 @@ fn read_rows(
     }
     let mut names = a.folder.names();
     names.extend(b.folder.names());
-    let mut ids = [sender.id, recipient.id];
-    ids.sort_unstable();
-    let guards = ids.map(sync::shared::specs_policy_guard);
-    let locks = (!locked && shared).then(|| guards.each_ref().map(|g| g.try_lock().ok()));
-    let current = locks
-        .as_ref()
-        .is_none_or(|locks| locks.iter().all(Option::is_some))
-        && a.current(db);
-    let verified = current
-        && b.current(db)
+    let verified = current == [true; 2]
         && !a.folder.unknown
         && !b.folder.unknown
         && unique_lane(db, sender, recipient);
@@ -775,7 +806,7 @@ fn read_rows(
             a.reply_proven(db, &b, body, answer)
         };
         let has_impl = if shared {
-            current && a.authored_marker(db, body, marker)
+            current[0] && a.authored_marker(db, body, marker)
         } else {
             a.folder.files.contains_key(marker)
         };
@@ -798,7 +829,9 @@ fn read_rows(
                 "client_to_server"
             }
             .into(),
-            status: if responded {
+            status: if shared && !verified {
+                "unverified"
+            } else if responded {
                 "responded"
             } else if delivered {
                 "sent"
@@ -1060,7 +1093,10 @@ pub fn list_peer_channels(
 }
 
 /// Body factored out so it can be exercised without a live `State<AppDb>`.
-fn peer_channels_for(db: &AppDb, project_id: i64) -> Result<Vec<PeerChannelInfo>, String> {
+pub(crate) fn peer_channels_for(
+    db: &AppDb,
+    project_id: i64,
+) -> Result<Vec<PeerChannelInfo>, String> {
     let mut sources = StatusCache::new();
     let repos = db
         .list_repos_by_project(Some(project_id))
@@ -1096,15 +1132,20 @@ fn peer_channels_for(db: &AppDb, project_id: i64) -> Result<Vec<PeerChannelInfo>
                 let peer_base = std::path::Path::new(peer_local);
                 let my_name = me.canonical_folder_name();
 
-                let a = status_source(db, &mut sources, me);
-                let b = status_source(db, &mut sources, peer_repo);
-                let my_out = LaneStatus::new(me, &a, sync::outbox_dir(my_base, &peer_name));
-                let my_in = LaneStatus::new(me, &a, sync::inbox_dir(my_base, &peer_name));
-                let my_pact = LaneStatus::new(me, &a, sync::pact_dir(my_base, &peer_name));
-                let peer_out =
-                    LaneStatus::new(peer_repo, &b, sync::outbox_dir(peer_base, &my_name));
-                let peer_in = LaneStatus::new(peer_repo, &b, sync::inbox_dir(peer_base, &my_name));
-                let peer_pact = LaneStatus::new(peer_repo, &b, sync::pact_dir(peer_base, &my_name));
+                let (lanes, current) = read_lanes(db, &mut sources, |sources| {
+                    let a = status_source(db, sources, me);
+                    let b = status_source(db, sources, peer_repo);
+                    [
+                        LaneStatus::new(me, &a, sync::outbox_dir(my_base, &peer_name)),
+                        LaneStatus::new(peer_repo, &b, sync::outbox_dir(peer_base, &my_name)),
+                        LaneStatus::new(me, &a, sync::inbox_dir(my_base, &peer_name)),
+                        LaneStatus::new(peer_repo, &b, sync::inbox_dir(peer_base, &my_name)),
+                        LaneStatus::new(me, &a, sync::pact_dir(my_base, &peer_name)),
+                        LaneStatus::new(peer_repo, &b, sync::pact_dir(peer_base, &my_name)),
+                    ]
+                });
+                let known = lanes.iter().all(|lane| !lane.folder.unknown);
+                let [my_out, peer_out, my_in, peer_in, my_pact, peer_pact] = lanes;
 
                 info.outbox_count = my_out.folder.body_count();
                 info.inbox_count = my_in.folder.body_count();
@@ -1115,21 +1156,21 @@ fn peer_channels_for(db: &AppDb, project_id: i64) -> Result<Vec<PeerChannelInfo>
                 info.registry_present = sync::registry_present(my_base, &peer_name);
 
                 if my_base.is_dir() && peer_base.is_dir() {
-                    let mut ids = [me.id, peer_repo.id];
-                    ids.sort_unstable();
-                    let guards = ids.map(sync::shared::specs_policy_guard);
-                    let locks = (a.shared || b.shared)
-                        .then(|| guards.each_ref().map(|g| g.try_lock().ok()));
-                    let synced = locks
-                        .as_ref()
-                        .is_none_or(|locks| locks.iter().all(Option::is_some))
-                        && unique_lane(db, me, peer_repo)
-                        && my_out.current(db)
-                        && peer_out.current(db)
+                    let shared = my_out.source.shared || peer_out.source.shared;
+                    let lane = unique_lane(db, me, peer_repo);
+                    let synced = lane
+                        && current == [true; 2]
                         && my_pact.folder.matches(&peer_pact.folder)
                         && my_out.delivered(db, &peer_in)
                         && peer_out.delivered(db, &my_in);
-                    info.status = if synced { "synced" } else { "pending" }.to_string();
+                    info.status = if shared && !(lane && current == [true; 2] && known) {
+                        "unverified"
+                    } else if synced {
+                        "synced"
+                    } else {
+                        "pending"
+                    }
+                    .to_string();
                 }
             }
             out.push(info);
@@ -1326,13 +1367,12 @@ fn confirm_row(
         }
     }
     sync::local_req_closure::confirm_checked(db, &source_repo, &target_repo, filename, || {
-        let rows = read_rows(
+        let rows = requirement_rows(
             db,
             &mut StatusCache::new(),
             &source_repo,
             &target_repo,
             false,
-            true,
         );
         if !rows.iter().any(|row| {
             row.filename == filename && row.expected_revision.as_deref() == Some(expected_revision)
@@ -1436,7 +1476,7 @@ mod tests {
         fs::create_dir_all(tmp.path().join("a/.sdh")).unwrap();
         fs::write(tmp.path().join("a/.sdh/project.json"), "{}").unwrap();
         let row = &rows()[0];
-        assert_eq!(row.status, "new");
+        assert_eq!(row.status, "unverified");
         assert!(!row.has_impl);
         assert!(row.expected_revision.is_none());
     }
@@ -1481,6 +1521,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read().status, "pending");
+        fs::create_dir_all(pair[1].2.join(".sdh")).unwrap();
+        fs::write(pair[1].2.join(".sdh/project.json"), "{}").unwrap();
+        assert_eq!(read().status, "unverified");
     }
 
     #[test]

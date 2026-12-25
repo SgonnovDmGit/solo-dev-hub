@@ -395,6 +395,8 @@ pub struct SyncEvent {
 pub struct RequirementInfo {
     pub filename: String,
     pub direction: String,
+    /// "new" | "sent" | "responded" | "unverified" (a shared side whose
+    /// published copies could not be proven; says nothing about delivery).
     pub status: String,
     pub source_repo: String,
     pub target_repo: String,
@@ -465,7 +467,8 @@ pub struct PeerChannelInfo {
     pub outbox_count: usize,
     pub inbox_count: usize,
     pub pact_count: usize,
-    /// "synced" | "pending" | "unresolved" (a side is missing from this disk).
+    /// "synced" | "pending" | "unresolved" (a side is missing from this disk) |
+    /// "unverified" (published copies of a shared side could not be proven).
     pub status: String,
     /// Whether this side's `registry.md` exists. The app never creates it — the
     /// agent does, on the first exchange — so its absence is worth surfacing.

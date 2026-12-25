@@ -155,6 +155,7 @@
     if (status === 'new') return $tStore('sync.statusNew');
     if (status === 'sent') return $tStore('sync.statusSent');
     if (status === 'responded') return $tStore('sync.statusResponded');
+    if (status === 'unverified') return $tStore('sync.statusUnverified');
     return status;
   }
 
@@ -187,16 +188,17 @@
     return status === 'synced' ? 'badge-responded' : 'badge-new';
   }
 
-  // T-000193: peer-channel badge — same three-state vocabulary as the codex rows.
+  // T-000193: peer-channel badge.
   function peerStatusLabel(status: string): string {
     if (status === 'synced') return $tStore('sync.peerSynced');
     if (status === 'unresolved') return $tStore('sync.peerUnresolved');
+    if (status === 'unverified') return $tStore('sync.statusUnverified');
     return $tStore('sync.peerPending');
   }
 
   function peerStatusClass(status: string): string {
     if (status === 'synced') return 'badge-responded';
-    if (status === 'unresolved') return '';
+    if (status === 'unresolved' || status === 'unverified') return '';
     return 'badge-new';
   }
 </script>

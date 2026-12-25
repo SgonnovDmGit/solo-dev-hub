@@ -122,6 +122,8 @@ export interface InitDocsOutcome {
 export interface RequirementInfo {
   filename: string;
   direction: string;
+  /** "new" | "sent" | "responded" | "unverified" (the published copies of a shared
+   *  side could not be proven, so the row claims nothing about delivery). */
   status: string;
   source_repo: string;
   target_repo: string;
@@ -199,7 +201,7 @@ export interface PeerChannelInfo {
   outbox_count: number;
   inbox_count: number;
   pact_count: number;
-  status: 'synced' | 'pending' | 'unresolved';
+  status: 'synced' | 'pending' | 'unresolved' | 'unverified';
   registry_present: boolean;
 }
 
