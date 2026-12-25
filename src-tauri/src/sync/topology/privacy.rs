@@ -268,19 +268,6 @@ impl Privacy {
     }
 }
 
-impl PublicationStatus {
-    pub fn message(self) -> &'static str {
-        match self {
-            Self::Checking => "waiting for GitHub topology audience verification",
-            Self::Unknown => "GitHub topology audiences could not be verified",
-            Self::WiderAudience => "topology would disclose metadata to a wider GitHub audience",
-            Self::ApprovalRequired => {
-                "the shared owner has not approved topology metadata for the private GitHub anchor"
-            }
-        }
-    }
-}
-
 fn verify(scope: &Scope, evidence: &Evidence) -> Result<Option<Consent>, PublicationStatus> {
     use PublicationStatus::{Unknown, WiderAudience};
     let who = evidence.account.as_ref().ok_or(Unknown)?;
@@ -328,6 +315,15 @@ fn verify(scope: &Scope, evidence: &Evidence) -> Result<Option<Consent>, Publica
         return Ok(None);
     }
     if destination.visibility == Visibility::Public {
+        return Err(WiderAudience);
+    }
+    // Every fact is known here: a private sibling is not a permitted audience.
+    if destination.visibility == Visibility::Private
+        && scope.destination != scope.identity.pointer.anchor
+        && other_non_public
+            .iter()
+            .all(|(_, fact)| fact.visibility == Visibility::Private)
+    {
         return Err(WiderAudience);
     }
     // No ACL equivalence is inferred. Consent addresses only readers of the
@@ -450,7 +446,7 @@ mod tests {
         sibling.destination = "owner/web".into();
         assert!(matches!(
             verify(&sibling, &facts(Private, Private)),
-            Err(Unknown)
+            Err(WiderAudience)
         ));
         assert!(matches!(
             verify(&sibling, &facts(Private, Public)),
