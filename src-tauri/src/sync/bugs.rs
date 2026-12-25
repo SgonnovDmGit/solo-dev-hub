@@ -22,6 +22,10 @@ use std::path::Path;
 /// path setting.
 const BUG_REPORTS_REL: &str = "docs/bug-reports.md";
 
+/// The file holds rows the parser cannot read. Rewriting it from the DB would
+/// discard them, so it is left alone; the UI tells the user what to fix.
+pub(crate) const INVALID_ROWS: &str = "bug_invalid_rows";
+
 /// Parse numeric part of a `B-NNN` display id. Lenient on length — accepts
 /// legacy 3-digit (`B-042` → 42), new 6-digit (`B-000042` → 42), or any `\d+`.
 /// Returns None if the prefix is absent or the tail isn't integer.
@@ -106,6 +110,8 @@ pub fn regenerate_bugs_md(db: &AppDb, repo_id: i64) -> Result<(), String> {
     let Some(ref local_path) = repo.local_path else {
         return Ok(());
     };
+    // Never recreate a moved repo as a folder holding only this file.
+    super::ensure_root_exists(Path::new(local_path))?;
     let path = bug_reports_path(local_path);
     let bugs = db.list_bugs_for_md(repo_id).map_err(|e| e.to_string())?;
     let file_notes: Vec<FileBugNote> = bugs.iter().map(bug_to_file_note).collect();
@@ -161,6 +167,9 @@ pub fn migrate_bugs_for_repo(db: &AppDb, repo_id: i64) -> Result<MigrationReport
     if let Some(snapshot) = super::shared::chronology_for_mirror(db, &repo, &[BUG_REPORTS_REL])? {
         return snapshot.migrate_bugs(db, repo_id);
     }
+    // An absent folder must not count as an empty import: rows found later
+    // would then be dropped as unknown.
+    super::ensure_root_exists(Path::new(local_path))?;
     // 3. Parse MD (absent file = empty import, still set marker).
     let path = bug_reports_path(local_path);
     let content = path
@@ -219,7 +228,7 @@ pub(super) fn migrate_bugs_from_contents(
         for warning in &warnings {
             eprintln!("[migrate_bugs repo={repo_id}] parse warning: {warning}");
         }
-        return Err("bug_invalid_rows".into());
+        return Err(INVALID_ROWS.into());
     }
 
     // 4. Pre-check: extract numeric_ids, detect duplicates.
@@ -326,6 +335,7 @@ fn reconcile_bugs_in_checkout(
     local_path: &str,
     chronology_active: bool,
 ) -> Result<(), String> {
+    super::ensure_root_exists(Path::new(local_path))?;
     // Read MD (missing file = empty rows, all active DB bugs "restored").
     let path = bug_reports_path(local_path);
     let file_exists = path.exists();
@@ -335,6 +345,9 @@ fn reconcile_bugs_in_checkout(
         let (notes, warnings) = export::parse_bug_reports(&content);
         for w in &warnings {
             eprintln!("[reconcile_bugs repo={}] parse warn: {}", repo_id, w);
+        }
+        if !warnings.is_empty() {
+            return Err(INVALID_ROWS.into());
         }
         notes
     } else {
@@ -461,7 +474,10 @@ fn reconcile_bugs_in_checkout(
             });
         if fleet_deleted {
             db.delete_bug(db_bug.id).map_err(|e| e.to_string())?;
-        } else if db_bug.status == "confirmed" && db_bug.archived_from_md_at.is_none() {
+        } else if file_exists
+            && db_bug.status == "confirmed"
+            && db_bug.archived_from_md_at.is_none()
+        {
             db.mark_bug_archived_from_md(db_bug.id)
                 .map_err(|e| e.to_string())?;
         } else if db_bug.status != "confirmed" {
@@ -1447,6 +1463,108 @@ mod tests {
         // File restored from DB state.
         let md = read_bug_reports_md(tmp.path());
         assert!(md.contains("B-000001"));
+    }
+
+    /// T-000332: a row the parser cannot read must stay in the file.
+    #[test]
+    fn an_unreadable_row_is_reported_and_the_file_is_left_alone() {
+        let (db, tmp, rid) = setup_repo_with_dir();
+        write_bug_reports_md(
+            tmp.path(),
+            &["- B-001 | 2026-03-01 | bug | minor | other | created | 0 |"],
+        );
+        migrate_bugs_for_repo(&db, rid).unwrap();
+        write_bug_reports_md(
+            tmp.path(),
+            &["- B-000001 | 2026-03-01 | bug | minor | other | testing | 0 | fixed a|b parsing"],
+        );
+        let edited = read_bug_reports_md(tmp.path());
+
+        assert_eq!(
+            reconcile_bugs_for_repo(&db, rid).unwrap_err(),
+            "bug_invalid_rows"
+        );
+        assert_eq!(read_bug_reports_md(tmp.path()), edited);
+        assert_eq!(
+            db.list_bugs_by_repo(rid, true).unwrap()[0].status,
+            "created"
+        );
+
+        // Escaping the pipe is enough to get the edit through.
+        write_bug_reports_md(
+            tmp.path(),
+            &["- B-000001 | 2026-03-01 | bug | minor | other | testing | 0 | fixed a\\|b parsing"],
+        );
+        reconcile_bugs_for_repo(&db, rid).unwrap();
+        let bug = &db.list_bugs_by_repo(rid, true).unwrap()[0];
+        assert_eq!(bug.status, "testing");
+        assert_eq!(bug.comment.as_deref(), Some("fixed a|b parsing"));
+    }
+
+    #[test]
+    fn a_utf16_file_is_reported_and_left_alone() {
+        let (db, tmp, rid) = setup_repo_with_dir();
+        write_bug_reports_md(
+            tmp.path(),
+            &["- B-001 | 2026-03-01 | bug | minor | other | created | 0 |"],
+        );
+        migrate_bugs_for_repo(&db, rid).unwrap();
+        let utf16: Vec<u8> = std::iter::once(0xFEFF)
+            .chain(read_bug_reports_md(tmp.path()).encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let path = tmp.path().join(BUG_REPORTS_REL);
+        fs::write(&path, &utf16).unwrap();
+
+        assert_eq!(
+            reconcile_bugs_for_repo(&db, rid).unwrap_err(),
+            "bug_invalid_rows"
+        );
+        assert_eq!(fs::read(&path).unwrap(), utf16);
+    }
+
+    /// T-000331: no folder is no evidence, and it must not be recreated.
+    #[test]
+    fn a_missing_repo_folder_is_not_recreated_or_marked_imported() {
+        let (db, tmp, rid) = setup_repo_with_dir();
+        let gone = tmp.path().join("gone");
+        db.set_repo_local_path(rid, Some(gone.to_str().unwrap()))
+            .unwrap();
+
+        assert!(migrate_bugs_for_repo(&db, rid).is_err());
+        assert!(db.get_bugs_migrated_at(rid).unwrap().is_none());
+
+        db.set_bugs_migrated_at(rid, "2026-03-01T00:00:00Z")
+            .unwrap();
+        assert!(reconcile_bugs_for_repo(&db, rid).is_err());
+        assert!(regenerate_bugs_md(&db, rid).is_err());
+        assert!(!gone.exists());
+    }
+
+    #[test]
+    fn a_missing_file_does_not_acknowledge_a_confirmed_bug() {
+        let (db, tmp, rid) = setup_repo_with_dir();
+        db.set_bugs_migrated_at(rid, "2026-03-01T00:00:00Z")
+            .unwrap();
+        db.insert_bug(
+            rid,
+            1,
+            "2026-03-01T00:00:00Z",
+            "bug",
+            "minor",
+            "other",
+            "confirmed",
+            1,
+            None,
+            Some("2026-03-02T00:00:00Z"),
+        )
+        .unwrap();
+
+        reconcile_bugs_for_repo(&db, rid).unwrap();
+
+        let bug = &db.list_bugs_by_repo(rid, true).unwrap()[0];
+        assert!(bug.archived_from_md_at.is_none());
+        assert!(read_bug_reports_md(tmp.path()).contains("B-000001"));
     }
 
     #[test]

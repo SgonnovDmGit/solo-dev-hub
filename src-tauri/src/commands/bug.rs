@@ -124,11 +124,11 @@ fn reconcile_before_bug_action(db: &AppDb, repo_id: i64) -> Result<(), String> {
     {
         return sync::migrate_bugs_for_repo(db, repo_id).map(|_| ());
     }
-    let result = sync::reconcile_bugs_for_snapshot(db, &repo, snapshot.as_ref());
-    if snapshot.is_some() {
-        result
-    } else {
-        Ok(())
+    match sync::reconcile_bugs_for_snapshot(db, &repo, snapshot.as_ref()) {
+        // The action ends with a rewrite of the file; it must not run over
+        // rows that were never read.
+        Err(e) if snapshot.is_some() || e == sync::bugs::INVALID_ROWS => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -452,4 +452,39 @@ pub fn reopen_bug(db: State<AppDb>, repo_id: i64, display_id: String) -> Result<
         .ok_or_else(|| "bug vanished after update".to_string())?;
     let _ = sync::regenerate_bugs_md(&db, repo_id);
     Ok(refreshed.to_view())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// T-000332: every bug button ends with a rewrite of the file, so it must
+    /// stop while the file holds a row nobody has read.
+    #[test]
+    fn a_bug_action_stops_on_an_unreadable_row_but_not_on_a_missing_folder() {
+        let db = AppDb::new(std::path::PathBuf::from(":memory:")).unwrap();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let docs = tmp.path().join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(
+            docs.join("bug-reports.md"),
+            "- B-000001 | 2026-03-01 | bug | minor | other | testing | 0 | a|b\n",
+        )
+        .unwrap();
+        let repo = db
+            .insert_local_repository(tmp.path().to_str().unwrap(), "r", None, None)
+            .unwrap();
+        db.set_bugs_migrated_at(repo.id, "2026-03-01T00:00:00Z")
+            .unwrap();
+        assert_eq!(
+            reconcile_before_bug_action(&db, repo.id).unwrap_err(),
+            sync::bugs::INVALID_ROWS
+        );
+
+        let gone = tmp.path().join("gone");
+        db.set_repo_local_path(repo.id, Some(gone.to_str().unwrap()))
+            .unwrap();
+        reconcile_before_bug_action(&db, repo.id).unwrap();
+        assert!(!gone.exists());
+    }
 }

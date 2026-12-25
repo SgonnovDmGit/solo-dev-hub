@@ -4,6 +4,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 
 ## [Unreleased]
 
+### Fixed
+- A missing repository folder or an absent `docs/todo.md` no longer deletes open tasks and their history. A missing folder is not recreated, and a missing `docs/bug-reports.md` no longer archives confirmed bugs (T-000331).
+- `docs/bug-reports.md` with an unreadable row, such as an unescaped `|`, is left unchanged and the bug list shows what to fix. Previously the row was silently replaced from the database, losing the status and comment (T-000332).
+
 ## [1.26.6] — 2026-12-25
 
 ### Fixed
