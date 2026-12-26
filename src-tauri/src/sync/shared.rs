@@ -8233,6 +8233,53 @@ fn settle_recipient(
     result.map(|_| ())
 }
 
+/// Unpublished deliveries on a branch nobody has checked out are copies of this
+/// install's own files. When they cannot join the published branch, nobody can
+/// resolve them by hand either: start again from the published tip, and phase B
+/// delivers whatever is still missing (T-000348). Rule proposals and decisions
+/// exist only in their commits, so a branch carrying those stays.
+fn retire_transport(
+    git: &GitBinary,
+    pass: &RepoPass,
+    branch: &str,
+    local: &str,
+    remote: &str,
+    base: Option<&str>,
+) -> Result<bool, String> {
+    let root = &pass.root;
+    let Some(base) = base.filter(|_| pass.fetched) else {
+        return Ok(false);
+    };
+    if git_sync::transport::checkout(git, root, branch)?.is_some()
+        || !commits_are_ours(
+            git,
+            root,
+            local,
+            Some(remote),
+            true,
+            pass.role == Some(Role::Main),
+        )?
+    {
+        return Ok(false);
+    }
+    let rules = [
+        rp::RULE_PROPOSALS_REL_DIR.to_owned(),
+        rp::RULE_DECISIONS_REL_DIR.to_owned(),
+    ];
+    let carried = git_bytes(
+        git,
+        root,
+        &["diff", "--no-renames", "--name-only", "-z", base, local],
+        &rules,
+    )?;
+    if !carried.is_empty()
+        || git_sync::rev_parse(git, root, &remote_ref(branch))?.as_deref() != Some(remote)
+    {
+        return Ok(false);
+    }
+    git_sync::transport::advance(git, root, branch, Some(local), remote)
+}
+
 fn settle_recipient_inner(
     git: &GitBinary,
     pass: &mut RepoPass,
@@ -8252,6 +8299,14 @@ fn settle_recipient_inner(
         };
         if base.as_deref() != Some(remote) {
             if let Some(local) = local.as_deref() {
+                // A new chronology epoch refuses inputs of the old one.
+                if base.as_deref() != Some(local)
+                    && recovered_marker(git, root, remote)?.is_some()
+                    && protocol_blob(git, root, local)? != protocol_blob(git, root, remote)?
+                    && retire_transport(git, pass, branch, local, remote, base.as_deref())?
+                {
+                    return Ok(());
+                }
                 let shortcuts = shortcuts::plan(git, root, local, remote, base.as_deref(), paths)?;
                 if !shortcuts.stale.is_empty() {
                     pass.stale_refused.insert(branch.to_ascii_lowercase());
@@ -8291,6 +8346,10 @@ fn settle_recipient_inner(
                     )? {
                         git_sync::transport::Candidate::Merged(sha) => sha,
                         git_sync::transport::Candidate::Conflict { files, worktree } => {
+                            if retire_transport(git, pass, branch, local, remote, base.as_deref())?
+                            {
+                                return Ok(());
+                            }
                             pass.blocked.insert(branch.to_ascii_lowercase());
                             pass.note_conflict(branch, &files, false, worktree.as_deref());
                             return Ok(());
@@ -15660,6 +15719,82 @@ mod tests {
             .status
             .success());
         assert_eq!(g(&wt, &["rev-parse", "HEAD"]), private);
+    }
+
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
+    #[test]
+    fn an_unpublished_delivery_that_conflicts_restarts_from_the_published_branch() {
+        let fx = two_installs();
+        let root = &fx.main_dir;
+        let branch = "Helper/dev";
+        let path = "docs/server-api/api.md";
+        let spec = vec!["docs/server-api".to_owned()];
+        let git = gb();
+        g(root, &["branch", branch]);
+        write(root, path, "owner copy\n");
+        let deliver = || {
+            assert!(matches!(
+                plumb_into_branch(&git, root, branch, &spec, "owner", &[], &None, &mut vec![])
+                    .unwrap(),
+                BranchCommit::Committed { .. }
+            ));
+            g(root, &["rev-parse", branch])
+        };
+        let parked = deliver();
+        write(&fx.helper_dir, path, "published copy\n");
+        g(&fx.helper_dir, &["add", path]);
+        g(&fx.helper_dir, &["commit", "-qm", "newer API"]);
+        g(
+            &fx.helper_dir,
+            &["push", "-q", "origin", "HEAD:refs/heads/Helper/dev"],
+        );
+        g(root, &["fetch", "-q", "origin"]);
+        let remote = fx.remote_rev(branch).unwrap();
+        let repo = fx.main_db.get_repository(fx.main_repo).unwrap();
+        let settle = || {
+            let mut pass = new_pass(&repo, root, "Owner");
+            pass.driver_ready = true;
+            pass.fetched = true;
+            settle_recipient(&git, &mut pass, branch, Some(&remote), &spec).unwrap();
+            (pass.blocked.is_empty(), g(root, &["rev-parse", branch]))
+        };
+
+        // Somebody has the branch open: the conflict is theirs to resolve.
+        let wt = fx._tmp.path().join("open");
+        let w = wt.to_str().unwrap();
+        g(root, &["worktree", "add", "-q", w, branch]);
+        assert_eq!(settle(), (false, parked.clone()));
+        g(root, &["worktree", "remove", w]);
+
+        // A rule proposal lives nowhere but in its commit.
+        let rules = vec![rp::RULE_PROPOSALS_REL_DIR.to_owned()];
+        let proposal = format!("{}/debugging.helper.json", rp::RULE_PROPOSALS_REL_DIR);
+        write(root, &proposal, "{}\n");
+        let message = commit_message("Owner");
+        let with_rule = git_sync::commit_files_onto_rev(
+            &git,
+            root,
+            &parked,
+            &[FileChange {
+                rel_path: proposal.clone().into(),
+                content: Some(FileContent::Bytes(b"{}\n".to_vec())),
+            }],
+            &format!("{}\n\n{}", message.0, message.1),
+            SDH_COMMIT_NAME,
+            SDH_COMMIT_EMAIL,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            !git_bytes(&git, root, &["ls-tree", "-r", &with_rule], &rules)
+                .unwrap()
+                .is_empty()
+        );
+        g(root, &["update-ref", &local_ref(branch), &with_rule]);
+        assert_eq!(settle(), (false, with_rule));
+
+        g(root, &["update-ref", &local_ref(branch), &parked]);
+        assert_eq!(settle(), (true, remote.clone()));
     }
 
     fn org_db(login: &str) -> (AppDb, Repository) {
