@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { singleLoad, type SingleLoad } from '$lib/utils/single-load';
   import { tStore } from '$lib/i18n';
   import { addToast } from '$lib/stores/ui';
   import {
@@ -25,17 +26,17 @@
   let busy = $state(false);
   let error = $state('');
   let sequence = 0;
-  let listSequence = 0;
 
-  async function load(id: number) {
-    const current = ++listSequence;
+  let loader: SingleLoad | null = null;
+  const loaderFor = (id: number) => singleLoad(async () => {
     try {
       const result = await listRemoteReq(id);
-      if (id === projectId && current === listSequence) routes = result.filter(route => !route.participant);
+      if (id === projectId) routes = result.filter(route => !route.participant);
     } catch (e) {
-      if (id === projectId && current === listSequence) error = String(e);
+      if (id === projectId) error = String(e);
     }
-  }
+  });
+  const load = async () => loader?.load();
 
   $effect(() => {
     const id = projectId;
@@ -48,8 +49,9 @@
     error = '';
     busy = false;
     routes = [];
-    void load(id);
-    const timer = setInterval(() => void load(id), 5000);
+    const current = loader = loaderFor(id);
+    void current.load();
+    const timer = setInterval(() => void current.poll(), 5000);
     return () => clearInterval(timer);
   });
 
@@ -90,7 +92,7 @@
       issued = link ?? '';
       review = null;
       await runProjectSync(id);
-      if (attempt === sequence) await load(id);
+      if (attempt === sequence) await load();
     } catch (e) {
       if (attempt === sequence) error = sharedErrorText(e);
     } finally {
@@ -106,7 +108,7 @@
       if (route) await revokeRemoteReq(id, route.id);
       await refreshTopologyEvidence();
       await runProjectSync(id);
-      await load(id);
+      await load();
     } catch (e) {
       if (id === projectId) error = String(e);
     } finally {
