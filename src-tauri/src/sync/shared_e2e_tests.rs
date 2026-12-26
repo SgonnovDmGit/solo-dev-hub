@@ -37,7 +37,7 @@ use super::shared::test_support::*;
 use super::shared::*;
 use super::shared_structure as ss;
 use crate::db::AppDb;
-use crate::models::{ActivityEvent, SyncResult, TimelineFilter};
+use crate::models::{ActivityEvent, SyncIssueCode as Code, SyncResult, TimelineFilter};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
@@ -98,6 +98,74 @@ fn focused_phase_does_not_wait_for_unrelated_owner_maintenance() {
     drop(busy);
     worker.join().unwrap();
     completed.expect("unrelated checkout is still locked when the selected project finishes");
+}
+
+/// T-000327: below Git 2.38 shared repos are left alone with one notice per
+/// sync, and nothing changes for the ordinary ones.
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn an_old_git_skips_shared_repos_once_and_keeps_ordinary_ones_syncing() {
+    let fx = two_installs();
+    let db = &fx.main_db;
+    let home = TempDir::new().unwrap();
+    let plain = db.create_project("Plain", None, "standard").unwrap().id;
+    let api = "docs/server-api/api.md";
+    let repo = |name: &str, project: Option<i64>| {
+        let dir = TempDir::new().unwrap();
+        g(dir.path(), &["init", "-q"]);
+        g(dir.path(), &["symbolic-ref", "HEAD", "refs/heads/dev"]);
+        configure(dir.path());
+        g(dir.path(), &["commit", "-q", "--allow-empty", "-m", "init"]);
+        write(dir.path(), api, "# api\n");
+        let id = db
+            .upsert_repository(name, None, None, None, None, None)
+            .map(|r| db.bump_repo_id(r.id))
+            .unwrap();
+        db.set_repo_local_path(id, dir.path().to_str()).unwrap();
+        db.assign_repository(id, project, project.map(|_| "tool"))
+            .unwrap();
+        db.set_autocommit_branch(id, Some("dev")).unwrap();
+        (id, dir)
+    };
+    enable_shared_mode(db, &gb(), fx.main_repo, false).unwrap();
+    write(&fx.main_dir, api, "# api\n");
+    let (contributed, contributed_dir) = repo("Elsewhere/contributed", Some(fx.project_id));
+    db.set_shared_role(contributed, Some("contributor"))
+        .unwrap();
+    let (refused, refused_dir) = repo("Elsewhere/refused", Some(fx.project_id));
+    db.set_shared_status(refused, Some("shared_untrusted"))
+        .unwrap();
+    let (_, ordinary_dir) = repo("Owner/ordinary", Some(fx.project_id));
+    let (_, clone_dir) = repo("Elsewhere/clone", Some(fx.project_id));
+    let (_, plain_dir) = repo("Owner/plain", Some(plain));
+    let committed = |dir: &Path| !g(dir, &["ls-files", "--", api]).is_empty();
+
+    let _old = crate::git_ops::fixture_git_version("2.34.1");
+    let sync = |project| run_project_sync_in(db, project, Some(home.path().into())).unwrap();
+    let notices = |r: &SyncResult| {
+        r.errors
+            .iter()
+            .filter(|i| i.code == Code::GitTooOld)
+            .map(|i| i.detail.clone().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let head = g(&fx.main_dir, &["rev-parse", "HEAD"]);
+    let first = sync(fx.project_id);
+    assert_eq!(notices(&first), ["2.34.1"], "{:?}", first.errors);
+    assert_eq!(g(&fx.main_dir, &["rev-parse", "HEAD"]), head);
+    assert_eq!(fx.remote_rev("dev"), Some(head));
+    for dir in [&fx.main_dir, contributed_dir.path(), refused_dir.path()] {
+        assert!(!committed(dir), "{}", dir.display());
+    }
+    for dir in [&ordinary_dir, &clone_dir, &plain_dir] {
+        assert!(committed(dir.path()), "{:?}", first.committed);
+    }
+    let unrelated = sync(plain);
+    assert!(notices(&unrelated).is_empty(), "{:?}", unrelated.errors);
+
+    // Leaving shared mode does not need the newer Git.
+    disable_shared_mode(db, &gb(), fx.main_repo).unwrap();
+    assert!(!is_shared_repo(db, fx.main_repo));
 }
 
 #[test]
@@ -895,8 +963,12 @@ fn external_peer_retries_only_its_own_unpublished_replica() {
     write(&fx.main_dir, unrelated, "not a message\n");
     let guard = specs_policy_guard(fx.main_repo);
     let busy = guard.lock().unwrap();
-    sync();
+    let skipped = sync().busy;
     drop(busy);
+    assert_eq!(
+        skipped.iter().map(|b| b.id).collect::<Vec<_>>(),
+        [fx.main_repo]
+    );
     assert!(!fx.main_dir.join(target).exists());
     let deny = fx.origin.join("hooks/pre-receive");
     fs::write(&deny, "#!/bin/sh\nexit 1\n").unwrap();
@@ -1755,17 +1827,8 @@ fn compact_chronology_waits_for_authoritative_writer_and_retries_atomic_ref_reje
             pins[&format!("refs/heads/{branch}")]
         );
         assert_eq!(
-            g(
-                a,
-                &[
-                    "check-attr",
-                    &format!("--source={tip}"),
-                    "merge",
-                    "--",
-                    &new
-                ]
-            ),
-            format!("{new}: merge: sdhclocks")
+            crate::git_sync::merge_attributes_at(&git, a, &tip, &[&new]).unwrap(),
+            format!("{new}\0merge\0sdhclocks\0").as_bytes()
         );
     }
     let published = w.origin_refs();
@@ -3496,13 +3559,10 @@ fn check_parked_todo_transport(dirty_private: bool) {
     let first = w.sync_owner();
     for (branch, parent) in published {
         assert_eq!(fx.remote_rev(&format!("{branch}^")).as_ref(), Some(parent));
-        let revision = format!("--source=refs/remotes/origin/{branch}");
+        let revision = format!("refs/remotes/origin/{branch}");
         assert_eq!(
-            g(
-                owner,
-                &["check-attr", &revision, "merge", "--", REL, &clock]
-            ),
-            format!("{REL}: merge: sdh\n{clock}: merge: sdhclocks"),
+            crate::git_sync::merge_attributes_at(&gb(), owner, &revision, &[REL, &clock]).unwrap(),
+            format!("{REL}\0merge\0sdh\0{clock}\0merge\0sdhclocks\0").as_bytes(),
         );
         let text = fx.remote_file(branch, REL).unwrap();
         assert!(

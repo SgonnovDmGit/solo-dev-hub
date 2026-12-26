@@ -76,7 +76,7 @@ fn maintain_checkout(app: &AppHandle, attempt: sync::shared::ChronologyAttempt) 
         ))
     };
     let before = enrollment();
-    if let Some(git) = crate::git_ops::cached_git() {
+    if let Ok(git) = crate::git_ops::shared_git() {
         if sync::shared::run_chronology_observed(&db, &git, attempt, &|repo_id| {
             let _ = app.emit("shared-owner-fetched", repo_id);
         }) {

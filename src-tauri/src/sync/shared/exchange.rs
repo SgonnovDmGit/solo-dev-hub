@@ -58,6 +58,8 @@ pub(in crate::sync) struct Exchange {
     applied: BTreeSet<(i64, i64)>,
     explicit: bool,
     writes: BTreeMap<i64, Writes>,
+    /// Endpoints another operation held when a step needed them.
+    pub(in crate::sync) busy: BTreeSet<i64>,
 }
 
 fn shared(db: &AppDb, repo: &Repository) -> bool {
@@ -114,6 +116,7 @@ impl Exchange {
             let extra = pass.is_none();
             let guard = specs_policy_guard(id);
             let Ok(_hold) = guard.try_lock() else {
+                self.busy.insert(id);
                 continue;
             };
             if let Some(pass) = pass.as_ref() {
@@ -130,6 +133,7 @@ impl Exchange {
                 // A peer or a Codex outside phase A needs read access, not
                 // portfolio-wide enrollment, task publication or checkout FF.
                 if passes.handled.contains(&id)
+                    || git.too_old_for_shared().is_some()
                     || repo.project_id == Some(project)
                     || !is_shared_repo(db, id)
                 {
@@ -240,7 +244,11 @@ impl Exchange {
         issues
     }
 
-    pub(in crate::sync) fn publish_neighbors(&self, db: &AppDb, git: &GitBinary) -> Vec<SyncIssue> {
+    pub(in crate::sync) fn publish_neighbors(
+        &mut self,
+        db: &AppDb,
+        git: &GitBinary,
+    ) -> Vec<SyncIssue> {
         let mut issues = Vec::new();
         for repo in &self.neighbors {
             let Some(writes) = self.writes.get(&repo.id) else {
@@ -248,6 +256,7 @@ impl Exchange {
             };
             let guard = specs_policy_guard(repo.id);
             let Ok(_hold) = guard.try_lock() else {
+                self.busy.insert(repo.id);
                 continue;
             };
             let Some(login) = db.github_login() else {
@@ -486,9 +495,13 @@ impl Exchange {
         let mut ab = closure::before_mirror_with_snapshot(Some(db), a, b, legacy, out, sa, sb);
         let mut ba = closure::before_mirror_with_snapshot(Some(db), b, a, &[], out, sb, sa);
         let locks = [key.0, key.1].map(specs_policy_guard);
-        let (Ok(_first), Ok(_second)) = (locks[0].try_lock(), locks[1].try_lock()) else {
+        let holds = locks.each_ref().map(|lock| lock.try_lock().ok());
+        if holds.iter().any(Option::is_none) {
+            let held = [key.0, key.1].into_iter().zip(&holds);
+            self.busy
+                .extend(held.filter(|(_, hold)| hold.is_none()).map(|(id, _)| id));
             return true;
-        };
+        }
         if let Err(e) = check() {
             eprintln!("[inoutbox] pair {}:{}: {e}", a.id, b.id);
             return true;
@@ -892,13 +905,101 @@ mod tests {
         let busy = guard.lock().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let job = std::thread::spawn(move || {
-            sync.finish(&db, None);
-            tx.send(()).unwrap();
+            tx.send(sync.finish(&db, None).busy).unwrap();
         });
         let completed = rx.recv_timeout(Duration::from_secs(3));
         drop(busy);
         job.join().unwrap();
-        completed.expect("publication must not wait on the neighbour");
+        let skipped = completed.expect("publication must not wait on the neighbour");
+        assert_eq!(skipped, BTreeSet::from([id]));
+    }
+
+    #[test]
+    fn a_busy_repo_is_named_by_phase_a_and_the_exchange() {
+        let db = AppDb::new(":memory:".into()).unwrap();
+        db.set_setting("github_login", "owner").unwrap();
+        let project = db.create_project("app", None, "standard").unwrap().id;
+        let tmp = tempfile::tempdir().unwrap();
+        let add = |name: &str| {
+            let root = tmp.path().join(name);
+            std::fs::create_dir_all(root.join(".git")).unwrap();
+            let repo = db
+                .upsert_repository(&format!("owner/{name}"), None, None, None, None, None)
+                .unwrap();
+            let id = db.bump_repo_id(repo.id);
+            db.set_repo_local_path(id, root.to_str()).unwrap();
+            db.assign_repository(id, Some(project), Some("server"))
+                .unwrap();
+            id
+        };
+        let (id, other) = (add("api"), add("mate"));
+        db.set_shared_mode(id, true).unwrap();
+        db.add_peer_link(id, other).unwrap();
+        let guards = [id, other].map(specs_policy_guard);
+        let holds = guards.each_ref().map(|g| g.lock().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let job = std::thread::spawn(move || {
+            let phase_a =
+                run_phase_a_observed(&db, Some(&gb()), Some(project), None, true, &|_| {});
+            let mut prepared = Exchange::default();
+            prepared.prepare(&db, &gb(), project, &mut SharedSync::empty(), true);
+            let mut published = Exchange {
+                neighbors: vec![db.get_repository(id).unwrap()],
+                writes: BTreeMap::from([(id, Writes::new())]),
+                ..Default::default()
+            };
+            published.publish_neighbors(&db, &gb());
+            tx.send((phase_a.busy, prepared.busy, published.busy))
+                .unwrap();
+        });
+        let skipped = rx.recv_timeout(Duration::from_secs(30));
+        drop(holds);
+        job.join().unwrap();
+        let (phase_a, prepared, published) = skipped.expect("a skip must not wait");
+        assert_eq!(phase_a, BTreeSet::from([id, other]));
+        assert_eq!(prepared, BTreeSet::from([id]));
+        assert_eq!(published, BTreeSet::from([id]));
+    }
+
+    #[test]
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+    fn a_pair_with_a_busy_side_names_only_that_side() {
+        let fx = inoutbox::tests::activated();
+        let db = &fx.main_db;
+        let host = db.get_repository(fx.main_repo).unwrap();
+        let mate = db.create_project("Mate", None, "standard").unwrap().id;
+        let root = fx._tmp.path().join("mate");
+        std::fs::create_dir(&root).unwrap();
+        let mate = db
+            .insert_local_repository(root.to_str().unwrap(), "mate", Some(mate), Some("server"))
+            .unwrap();
+        let mate = db.get_repository(db.bump_repo_id(mate.id)).unwrap();
+        db.add_peer_link(host.id, mate.id).unwrap();
+        let view = snapshot(db, &gb(), &host, &fx.main_dir).unwrap();
+        let mut exchange = Exchange {
+            project: Some(fx.project_id),
+            sources: BTreeMap::from([(host.id, view)]),
+            ..Default::default()
+        };
+        // The holder lets go by itself, so a wrong wait fails, not hangs.
+        let (held, taken) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let id = mate.id;
+        let holder = std::thread::spawn(move || {
+            let guard = specs_policy_guard(id);
+            let _hold = guard.lock().unwrap();
+            held.send(()).unwrap();
+            let _ = released.recv_timeout(Duration::from_secs(60));
+        });
+        taken.recv_timeout(Duration::from_secs(10)).unwrap();
+        let mut out = PeerChannelOutcome::default();
+        assert!(exchange.apply(db, &host, &mate, &[], &mut out));
+        assert_eq!(exchange.busy, BTreeSet::from([mate.id]));
+        assert!(!exchange.applied(host.id, mate.id));
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(exchange.apply(db, &host, &mate, &[], &mut out));
+        assert!(exchange.applied(host.id, mate.id));
     }
 
     #[test]

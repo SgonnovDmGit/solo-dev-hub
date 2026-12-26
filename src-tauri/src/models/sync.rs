@@ -107,6 +107,8 @@ pub enum SyncIssueCode {
     SharedChronologyDeferred,
     /// The local checkout is not on this installation's enrolled branch.
     SharedCheckoutBranch,
+    /// T-000327: the installed Git cannot serve shared mode. detail = its version.
+    GitTooOld,
     /// A new channel file is ignored, or a probe found a rule for future files.
     InoutboxIgnored,
     InoutboxIgnoreRisk,
@@ -271,6 +273,18 @@ pub struct SyncResult {
     /// `set_shared_admin_verified`; the backend never calls GitHub itself.
     #[serde(default)]
     pub admin_checks: Vec<AdminCheck>,
+    /// T-000334: repos of this manual sync that another operation held, so part
+    /// of their work was skipped. Not an issue: the frontend waits for them
+    /// (`wait_for_repos`) and repeats the sync. Always empty for an automatic one.
+    #[serde(default)]
+    pub busy: Vec<BusyRepo>,
+}
+
+/// T-000334: one repo a manual sync had to skip.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct BusyRepo {
+    pub id: i64,
+    pub name: String,
 }
 
 /// T-000227: one administrator check the frontend has to make.
@@ -393,6 +407,8 @@ pub struct SyncEvent {
 pub struct RequirementInfo {
     pub filename: String,
     pub direction: String,
+    /// "new" | "sent" | "responded" | "unverified" (a shared side whose
+    /// published copies could not be proven; says nothing about delivery).
     pub status: String,
     pub source_repo: String,
     pub target_repo: String,
@@ -463,7 +479,8 @@ pub struct PeerChannelInfo {
     pub outbox_count: usize,
     pub inbox_count: usize,
     pub pact_count: usize,
-    /// "synced" | "pending" | "unresolved" (a side is missing from this disk).
+    /// "synced" | "pending" | "unresolved" (a side is missing from this disk) |
+    /// "unverified" (published copies of a shared side could not be proven).
     pub status: String,
     /// Whether this side's `registry.md` exists. The app never creates it — the
     /// agent does, on the first exchange — so its absence is worth surfacing.
@@ -629,6 +646,7 @@ mod tests {
             SharedClockDegraded,
             SharedChronologyDeferred,
             SharedCheckoutBranch,
+            GitTooOld,
             InoutboxIgnored,
             InoutboxIgnoreRisk,
             InoutboxIgnoreCheckFailed,
@@ -671,6 +689,7 @@ mod tests {
                 | SharedClockDegraded
                 | SharedChronologyDeferred
                 | SharedCheckoutBranch
+                | GitTooOld
                 | InoutboxIgnored
                 | InoutboxIgnoreRisk
                 | InoutboxIgnoreCheckFailed => {}

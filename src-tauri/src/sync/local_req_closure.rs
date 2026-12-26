@@ -1355,6 +1355,9 @@ impl CopyFence {
     }
 }
 
+/// Lock order: repository guards first, then this one. Its holder may only
+/// `try_lock` a repository guard, so a busy checkout never stops the mirrors
+/// of other pairs.
 static LOCAL_CLOSE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// First step of the local lane. Caller may pass the resolved legacy pair
@@ -1763,11 +1766,11 @@ pub(crate) fn confirm_checked(
     let Some(lane) = Lane::new(Some(db), sender, recipient, true) else {
         return Err("no local REQ route for this confirmation".into());
     };
-    let _guard = LOCAL_CLOSE.lock().unwrap_or_else(|p| p.into_inner());
     let guards = repo_guards(&lane);
     let _bindings = guards
         .each_ref()
         .map(|g| g.lock().unwrap_or_else(|p| p.into_inner()));
+    let _guard = LOCAL_CLOSE.lock().unwrap_or_else(|p| p.into_inner());
     check_binding(db, &lane)?;
     validate()?;
     if !lane.shared() {
@@ -2027,6 +2030,56 @@ mod tests {
             .execute_batch("PRAGMA query_only = ON")
             .unwrap();
         assert!(observe(&db, &b, true).is_err());
+    }
+
+    #[test]
+    fn confirmation_waiting_for_a_busy_checkout_does_not_stop_other_pairs() {
+        use std::sync::{mpsc, Arc};
+        use std::time::{Duration, Instant};
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Arc::new(AppDb::new(":memory:".into()).unwrap());
+        let add = |name: &str, role: &str| {
+            let root = tmp.path().join(name);
+            std::fs::create_dir(&root).unwrap();
+            let r = db
+                .insert_local_repository(root.to_str().unwrap(), name, None, Some(role))
+                .unwrap();
+            db.get_repository(db.bump_repo_id(r.id)).unwrap()
+        };
+        let (sender, busy) = (add("sender", "client"), add("busy", "server"));
+        let pair = (add("left", "client"), add("right", "server"));
+        let outbox = outbox_dir(&tmp.path().join("sender"), "busy");
+        write(&outbox, "REQ-001.md", "body");
+        write(&outbox, "REQ-001.response.md", "answer");
+
+        let guard = shared::specs_policy_guard(busy.id);
+        let hold = guard.lock().unwrap();
+        let idle = Arc::strong_count(&guard);
+        let (tx, confirmed) = mpsc::channel();
+        let from = db.clone();
+        std::thread::spawn(move || {
+            tx.send(confirm(&from, &sender, &busy, "REQ-001.md"))
+                .unwrap();
+        });
+        let limit = Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(&guard) == idle {
+            assert!(Instant::now() < limit, "confirmation did not start");
+            std::thread::yield_now();
+        }
+        let (tx, mirrored) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut out = PeerChannelOutcome::default();
+            before_mirror(Some(&db), &pair.0, &pair.1, &[], &mut out);
+            tx.send(()).unwrap();
+        });
+        let mirrored = mirrored.recv_timeout(Duration::from_secs(10));
+        assert!(confirmed.try_recv().is_err(), "the checkout is still busy");
+        drop(hold);
+        assert_eq!(
+            confirmed.recv_timeout(Duration::from_secs(10)),
+            Ok(Ok(ConfirmOutcome::Confirmed))
+        );
+        mirrored.expect("another pair waited for the busy checkout");
     }
 
     #[test]

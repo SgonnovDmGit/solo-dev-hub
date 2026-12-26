@@ -25,7 +25,9 @@ pub(crate) use registration::{
     approve, prepare, review_status, Registration, Review, ReviewStatus,
 };
 pub(crate) use shared_lane::PublicReview;
-pub(crate) use sync_pass::{confirm, list, publish_public, run_project, set_revoked, RouteStatus};
+pub(crate) use sync_pass::{
+    confirm, issue, list, publish_public, run_project, set_revoked, RouteStatus,
+};
 
 const PREFIX: &str = "remote_req.v1.";
 const PUBLIC_DRAFT: &str = "remote_req.public_draft.v1.";
@@ -585,6 +587,9 @@ struct Probe {
     issued: Instant,
     submitted: Option<(Instant, Evidence)>,
     review: Option<registration::Candidate>,
+    /// The enrolled checkout of a participant lane. It has no installed row
+    /// that could ask again, so the probe itself is renewed on expiry.
+    participant: Option<i64>,
 }
 
 impl Probe {
@@ -630,7 +635,31 @@ fn probe(
         issued: Instant::now(),
         submitted: None,
         review: None,
+        participant: None,
     }
+}
+
+/// Forget probes of older credentials and expired ones. A participant lane is
+/// asked about again instead: evidence lives shorter than the interval between
+/// two automatic passes, so a pass alone would never find it fresh.
+fn expire(pending: &mut BTreeMap<String, Probe>, conn: &Connection, auth: &Credentials) {
+    pending.retain(|_, p| {
+        if p.credentials != *auth {
+            return false;
+        }
+        if p.issued.elapsed() < FRESH {
+            return true;
+        }
+        let enrolled = p
+            .participant
+            .is_some_and(|id| shared_lane::still_enrolled(conn, id, &p.req).unwrap_or(false));
+        if enrolled {
+            p.req.request_id = Uuid::new_v4();
+            p.issued = Instant::now();
+            p.submitted = None;
+        }
+        enrolled
+    });
 }
 
 pub(super) fn requests(db: &AppDb) -> Vec<EvidenceRequest> {
@@ -642,7 +671,7 @@ pub(super) fn requests(db: &AppDb) -> Vec<EvidenceRequest> {
     if !auth.ready() {
         return Vec::new();
     }
-    pending.retain(|_, p| p.credentials == auth && p.issued.elapsed() < FRESH);
+    expire(&mut pending, &conn, &auth);
     if let Ok(rows) = rows_with(&conn) {
         for row in rows {
             let r = row.installed;

@@ -2,7 +2,7 @@
 // spawn git, so all run off the UI thread.
 
 use crate::db::AppDb;
-use crate::git_ops::cached_git;
+use crate::git_ops::{cached_git, shared_git};
 use crate::models::{
     IgnoreFix, ParticipantActivity, SharedDisableResult, SharedMergeResult, SharedPreflight,
 };
@@ -10,14 +10,16 @@ use crate::sync::shared;
 use crate::sync::shared_structure::{ApproveJoinResult, JoinRequest, ProjectStructure};
 use tauri::State;
 
-fn need_git() -> Result<crate::git_ops::GitBinary, String> {
+/// For what an installation with an outdated Git may still do: read, and
+/// switch shared mode off.
+fn any_git() -> Result<crate::git_ops::GitBinary, String> {
     cached_git().ok_or_else(|| "git is not available on this machine".to_string())
 }
 
 /// What stands between the owner and switching shared mode on for a repo.
 #[tauri::command(async)]
 pub fn shared_mode_preflight(db: State<AppDb>, repo_id: i64) -> Result<SharedPreflight, String> {
-    shared::shared_mode_preflight(&db, &need_git()?, repo_id)
+    shared::shared_mode_preflight(&db, &shared_git()?, repo_id)
 }
 
 /// A changed proposal requires a fresh confirmation, even for an empty set.
@@ -27,7 +29,7 @@ pub fn enable_shared_mode(
     repo_id: i64,
     snapshot_id: String,
 ) -> Result<Option<SharedPreflight>, String> {
-    shared::enable_confirmed(&db, &need_git()?, repo_id, &snapshot_id, false)
+    shared::enable_confirmed(&db, &shared_git()?, repo_id, &snapshot_id, false)
 }
 
 #[tauri::command(async)]
@@ -36,7 +38,7 @@ pub fn fix_inoutbox_ignore(
     repo_id: i64,
     snapshot_id: String,
 ) -> Result<IgnoreFix, String> {
-    shared::fix_inoutbox_ignore(&db, &need_git()?, repo_id, &snapshot_id)
+    shared::fix_inoutbox_ignore(&db, &shared_git()?, repo_id, &snapshot_id)
 }
 
 /// T-000227: store the outcome of a GitHub administrator check made by the
@@ -111,7 +113,7 @@ pub fn set_repo_rule_proposals_mode(
 /// Switch shared mode off; the deletion of `.sdh/` is committed and pushed now.
 #[tauri::command(async)]
 pub fn disable_shared_mode(db: State<AppDb>, repo_id: i64) -> Result<SharedDisableResult, String> {
-    shared::disable_shared_mode(&db, &need_git()?, repo_id)
+    shared::disable_shared_mode(&db, &any_git()?, repo_id)
 }
 
 /// Owner only: approve the join request of `login`; the approval commits and
@@ -124,7 +126,7 @@ pub fn approve_join_request(
     login: String,
     branch: String,
 ) -> Result<ApproveJoinResult, String> {
-    shared::approve_join_request_for(&db, cached_git().as_ref(), repo_id, &login, Some(&branch))
+    shared::approve_join_request_for(&db, Some(&shared_git()?), repo_id, &login, Some(&branch))
 }
 
 /// Contributor: trust the owner's changed dev branch.
@@ -138,7 +140,7 @@ pub fn accept_new_main_branch(db: State<AppDb>, repo_id: i64) -> Result<(), Stri
 /// The "merge" button: merge `origin/<current branch>` into the current branch.
 #[tauri::command(async)]
 pub fn merge_shared_upstream(db: State<AppDb>, repo_id: i64) -> Result<SharedMergeResult, String> {
-    shared::merge_shared_upstream(&db, &need_git()?, repo_id)
+    shared::merge_shared_upstream(&db, &shared_git()?, repo_id)
 }
 
 /// Read the last observation; the IPC neither scans history nor writes Git.
@@ -171,5 +173,5 @@ pub fn shared_participants_activity(
     db: State<AppDb>,
     repo_id: i64,
 ) -> Result<Vec<ParticipantActivity>, String> {
-    shared::participants_activity(&db, &need_git()?, repo_id)
+    shared::participants_activity(&db, &any_git()?, repo_id)
 }

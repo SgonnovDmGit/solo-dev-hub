@@ -9,16 +9,48 @@ import { syncProjectCore, probeSharedCore } from '$lib/sync-core';
 import { toastRulesFindings } from '$lib/utils/rules-report';
 import { toastSyncIssues, visibleSyncIssues } from '$lib/utils/sync-issues';
 import { tf } from '$lib/i18n';
-import type { SyncResult } from '$lib/types';
+import { waitForRepos } from '$lib/api/tauri-commands';
+import type { BusyRepo, SyncResult } from '$lib/types';
 
 // T-000227: the toast-free core (sync + administrator checks + at most one re-run).
 export { syncProjectCore, probeSharedCore } from '$lib/sync-core';
 
+// T-000334: the last manual run of each project. Only that run may repeat itself,
+// so a new manual sync cancels the retry of an earlier one.
+const lastRun = new Map<number, symbol>();
+const MAX_BUSY_RETRIES = 2;
+
 /**
  * Sync one project and report the outcome in toasts. Resolves to the result,
- * or null when the sync threw (the error is already toasted).
+ * or null when the sync threw (the error is already toasted). When other
+ * operations held some of the repos, the sync repeats itself later.
  */
 export async function runProjectSync(projectId: number, focusRepo?: number): Promise<SyncResult | null> {
+  const run = Symbol();
+  lastRun.set(projectId, run);
+  return syncAndReport(projectId, focusRepo, run, MAX_BUSY_RETRIES);
+}
+
+async function retryWhenFree(
+  projectId: number, focusRepo: number | undefined, run: symbol, busy: BusyRepo[], retries: number,
+): Promise<void> {
+  try {
+    await waitForRepos(busy.map((r) => r.id));
+  } catch (e) {
+    console.warn('Waiting for busy repositories:', e);
+    if (lastRun.get(projectId) === run) toastBusy('sync.stillBusy', busy);
+    return;
+  }
+  if (lastRun.get(projectId) === run) await syncAndReport(projectId, focusRepo, run, retries);
+}
+
+function toastBusy(key: 'sync.busy' | 'sync.stillBusy', busy: BusyRepo[]): void {
+  addToast(tf(key, busy.map((r) => r.name).join(', ')), 'info');
+}
+
+async function syncAndReport(
+  projectId: number, focusRepo: number | undefined, run: symbol, retries: number,
+): Promise<SyncResult | null> {
   // T-000136: reset the auto-sync elapsed clock so the next timed run waits a
   // full interval after this manual sync.
   noteManualSync();
@@ -29,7 +61,13 @@ export async function runProjectSync(projectId: number, focusRepo?: number): Pro
       result.migrated > 0
         ? tf(msgKey, result.copied, result.responses, result.migrated)
         : tf(msgKey, result.copied, result.responses);
-    if (!result.errors.length) addToast(msg, 'success');
+    if (result.busy.length > 0) {
+      // A superseded run stays silent here: the newer one reports the project.
+      if (lastRun.get(projectId) === run) {
+        toastBusy(retries > 0 ? 'sync.busy' : 'sync.stillBusy', result.busy);
+        if (retries > 0) void retryWhenFree(projectId, focusRepo, run, result.busy, retries - 1);
+      }
+    } else if (!result.errors.length) addToast(msg, 'success');
     const issues = visibleSyncIssues(result.errors);
     if (result.errors.length && (result.copied > 0 || result.responses > 0 || result.migrated > 0)) {
       addToast(tf('sync.partial', result.copied, result.responses, result.migrated), 'info');

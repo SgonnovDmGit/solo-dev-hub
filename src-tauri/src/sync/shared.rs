@@ -209,6 +209,8 @@ pub struct SharedOutcome {
     pub issues: Vec<SyncIssue>,
     /// Display names of repos that received an SDH commit this pass.
     pub committed: Vec<String>,
+    /// Repos either phase skipped because another operation held them.
+    pub busy: BTreeSet<i64>,
     retry_rule_delivery: bool,
     requested_activation: Option<Result<ActivationOutcome, String>>,
 }
@@ -5292,6 +5294,9 @@ pub struct SharedSync {
     /// them against GitHub (T-000227). Covers both the structures refused for
     /// lack of a verification and those currently trusted through one.
     pub admin_checks: Vec<AdminCheck>,
+    /// Findings about the pass as a whole, not about one repo.
+    issues: Vec<SyncIssue>,
+    busy: BTreeSet<i64>,
 }
 
 impl SharedSync {
@@ -5302,6 +5307,18 @@ impl SharedSync {
             handled: HashSet::new(),
             canon_changed: Vec::new(),
             admin_checks: Vec::new(),
+            issues: Vec::new(),
+            busy: BTreeSet::new(),
+        }
+    }
+
+    /// T-000327: the installed Git cannot serve shared mode. A known shared
+    /// repo is left alone, but stays out of the ordinary auto-commit.
+    fn skip_for_old_git(&mut self, repo_id: i64, version: &str, requested: bool) {
+        self.handled.insert(repo_id);
+        if requested && self.issues.is_empty() {
+            self.issues
+                .push(SyncIssue::new(Code::GitTooOld, "Git").detail(version));
         }
     }
 
@@ -5967,6 +5984,7 @@ fn run_phase_a_with(
         .map(|id| super::project_sync::local_req_git_neighbors(db, id))
         .unwrap_or_default();
     let login = db.github_login();
+    let old_git = git.too_old_for_shared();
     let now = unix_now();
     let mut checked_focus = false;
     for mut repo in repos {
@@ -6022,6 +6040,7 @@ fn run_phase_a_with(
                 }
                 Err(_) if project_id.is_some() => {
                     sync.handled.insert(repo.id);
+                    sync.busy.insert(repo.id);
                     continue;
                 }
                 Err(_) => guard.lock().unwrap(),
@@ -6051,6 +6070,10 @@ fn run_phase_a_with(
         };
         if state.shared_mode {
             if !in_scope {
+                continue;
+            }
+            if let Some(version) = &old_git {
+                sync.skip_for_old_git(repo.id, version, true);
                 continue;
             }
             let Some(login) = login.as_deref() else {
@@ -6111,6 +6134,15 @@ fn run_phase_a_with(
             && repo.project_id.is_none()
             && state.shared_role.as_deref() == Some("pending");
         if known && !in_scope && !explicit_probe && !pending_probe {
+            continue;
+        }
+        if let Some(version) = &old_git {
+            // A status without a role is a structure that was found and
+            // refused, maybe in another project. An ordinary foreign clone
+            // keeps its auto-commit.
+            if known || state.shared_status.is_some() {
+                sync.skip_for_old_git(repo.id, version, known || in_scope || explicit_probe);
+            }
             continue;
         }
         // A repo that was shared and is not any more may still have a clean-up to
@@ -7039,6 +7071,8 @@ fn retry_disabling(
     let imp = ss::read_shared_import(db, repo.id);
     let dev = imp.disabling.clone()?;
     let mut pass = new_pass(repo, root, "");
+    let login = db.github_login().unwrap_or_default();
+    let git = &git_sync::github::for_repo(git, db, repo, &login);
     if !net_slot(NetKind::Push, repo.id, root, min_net_interval()) {
         return None;
     }
@@ -7069,7 +7103,6 @@ fn retry_disabling(
     branches.extend(imp_now.disabling_branches.iter().cloned());
     let branches = clean_recipients(branches);
     let sdh = sdh_tracked_paths();
-    let login = db.github_login().unwrap_or_default();
     let mut to_push: Vec<String> = Vec::new();
     let mut failures: Vec<String> = Vec::new();
     for b in &branches {
@@ -10179,7 +10212,11 @@ impl SharedSync {
         requested: Option<i64>,
     ) -> SharedOutcome {
         let passes = std::mem::take(&mut self.passes);
-        let mut out = SharedOutcome::default();
+        let mut out = SharedOutcome {
+            issues: std::mem::take(&mut self.issues),
+            busy: std::mem::take(&mut self.busy),
+            ..Default::default()
+        };
         for mut pass in passes {
             // T-000243 review (fourth pass): ONE guard hold covers phase B
             // AND the status settlement — a writer that flipped the repo's
@@ -10192,7 +10229,10 @@ impl SharedSync {
             {
                 // A neighbour may have become busy since selection. Leave
                 // both its publication and its status for a later pass.
-                let Ok(hold) = guard.try_lock() else { continue };
+                let Ok(hold) = guard.try_lock() else {
+                    out.busy.insert(pass.repo.id);
+                    continue;
+                };
                 hold
             } else {
                 guard.lock().unwrap()
@@ -10249,7 +10289,8 @@ impl SharedSync {
                     phase_b_repo(db, git, &mut pass, !ignore_issues.is_empty());
                 }
             } else if !stale && pass.activation_hold {
-                if let Some(git) = git {
+                let network_git = pass.network_git.clone();
+                if let Some(git) = network_git.as_ref().or(git) {
                     if let Err(e) = publish_version_during_activation_hold(db, git, &mut pass) {
                         pass.issue(
                             repo_issue(Code::SharedMergeDeferred, &pass.repo)
@@ -13402,6 +13443,8 @@ pub fn disable_shared_mode(
     // under the guard, and the generation bump keys off it.
     let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
     let root = repo_root(&repo)?;
+    let login = db.github_login().unwrap_or_default();
+    let git = &git_sync::github::for_repo(git, db, &repo, &login);
     // T-000243 review (third pass): the operation-validity check is repeated
     // UNDER the guard — a first disable (or the approval) that queued on it
     // before must not be followed by a second run acting on the stale state
@@ -13426,7 +13469,6 @@ pub fn disable_shared_mode(
         .unwrap_or_default();
     let dev = own_branch_of(db, repo_id);
     let fetch_ok = git_sync::fetch(git, &root, REMOTE).is_ok();
-    let login = db.github_login().unwrap_or_default();
     let (_, body) = commit_message(&login);
     let subject = REMOVAL_SUBJECT;
     let mut committed = false;
@@ -19210,6 +19252,77 @@ mod tests {
         assert!(run_phase_a(&fx.main_db, Some(&gb()), Some(fx.project_id))
             .handled
             .is_empty());
+    }
+
+    /// T-000324: every transfer of `f` ran under the owner's SDH account and
+    /// for this repository.
+    fn owner_transfers<T>(fx: &TwoInstalls, f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        let (result, calls) = git_sync::github::seam::record(f);
+        for call in &calls {
+            assert_eq!(call.login.as_deref(), Some("owner"), "{call:?}");
+            assert_eq!(call.binding, Some((fx.main_repo, "Owner/api".into())));
+        }
+        (result, calls.into_iter().map(|c| c.operation).collect())
+    }
+
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
+    #[test]
+    fn disable_and_its_retry_transfer_under_the_sdh_account() {
+        use crate::{git_sync::github::seam, sync::topology::remote_req::change_pat};
+        let fx = two_installs();
+        fx.make_participant();
+        let db = &fx.main_db;
+
+        // No token: the deletion is committed here and waits to be sent.
+        change_pat(db, true, || Ok(())).unwrap();
+        let (res, calls) = seam::record(|| disable_shared_mode(db, &gb(), fx.main_repo));
+        let res = res.unwrap();
+        assert!(!res.pushed && res.note.unwrap().contains("Auth: "));
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(!db.get_shared_state(fx.main_repo).unwrap().shared_mode);
+        assert!(!fx.main_dir.join(".sdh").exists());
+        assert!(fx.remote_file("dev", ".sdh/project.json").is_some());
+        assert!(ss::read_shared_import(db, fx.main_repo).disabling.is_some());
+
+        change_pat(db, false, || Ok(())).unwrap();
+        let (_, calls) = owner_transfers(&fx, || sync_once(db));
+        assert_eq!(calls, ["fetch", "push"]);
+        for branch in ["dev", "helper-dev"] {
+            assert_eq!(fx.remote_file(branch, ".sdh/project.json"), None);
+        }
+        assert!(ss::read_shared_import(db, fx.main_repo).disabling.is_none());
+    }
+
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
+    #[test]
+    fn disable_with_a_token_transfers_under_the_sdh_account() {
+        let fx = two_installs();
+        fx.enable_main();
+        let (res, calls) = owner_transfers(&fx, || {
+            disable_shared_mode(&fx.main_db, &gb(), fx.main_repo).unwrap()
+        });
+        assert!(res.pushed, "{res:?}");
+        assert_eq!(calls, ["fetch", "push"]);
+    }
+
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
+    #[test]
+    fn a_held_activation_publishes_the_version_under_the_sdh_account() {
+        let fx = two_installs();
+        fx.make_participant();
+        let _version = maintenance::fixture_writer_version_guard("99.0.0");
+        let (_, calls) = owner_transfers(&fx, || {
+            let mut sync = run_phase_a(&fx.main_db, Some(&gb()), Some(fx.project_id));
+            let pass = &mut sync.passes[0];
+            pass.halt = true;
+            pass.activation_hold = true;
+            sync.finish(&fx.main_db, Some(&gb()))
+        });
+        assert_eq!(calls, ["fetch", "push"]);
+        let version = fx
+            .remote_file("dev", &app_version_rel_path("Owner"))
+            .unwrap();
+        assert!(version.contains("99.0.0"), "{version}");
     }
 
     #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]

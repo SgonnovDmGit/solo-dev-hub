@@ -693,7 +693,7 @@ fn fetch_structural_ref(
     validate_branch(branch)?;
     refuse_protected(branch)?;
     let local_opts = || net_opts(&[], deadline.saturating_duration_since(Instant::now()));
-    if git.1.is_some() {
+    if github::authenticated(git, "fetch").map_err(|e| e.to_string())? {
         let mut args = LOW_SPEED_ARGS.map(str::to_owned).to_vec();
         args.extend([
             "fetch".into(),
@@ -703,8 +703,8 @@ fn fetch_structural_ref(
             "origin".into(),
             format!("+refs/heads/{branch}:refs/sdh/structural-tip"),
         ]);
-        let out =
-            github::run_structural(git, bare, url, &args, deadline).map_err(|e| e.to_string())?;
+        let out = github::run_structural(git, bare, url, &args, None, deadline)
+            .map_err(|e| e.to_string())?;
         if !out.status.success() {
             return Err(net_error_from_output("fetch structural ref", &out).to_string());
         }
@@ -736,16 +736,6 @@ fn fetch_structural_ref(
     let policy = redirect_parameters(url);
     let env = redirect_env(&policy);
     let mut args: Vec<String> = LOW_SPEED_ARGS.iter().map(|a| a.to_string()).collect();
-    if !cfg!(test) {
-        for fixed in [
-            "-c",
-            "protocol.allow=never",
-            "-c",
-            "protocol.https.allow=always",
-        ] {
-            args.push(fixed.to_string());
-        }
-    }
     for fixed in [
         "fetch".to_string(),
         "--no-tags".to_string(),
@@ -849,88 +839,18 @@ fn remote_urls(
     Ok(urls)
 }
 
-/// Lightweight existence check of one remote branch: no object transfer.
-/// `Ok(None)` means the remote answered and the branch is not there.
-/// Redirects are refused the same way as in the structural fetch: an empty
-/// answer at a redirected destination is not evidence about the bound
-/// repository. The pattern argument can tail-match unrelated refs, so every
-/// record is parsed and only the exact ref answers; malformed or merely
-/// nonmatching output is a contradiction to retry, never an absence.
-pub(crate) fn ls_remote_branch_until(
-    git: &GitBinary,
-    repo: &Path,
-    remote: &str,
-    branch: &str,
-    deadline: Instant,
-) -> Result<Option<String>, NetError> {
-    validate_branch(branch).map_err(|message| NetError {
-        kind: NetErrorKind::Other,
-        message,
-    })?;
-    let spec = format!("refs/heads/{branch}");
-    let out = if git.1.is_some() {
-        github::run_repo(
-            git,
-            repo,
-            remote,
-            &["ls-remote".into(), remote.into(), spec.clone()],
-            None,
-            deadline,
-        )?
-    } else {
-        let policy = redirect_parameters(&remote_urls(git, repo, remote, false, deadline)?);
-        run_git(
-            git,
-            repo,
-            &["ls-remote", remote, &spec],
-            &net_opts(
-                &redirect_env(&policy),
-                deadline.saturating_duration_since(Instant::now()),
-            ),
-        )
-        .map_err(net_error_from_run)?
-    };
-    if !out.status.success() {
-        return Err(net_error_from_output("ls-remote", &out));
-    }
-    let text = stdout_text(&out);
-    let mut found = None;
-    for line in text.lines() {
-        let Some((oid, name)) = line.split_once('\t') else {
-            return Err(NetError {
-                kind: NetErrorKind::Other,
-                message: "malformed ls-remote record".into(),
-            });
-        };
-        if name == spec {
-            if found.is_some() {
-                return Err(NetError {
-                    kind: NetErrorKind::Other,
-                    message: "ambiguous ls-remote answer".into(),
-                });
-            }
-            found = Some(oid.to_owned());
-        }
-    }
-    if found.is_none() && !text.is_empty() {
-        return Err(NetError {
-            kind: NetErrorKind::Other,
-            message: "ls-remote answered without the exact ref".into(),
-        });
-    }
-    Ok(found)
-}
-
 /// Fetch exactly one remote branch into its tracking ref. Unlike an
 /// all-heads fetch this costs one ref negotiation, so a revocation pass
-/// does not spend its authority window on unrelated refs.
+/// does not spend its authority window on unrelated refs. `Ok(false)`: the
+/// remote answered and has no such branch. Only Git's exact sentence proves
+/// that; redirects are refused, and any other failure is an error to retry.
 pub(crate) fn fetch_one_head_until(
     git: &GitBinary,
     repo: &Path,
     remote: &str,
     branch: &str,
     deadline: Instant,
-) -> Result<(), NetError> {
+) -> Result<bool, NetError> {
     validate_branch(branch).map_err(|message| NetError {
         kind: NetErrorKind::Other,
         message,
@@ -943,7 +863,7 @@ pub(crate) fn fetch_one_head_until(
             .iter()
             .map(|a| a.to_string()),
     );
-    let out = if git.1.is_some() {
+    let out = if github::authenticated(git, "fetch")? {
         github::run_repo(git, repo, remote, &args, None, deadline)?
     } else {
         let policy = redirect_parameters(&remote_urls(git, repo, remote, false, deadline)?);
@@ -959,7 +879,9 @@ pub(crate) fn fetch_one_head_until(
         .map_err(net_error_from_run)?
     };
     if out.status.success() {
-        Ok(())
+        Ok(true)
+    } else if stderr_text(&out) == format!("fatal: couldn't find remote ref refs/heads/{branch}") {
+        Ok(false)
     } else {
         Err(net_error_from_output("fetch", &out))
     }
@@ -1047,7 +969,7 @@ fn fetch_args_observed(
         .chain(extra.iter().copied())
         .collect();
     observe(&args);
-    let out = if git.1.is_some() {
+    let out = if github::authenticated(git, "fetch")? {
         let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
         github::run_repo(git, repo, remote, &args, None, Instant::now() + timeout)?
     } else {
@@ -1929,6 +1851,31 @@ fn commit_tree_onto(
     Ok(Some(new))
 }
 
+/// The `merge` attribute of `paths` as `rev` itself defines it, in the raw
+/// `check-attr -z` form `<path>\0merge\0<value>\0`. Read through a throw-away
+/// index: `check-attr --source` needs Git 2.40 (T-000327). The work tree and
+/// the real index stay untouched and are not consulted.
+pub(crate) fn merge_attributes_at(
+    git: &GitBinary,
+    repo: &Path,
+    rev: &str,
+    paths: &[&str],
+) -> Result<Vec<u8>, String> {
+    validate_rev(rev)?;
+    let index = TempIndex(temp_index_path(git, repo)?);
+    let env: [(&str, &OsStr); 1] = [("GIT_INDEX_FILE", index.0.as_os_str())];
+    let mut opts = RunOpts {
+        env: &env,
+        ..RunOpts::LOCAL
+    };
+    let _ = std::fs::remove_file(&index.0);
+    run_ok_with(git, repo, &["read-tree", rev], &opts)?;
+    let input: String = paths.iter().map(|path| format!("{path}\0")).collect();
+    opts.stdin = Some(input.as_bytes());
+    let args = ["check-attr", "--cached", "-z", "--stdin", "merge"];
+    Ok(run_ok_with(git, repo, &args, &opts)?.stdout)
+}
+
 fn tree_with_changes(
     git: &GitBinary,
     repo: &Path,
@@ -2035,7 +1982,7 @@ pub fn push_branches_with_timeout(
     for b in branches {
         args.push(format!("refs/heads/{0}:refs/heads/{0}", b));
     }
-    let out = if git.1.is_some() {
+    let out = if github::authenticated(git, "push")? {
         github::run_repo(git, repo, remote, &args, None, Instant::now() + timeout)?
     } else {
         run_git(git, repo, &args, &net_opts(&net_env(), timeout)).map_err(net_error_from_run)?
@@ -2174,6 +2121,8 @@ fn push_refs_with_leases_until(
     )
 }
 
+/// `remote` is a remote name, or the canonical GitHub URL when `repo` is a bare
+/// store of the caller that has no remote of its own.
 fn push_refspecs(
     git: &GitBinary,
     repo: &Path,
@@ -2203,19 +2152,18 @@ fn push_refspecs(
         args.push("--atomic".into());
     }
     args.extend_from_slice(leases);
-    args.push(remote.into());
+    let structural = remote.starts_with("https://");
+    args.push(if structural { "origin" } else { remote }.into());
     for (src, b) in refs {
         args.push(format!("{}:refs/heads/{}", src, b));
     }
-    let out = if git.1.is_some() {
-        github::run_repo(
-            git,
-            repo,
-            remote,
-            &args,
-            at_spawn,
-            deadline.unwrap_or_else(|| Instant::now() + NET_TIMEOUT),
-        )?
+    let out = if github::authenticated(git, "push")? {
+        let deadline = deadline.unwrap_or_else(|| Instant::now() + NET_TIMEOUT);
+        if structural {
+            github::run_structural(git, repo, remote, &args, at_spawn, deadline)?
+        } else {
+            github::run_repo(git, repo, remote, &args, at_spawn, deadline)?
+        }
     } else {
         let policy = redirect_parameters(&remote_urls(
             git,
@@ -2361,8 +2309,8 @@ fn parse_push_output(
 // ---------------------------------------------------------------------------
 
 /// F-000045: production clone URL of a validated `owner/repo` GitHub name.
-/// The PAT never appears here — credentials come from the system git helper,
-/// exactly like `fetch`.
+/// The PAT never appears here — `github.rs` hands it to one Git process
+/// at a time, through that process's environment.
 pub fn github_clone_url(github_name: &str) -> String {
     format!("https://github.com/{}.git", github_name)
 }
@@ -2381,19 +2329,20 @@ pub enum CloneTargetError {
 pub enum ClonePrep {
     /// `git clone` ran. `checked_out` is false when the target branch has no
     /// `refs/remotes/origin/<branch>`: the default branch / HEAD that
-    /// `git clone` picked stays, no branch is created — deliberately not an
-    /// error (owner's decision, 2026-11-08).
+    /// `git clone` picked is checked out, no branch is created — deliberately
+    /// not an error (owner's decision, 2026-11-08).
     FreshClone { checked_out: bool },
     /// The target already held a clone of the same repo: nothing was touched —
     /// not the branch, the index, the working files or the remotes.
     ExistingClone,
 }
 
-/// `git clone <url> <target>` — non-interactive, under the same timeout and
-/// credential hygiene as `fetch` (system helper only, nothing in the URL, env
-/// or args, stderr redacted, the whole process tree killed on timeout).
-/// `cwd` must be an existing absolute directory: the target may not exist yet,
-/// so it cannot host the run.
+/// `git clone --no-checkout <url> <target>` under the SDH account, with the
+/// same timeout and credential hygiene as `fetch`: nothing in the URL, the
+/// arguments or the new `.git/config`. The files come from
+/// `checkout_remote_branch_if_present`, an ordinary Git process that honours
+/// the user's line endings, long paths and filters. `cwd` must be an existing
+/// absolute directory: the target may not exist yet, so it cannot host the run.
 pub fn clone_repo(git: &GitBinary, url: &str, cwd: &Path, target: &Path) -> Result<(), NetError> {
     validate_rev(url).map_err(|m| NetError {
         kind: NetErrorKind::Other,
@@ -2405,12 +2354,24 @@ pub fn clone_repo(git: &GitBinary, url: &str, cwd: &Path, target: &Path) -> Resu
             message: format!("clone target must be absolute: {}", target.display()),
         });
     }
-    let mut args: Vec<std::ffi::OsString> = LOW_SPEED_ARGS.iter().map(Into::into).collect();
-    args.push("clone".into());
-    args.push(url.into());
-    args.push(target.as_os_str().to_owned());
-    let env = net_env();
-    let out = run_git(git, cwd, &args, &net_opts(&env, NET_TIMEOUT)).map_err(net_error_from_run)?;
+    let target = target.to_str().ok_or_else(|| NetError {
+        kind: NetErrorKind::Other,
+        message: "clone target is not valid Unicode".into(),
+    })?;
+    let mut args: Vec<String> = LOW_SPEED_ARGS.iter().map(|a| a.to_string()).collect();
+    // The isolated process does not see the user's `core.longpaths`, and a
+    // deep target needs it for the pack files already.
+    args.extend(
+        ["-c", "core.longpaths=true", "clone", "--no-checkout", "--"]
+            .iter()
+            .chain([&url, &target])
+            .map(|a| a.to_string()),
+    );
+    let out = if github::authenticated(git, "clone")? {
+        github::run_clone(git, url, &args, Instant::now() + NET_TIMEOUT)?
+    } else {
+        run_git(git, cwd, &args, &net_opts(&net_env(), NET_TIMEOUT)).map_err(net_error_from_run)?
+    };
     if out.status.success() {
         Ok(())
     } else {
@@ -2592,11 +2553,13 @@ pub(crate) fn clear_clone_incomplete_marker(target: &Path) {
     }
 }
 
-/// F-000045: after a fresh clone, switch onto `branch` when the remote has it.
-/// The exact ref `refs/remotes/origin/<branch>` decides — a same-named tag
-/// does not count. `Ok(false)` when the ref is absent: HEAD, the index and the
-/// working tree keep what `git clone` left and no branch is created. A failure
-/// of the check or the checkout itself is a real error (nothing is bound).
+/// F-000045: fill the working tree of a fresh `clone --no-checkout`, on `branch`
+/// when the remote has it. The exact ref `refs/remotes/origin/<branch>` decides
+/// — a same-named tag does not count. `Ok(false)` when the ref is absent: the
+/// default branch that `git clone` picked is checked out and no branch is
+/// created; an empty repository, or a HEAD that names a missing branch, has
+/// nothing to check out. A failure of the check or the checkout itself is a
+/// real error (nothing is bound).
 pub fn checkout_remote_branch_if_present(
     git: &GitBinary,
     target: &Path,
@@ -2604,11 +2567,12 @@ pub fn checkout_remote_branch_if_present(
 ) -> Result<bool, String> {
     validate_branch(branch)?;
     let remote_ref = format!("refs/remotes/origin/{}", branch);
-    if rev_parse(git, target, &remote_ref)?.is_none() {
+    let present = rev_parse(git, target, &remote_ref)?.is_some();
+    if !present && rev_parse(git, target, "HEAD")?.is_none() {
         return Ok(false);
     }
     let local_ref = format!("refs/heads/{}", branch);
-    if rev_parse(git, target, &local_ref)?.is_none() {
+    if present && rev_parse(git, target, &local_ref)?.is_none() {
         // No local branch yet (the clone checked out a different default):
         // create one tracking the exact remote ref. Unlike `update_ref_cas`
         // this may name `main`/`master`: it creates a branch exactly at the
@@ -2619,7 +2583,21 @@ pub fn checkout_remote_branch_if_present(
             &["branch", "--track", branch, remote_ref.as_str()],
         )?;
     }
-    run_ok(git, target, &["checkout", branch]).map(|_| true)
+    if present {
+        run_ok(git, target, &["symbolic-ref", "HEAD", local_ref.as_str()])?;
+    }
+    // The same merge that `git clone` runs. `git checkout` exits with 0 even when
+    // it could not write a file, and the missing file would look deleted.
+    // A smudge filter (Git LFS) may go to the network with the user's own
+    // login; like every such run, it must not wait for a prompt.
+    let env = net_env();
+    let opts = RunOpts {
+        env: &env,
+        ..RunOpts::LOCAL
+    };
+    run_ok_with(git, target, &["read-tree", "-m", "-u", "HEAD"], &opts)
+        .map(|_| present)
+        .map_err(|e| format!("checkout: {e}"))
 }
 
 /// F-000045: the origin fetch URL of a valid work-tree root at `target`.
@@ -2730,6 +2708,8 @@ pub fn prepare_clone_target(
             cwd.display()
         )));
     }
+    // An attempt that cannot start leaves no marker to delete by hand.
+    github::ready(git).map_err(CloneTargetError::Failed)?;
     // Marker first (F-000045 review): from here on the target is mutated, and
     // until clone AND checkout both succeed its contents are unproven — a
     // partial clone looks exactly like a complete one. The marker sits in the
@@ -2751,8 +2731,8 @@ pub fn prepare_clone_target(
             }
         },
     };
-    // Clone and checkout both succeeded (or the checkout was deliberately
-    // skipped): the target is a proven clone, the marker can go. A failed
+    // Clone and checkout both succeeded (or there was nothing to check
+    // out): the target is a proven clone, the marker can go. A failed
     // removal must not un-prove it, so errors are swallowed inside.
     clear_clone_incomplete_marker(target);
     Ok(ClonePrep::FreshClone { checked_out })
@@ -3465,6 +3445,34 @@ mod tests {
 
     #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
     #[test]
+    fn merge_attributes_come_from_the_commit_not_from_the_work_tree() {
+        let fx = fixture();
+        commit_file(
+            &fx.a,
+            ".gitattributes",
+            "*.md merge=sdh\n\"with space.json\" merge=sdhclocks\n",
+            "attributes",
+        );
+        let rev = g(&fx.a, &["rev-parse", "HEAD"]);
+        // Neither the work tree nor the real index may answer for the commit.
+        fs::write(fx.a.join(".gitattributes"), "* merge=staged\n").unwrap();
+        g(&fx.a, &["add", ".gitattributes"]);
+        fs::write(fx.a.join(".gitattributes"), "* merge=worktree\n").unwrap();
+        let snap = snapshot(&fx.a);
+        let paths = ["docs/absent.md", "with space.json", "plain.txt"];
+        let actual = merge_attributes_at(&gb(), &fx.a, &rev, &paths).unwrap();
+        assert_eq!(
+            String::from_utf8(actual).unwrap(),
+            "docs/absent.md\0merge\0sdh\0\
+             with space.json\0merge\0sdhclocks\0\
+             plain.txt\0merge\0unspecified\0"
+        );
+        assert_untouched(&snap, &fx.a);
+        assert!(merge_attributes_at(&gb(), &fx.a, "--source=HEAD", &paths).is_err());
+    }
+
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
+    #[test]
     fn commit_to_branch_add_modify_delete() {
         let fx = fixture();
         // Dirty the work tree + stage something so "untouched" is meaningful.
@@ -4000,6 +4008,77 @@ mod tests {
             "the tag exists locally"
         );
         assert!(g(&target, &["branch", "--list", "dev"]).is_empty());
+    }
+
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
+    #[test]
+    fn clone_prep_binds_a_repository_with_nothing_to_check_out() {
+        let tmp = TempDir::new().unwrap();
+        // No commit at all.
+        let empty = tmp.path().join("empty.git");
+        fs::create_dir(&empty).unwrap();
+        g(&empty, &["init", "--bare", "-q"]);
+        // HEAD names a branch that was never pushed.
+        let dangling = bare_remote(&tmp, "dangling.git", "dev", &[]);
+        g(&dangling, &["symbolic-ref", "HEAD", "refs/heads/gone"]);
+        for (name, remote, branch) in [("a", &empty, "dev"), ("b", &dangling, "staging")] {
+            let target = tmp.path().join(name);
+            assert_eq!(
+                prepare_clone_target(&gb(), remote.to_str().unwrap(), CLONE_GH, &target, branch)
+                    .unwrap(),
+                ClonePrep::FreshClone { checked_out: false }
+            );
+            assert!(target.join(".git").is_dir());
+            assert!(!clone_incomplete_marker(&target).unwrap().exists());
+        }
+        // The configured branch is there, whatever HEAD says.
+        let target = tmp.path().join("c");
+        assert_eq!(
+            prepare_clone_target(&gb(), dangling.to_str().unwrap(), CLONE_GH, &target, "dev")
+                .unwrap(),
+            ClonePrep::FreshClone { checked_out: true }
+        );
+        assert!(target.join("README.md").is_file());
+        assert_eq!(g(&target, &["status", "--porcelain"]), "");
+    }
+
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
+    #[test]
+    fn clone_prep_a_failed_checkout_keeps_the_marker() {
+        let tmp = TempDir::new().unwrap();
+        let remote = bare_remote(&tmp, "remote.git", "dev", &[]);
+        // The commit and its tree arrive, the file's content does not.
+        let blob = g(&remote, &["rev-parse", "dev:README.md"]);
+        let object = remote.join("objects").join(&blob[..2]).join(&blob[2..]);
+        #[cfg(windows)]
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            let mut mode = fs::metadata(&object).unwrap().permissions();
+            mode.set_readonly(false);
+            fs::set_permissions(&object, mode).unwrap();
+        }
+        fs::remove_file(&object).unwrap();
+        let target = tmp.path().join("t");
+        let e = prepare_clone_target(&gb(), remote.to_str().unwrap(), CLONE_GH, &target, "dev")
+            .unwrap_err();
+        assert!(
+            matches!(&e, CloneTargetError::Failed(n) if n.message.contains("checkout")),
+            "{e:?}"
+        );
+        assert!(clone_incomplete_marker(&target).unwrap().exists());
+    }
+
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
+    #[test]
+    fn fetching_one_head_tells_an_absent_branch_from_a_failure() {
+        let fx = fixture();
+        let until = || Instant::now() + NET_TIMEOUT;
+        let one = |remote, branch| fetch_one_head_until(&gb(), &fx.a, remote, branch, until());
+        assert_eq!(one("origin", "dev"), Ok(true));
+        assert_eq!(one("origin", "absent"), Ok(false));
+        let dead = fx._tmp.path().join("dead.git");
+        g(&fx.a, &["remote", "add", "dead", dead.to_str().unwrap()]);
+        assert!(one("dead", "dev").is_err());
     }
 
     #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]

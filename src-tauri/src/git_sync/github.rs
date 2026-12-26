@@ -19,9 +19,6 @@ pub(crate) struct Authority {
 }
 
 pub(crate) fn for_repo(git: &GitBinary, db: &AppDb, repo: &Repository, login: &str) -> GitBinary {
-    if cfg!(test) {
-        return git.clone();
-    }
     let mut git = with_account(git, db, login);
     if let Some(authority) = &mut git.1 {
         authority.binding = Some((repo.id, repo.github_name.clone().unwrap_or_default()));
@@ -30,19 +27,18 @@ pub(crate) fn for_repo(git: &GitBinary, db: &AppDb, repo: &Repository, login: &s
 }
 
 pub(crate) fn with_account(git: &GitBinary, db: &AppDb, login: &str) -> GitBinary {
-    if cfg!(test) || git.1.is_some() {
+    if git.1.is_some() {
         return git.clone();
     }
     let account = crate::sync::topology::remote_req::rule_proposal_account(db)
         .filter(|(current, _)| current.eq_ignore_ascii_case(login));
-    GitBinary(
-        git.0.clone(),
-        Some(Authority {
-            conn: db.conn.clone(),
-            account,
-            binding: None,
-        }),
-    )
+    let mut git = git.clone();
+    git.1 = Some(Authority {
+        conn: db.conn.clone(),
+        account,
+        binding: None,
+    });
+    git
 }
 
 fn invalid(message: impl Into<String>) -> NetError {
@@ -59,7 +55,55 @@ fn missing_token() -> NetError {
     }
 }
 
-fn canonical_url(slug: &str) -> Result<String, NetError> {
+/// Every network function of `git_sync` picks its transport here. The app has
+/// one: the SDH account bound in `Authority`. A caller that forgot to bind it
+/// is refused instead of running under the system's Git login. Tests get
+/// `Ok(false)`, the local transport of their fixtures, whatever is bound.
+pub(super) fn authenticated(git: &GitBinary, operation: &str) -> Result<bool, NetError> {
+    let authority = bound(git);
+    #[cfg(test)]
+    return seam::observe(operation, authority);
+    #[cfg(not(test))]
+    {
+        let _ = operation;
+        authority.map(|_| true)
+    }
+}
+
+fn bound(git: &GitBinary) -> Result<&Authority, NetError> {
+    git.1
+        .as_ref()
+        .ok_or_else(|| invalid("internal error: network call without a GitHub binding"))
+}
+
+/// Refuse before the caller leaves a durable trace of an attempt that the
+/// current account cannot even start.
+pub(super) fn ready(git: &GitBinary) -> Result<(), NetError> {
+    let Some(auth) = &git.1 else {
+        return authenticated(git, "ready").map(drop);
+    };
+    auth.account.as_ref().ok_or_else(missing_token)?;
+    if cfg!(test) {
+        return Ok(());
+    }
+    let conn = auth
+        .conn
+        .lock()
+        .map_err(|_| invalid("cannot check the GitHub account"))?;
+    auth.check(&conn, None).map_err(invalid)?;
+    drop(conn);
+    stored_pat().map(drop)
+}
+
+fn stored_pat() -> Result<String, NetError> {
+    crate::keyring_store::get_pat()
+        .ok()
+        .flatten()
+        .filter(|token| !token.is_empty())
+        .ok_or_else(missing_token)
+}
+
+pub(crate) fn canonical_url(slug: &str) -> Result<String, NetError> {
     let (owner, name) = slug
         .split_once('/')
         .ok_or_else(|| invalid("invalid GitHub binding"))?;
@@ -68,7 +112,7 @@ fn canonical_url(slug: &str) -> Result<String, NetError> {
         || matches!(name, "." | "..")
         || !owner
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
         || !name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
@@ -233,12 +277,11 @@ fn network_command(
     mut at_spawn: Option<&mut PushSpawn<'_>>,
     deadline: Instant,
 ) -> Result<Output, NetError> {
+    if cfg!(test) {
+        return Err(invalid("tests never use the GitHub transport"));
+    }
     let (login, _) = auth.account.as_ref().ok_or_else(missing_token)?;
-    let pat = crate::keyring_store::get_pat()
-        .ok()
-        .flatten()
-        .filter(|token| !token.is_empty())
-        .ok_or_else(missing_token)?;
+    let pat = stored_pat()?;
     let encoded = STANDARD.encode(format!("{login}:{pat}"));
     let authorization = format!("Authorization: Basic {encoded}");
     let mut out = run_git_with_spawn(
@@ -387,10 +430,7 @@ pub(super) fn run_repo(
     at_spawn: Option<&mut PushSpawn<'_>>,
     deadline: Instant,
 ) -> Result<Output, NetError> {
-    let auth = git
-        .1
-        .as_ref()
-        .ok_or_else(|| invalid("missing GitHub authority"))?;
+    let auth = bound(git)?;
     if remote != "origin" {
         return Err(invalid(
             "a shared GitHub operation must use the bound origin",
@@ -539,17 +579,17 @@ pub(super) fn run_repo(
     Ok(out)
 }
 
+/// A fetch or push of one bare store that belongs to the caller, against the
+/// canonical `url` as its `origin`.
 pub(super) fn run_structural(
     git: &GitBinary,
     dir: &Path,
     url: &str,
     args: &[String],
+    at_spawn: Option<&mut PushSpawn<'_>>,
     deadline: Instant,
 ) -> Result<Output, NetError> {
-    let auth = git
-        .1
-        .as_ref()
-        .ok_or_else(|| invalid("missing GitHub authority"))?;
+    let auth = bound(git)?;
     let slug = url
         .strip_prefix("https://github.com/")
         .and_then(|suffix| suffix.strip_suffix(".git"))
@@ -575,7 +615,12 @@ pub(super) fn run_structural(
         None,
         deadline,
     )?;
-    let out = network_command(git, auth, dir, None, None, url, args, None, deadline)?;
+    let out = network_command(git, auth, dir, None, None, url, args, at_spawn, deadline)?;
+    require_same_account(auth, &out)?;
+    Ok(out)
+}
+
+fn require_same_account(auth: &Authority, out: &Output) -> Result<(), NetError> {
     if out.status.success() {
         let conn = auth
             .conn
@@ -583,7 +628,81 @@ pub(super) fn run_structural(
             .map_err(|_| invalid("cannot check the GitHub account"))?;
         auth.check(&conn, None).map_err(invalid)?;
     }
+    Ok(())
+}
+
+/// Run a `clone --no-checkout` of the bound repository. Files are left to a
+/// second, ordinary Git process: this one does not see the user's settings.
+pub(super) fn run_clone(
+    git: &GitBinary,
+    url: &str,
+    args: &[String],
+    deadline: Instant,
+) -> Result<Output, NetError> {
+    let auth = bound(git)?;
+    let (_, slug) = auth
+        .binding
+        .as_ref()
+        .ok_or_else(|| invalid("no bound GitHub repository"))?;
+    if canonical_url(slug)? != url {
+        return Err(invalid("clone URL is not the bound GitHub repository"));
+    }
+    // The target is absolute. An empty working directory keeps the config of
+    // a repository around the target out of this process.
+    let cwd =
+        tempfile::tempdir().map_err(|_| invalid("cannot create an isolated Git directory"))?;
+    let out = network_command(git, auth, cwd.path(), None, None, url, args, None, deadline)?;
+    require_same_account(auth, &out)?;
     Ok(out)
+}
+
+/// What the fixtures can prove about the transport they never use: which
+/// operations asked for it, for which repository and under which account.
+#[cfg(test)]
+pub(crate) mod seam {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct Call {
+        pub operation: String,
+        /// `None`: no `Authority` at all.
+        pub login: Option<String>,
+        pub binding: Option<(i64, String)>,
+    }
+
+    thread_local! {
+        static CALLS: RefCell<Option<Vec<Call>>> = const { RefCell::new(None) };
+    }
+
+    /// Record the calls `f` makes on this thread. While recording, a call that
+    /// is unbound or has no account is refused exactly as it is in the app.
+    pub(crate) fn record<T>(f: impl FnOnce() -> T) -> (T, Vec<Call>) {
+        CALLS.with(|calls| assert!(calls.replace(Some(Vec::new())).is_none()));
+        let result = f();
+        (result, CALLS.with(|calls| calls.take().unwrap()))
+    }
+
+    pub(super) fn observe(
+        operation: &str,
+        authority: Result<&Authority, NetError>,
+    ) -> Result<bool, NetError> {
+        CALLS.with(|calls| {
+            let mut calls = calls.borrow_mut();
+            let Some(calls) = calls.as_mut() else {
+                return Ok(false);
+            };
+            let auth = authority.as_ref().ok();
+            let login = auth.and_then(|auth| auth.account.as_ref());
+            calls.push(Call {
+                operation: operation.into(),
+                login: login.map(|(login, _)| login.clone()),
+                binding: auth.and_then(|auth| auth.binding.clone()),
+            });
+            authority?.account.as_ref().ok_or_else(missing_token)?;
+            Ok(false)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -648,6 +767,145 @@ mod tests {
         assert!(!config.contains("extraHeader") && !config.contains(&encoded));
         assert!(canonical_url("Owner/private.repo?x=1").is_err());
         assert!(canonical_url("Owner/../other").is_err());
+        // GitHub's managed enterprise logins carry an underscore.
+        assert_eq!(
+            canonical_url("name_corp/repo").unwrap(),
+            "https://github.com/name_corp/repo.git"
+        );
+    }
+
+    #[test]
+    fn an_unbound_network_call_is_refused_before_any_process() {
+        let git = GitBinary::new("sdh-no-such-git".into());
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, target) = (tmp.path(), tmp.path().join("clone"));
+        let deadline = Instant::now() + LOCAL_TIMEOUT;
+        let url = canonical_url("Owner/repo").unwrap();
+        let refs = [("HEAD", "dev", None)];
+        let mut spawn =
+            |_: &mut Command| -> Result<Child, String> { panic!("must not reach the spawn") };
+        let (errors, calls) = seam::record(|| {
+            let net = |e: NetError| {
+                assert_eq!(
+                    e.kind,
+                    NetErrorKind::Other,
+                    "not a reason to change the token"
+                );
+                e.message
+            };
+            [
+                net(fetch(&git, root, "origin").unwrap_err()),
+                net(fetch_shared_heads(&git, root).unwrap_err()),
+                net(fetch_one_head_until(&git, root, "origin", "dev", deadline).unwrap_err()),
+                net(deepen_enrolled_heads(&git, root, &["dev"]).unwrap_err()),
+                fetch_structural_tip(&git, root, &url, "dev").unwrap_err(),
+                deepen_structural_tip(&git, root, &url, "dev").unwrap_err(),
+                net(push_branches(&git, root, "origin", &["dev"]).unwrap_err()),
+                net(push_refs(&git, root, "origin", &[("HEAD", "dev")]).unwrap_err()),
+                net(push_refs_checked(&git, root, "origin", &refs).unwrap_err()),
+                net(push_refs_checked_atomic(&git, root, "origin", &refs).unwrap_err()),
+                {
+                    let (sent, e) = push_refs_checked_at_spawn(&git, root, &url, &refs, &mut spawn)
+                        .unwrap_err();
+                    assert!(!sent);
+                    net(e)
+                },
+                net(clone_repo(&git, &url, root, &target).unwrap_err()),
+            ]
+        });
+        for e in &errors {
+            assert!(e.contains("network call without a GitHub binding"), "{e}");
+        }
+        assert_eq!(calls.len(), errors.len());
+        assert!(calls
+            .iter()
+            .all(|c| c.login.is_none() && c.binding.is_none()));
+        assert!(network_command(
+            &git,
+            &Authority {
+                conn: Arc::new(Mutex::new(Connection::open_in_memory().unwrap())),
+                account: Some(("owner".into(), String::new())),
+                binding: None,
+            },
+            root,
+            None,
+            None,
+            &url,
+            &[],
+            None,
+            deadline,
+        )
+        .is_err());
+    }
+
+    /// The two steps as the app runs them: an isolated `clone --no-checkout`,
+    /// then a checkout that sees the user's settings.
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
+    #[test]
+    fn isolated_clone_keeps_the_token_out_and_leaves_line_endings_to_the_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = GitBinary::new("git".into());
+        let g = |dir: &Path, args: &[&str]| stdout_text(&run_ok(&git, dir, args).unwrap());
+        let seed = tmp.path().join("seed");
+        std::fs::create_dir(&seed).unwrap();
+        g(&seed, &["init", "-q", "-b", "dev"]);
+        std::fs::write(seed.join("a.txt"), "one\ntwo\n").unwrap();
+        g(&seed, &["-c", "core.autocrlf=false", "add", "."]);
+        g(
+            &seed,
+            &[
+                "-c",
+                "user.name=F",
+                "-c",
+                "user.email=f@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "seed",
+            ],
+        );
+        let target = tmp.path().join("target");
+        let args = [
+            "clone",
+            "--no-checkout",
+            "--",
+            seed.to_str().unwrap(),
+            target.to_str().unwrap(),
+        ];
+        let key = "http.https://github.com/Owner/repo.git.extraHeader";
+        let out = run_git_with_spawn(
+            &git,
+            tmp.path(),
+            &args,
+            &RunOpts::LOCAL,
+            Some(&mut |cmd| {
+                isolate(cmd);
+                config_env(
+                    cmd,
+                    &[
+                        ("credential.helper", ""),
+                        (key, "Authorization: Basic test-only-secret"),
+                    ],
+                );
+                cmd.spawn().map_err(|e| e.to_string())
+            }),
+            None,
+        )
+        .unwrap();
+        assert!(out.status.success(), "{}", stderr_text(&out));
+        let config = std::fs::read_to_string(target.join(".git/config")).unwrap();
+        for leaked in ["test-only-secret", "extraHeader", "credential", "autocrlf"] {
+            assert!(!config.contains(leaked), "{config}");
+        }
+        // Stands in for the user's own config, which the first step never saw.
+        g(&target, &["config", "core.autocrlf", "true"]);
+        assert!(checkout_remote_branch_if_present(&git, &target, "dev").unwrap());
+        assert_eq!(g(&target, &["status", "--porcelain"]), "");
+        assert_eq!(
+            std::fs::read(target.join("a.txt")).unwrap(),
+            b"one\r\ntwo\r\n"
+        );
     }
 
     #[test]

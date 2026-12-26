@@ -852,21 +852,17 @@ impl<'a> OwnerRef<'a> {
             }
         };
         maintenance::verify_bound_origin(git, root, &slug)?;
-        // Lightweight existence check first, with no object transfer: a
-        // verifiably absent owner branch satisfies withdrawal the same way
-        // as a never-published one. Then exactly the one branch is fetched,
-        // so the pass does not spend its authority window on unrelated
-        // refs.
+        // Exactly the one branch is fetched, so the pass does not spend its
+        // authority window on unrelated refs. A verifiably absent owner
+        // branch satisfies withdrawal the same way as a never-published one.
+        // One request answers both: each costs about ten local Git runs.
         let observation_deadline =
-            || deadline.min(std::time::Instant::now() + git_sync::REVOCATION_OBSERVE_TIMEOUT);
-        if git_sync::ls_remote_branch_until(git, root, "origin", &dev, observation_deadline())
+            deadline.min(std::time::Instant::now() + git_sync::REVOCATION_OBSERVE_TIMEOUT);
+        if !git_sync::fetch_one_head_until(git, root, "origin", &dev, observation_deadline)
             .map_err(|e| e.to_string())?
-            .is_none()
         {
             return Ok(None);
         }
-        git_sync::fetch_one_head_until(git, root, "origin", &dev, observation_deadline())
-            .map_err(|e| e.to_string())?;
         let Some(tip) = git_sync::rev_parse(git, root, &remote_ref(&dev))? else {
             return Err(
                 "remote REQ owner branch advertised but missing after fetch; retry".into(),

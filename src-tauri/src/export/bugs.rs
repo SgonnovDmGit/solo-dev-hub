@@ -46,6 +46,11 @@ pub fn generate_bug_reports(bugs: &[FileBugNote]) -> String {
 pub fn parse_bug_reports(content: &str) -> (Vec<FileBugNote>, Vec<String>) {
     let mut bugs = Vec::new();
     let mut warnings = Vec::new();
+    // UTF-16 read as UTF-8 keeps its NULs and matches no row at all.
+    if content.contains('\0') {
+        warnings.push("the file is not UTF-8 text".to_string());
+        return (bugs, warnings);
+    }
 
     // Rows inside an HTML comment are documentation (the scaffold's example row
     // lives in one), not bugs. A comment block is only recognised when its

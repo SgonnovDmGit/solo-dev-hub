@@ -25,6 +25,53 @@ fn git() -> GitBinary {
 fn list(db: &AppDb, project: i64) -> Result<Vec<RouteStatus>, String> {
     super::list(db, &git(), project)
 }
+
+/// T-000324: whatever `f` transfers, it does under the account the operation
+/// started with. An unbound call is refused here exactly as in the app.
+fn under_account<T>(db: &AppDb, f: impl FnOnce() -> T) -> (T, Vec<git_sync::github::seam::Call>) {
+    let account = rule_proposal_account(db).map(|(login, _)| login);
+    let (result, calls) = git_sync::github::seam::record(f);
+    for call in &calls {
+        assert_eq!(call.login, account, "{call:?}");
+    }
+    (result, calls)
+}
+
+fn run_project(db: &AppDb, git: &GitBinary, project: i64) -> Vec<String> {
+    under_account(db, || super::run_project(db, git, project)).0
+}
+
+fn confirm(
+    db: &AppDb,
+    git: &GitBinary,
+    project: i64,
+    id: &str,
+    filename: &str,
+    revision: Revision,
+) -> Result<(), String> {
+    under_account(db, || {
+        super::confirm(db, git, project, id, filename, revision)
+    })
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_public(
+    db: &AppDb,
+    git: &GitBinary,
+    project: i64,
+    id: &str,
+    filename: &str,
+    sender: &str,
+    revision: Revision,
+    review: Option<PublicReview>,
+) -> Result<(), String> {
+    under_account(db, || {
+        super::publish_public(db, git, project, id, filename, sender, revision, review)
+    })
+    .0
+}
+
 fn g(root: &Path, args: &[&str]) -> String {
     String::from_utf8(git_sync::run_ok(&git(), root, args).unwrap().stdout)
         .unwrap()
@@ -78,7 +125,7 @@ impl Remote {
     }
 }
 
-fn add(db: &AppDb, project: i64, slug: &str, id: i64, checkout: Option<&Path>) -> i64 {
+pub(super) fn add(db: &AppDb, project: i64, slug: &str, id: i64, checkout: Option<&Path>) -> i64 {
     let repo = db
         .force_insert_github_repo(slug, None, None, None, None, Some(id))
         .unwrap();
@@ -373,6 +420,36 @@ fn cleanup_pass(db: &AppDb, project: i64, facts: &Evidence) -> Vec<String> {
         eprintln!("{:?}: {issues:#?}", db.github_login());
     }
     issues
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
+fn remote_req_exchange_transfers_under_the_sdh_account() {
+    let fx = exchange_fixture();
+    let (db, git) = (&fx.parent, git());
+    let route = list(db, fx.p).unwrap().remove(0);
+    fs::write(
+        fx.a.work.path().join(&route.outbox).join("REQ-001_a.md"),
+        "body",
+    )
+    .unwrap();
+    let run = || {
+        db.remote_req.0.lock().unwrap().clear();
+        fresh(db, Visibility::Private);
+        let (issues, calls) = under_account(db, || super::run_project(db, &git, fx.p));
+        assert!(issues.is_empty(), "{issues:?}");
+        for call in &calls {
+            assert_eq!(call.login.as_deref(), Some("parentowner"));
+            assert_eq!(call.binding, Some((fx.a_id, SERVER.into())), "{call:?}");
+        }
+        calls.into_iter().map(|c| c.operation).collect::<Vec<_>>()
+    };
+    let active = run();
+    assert!(active.contains(&"fetch".into()) && active.contains(&"push".into()));
+    set_revoked(db, fx.p, &route.id).unwrap();
+    let revoked = run();
+    assert!(revoked.contains(&"fetch".into()) && revoked.contains(&"push".into()));
+    assert_eq!(list(db, fx.p).unwrap()[0].status, "revoked");
 }
 
 #[test]
@@ -860,6 +937,8 @@ fn revoke_cleanup_without_the_canonical_edge_or_peer_access() {
         .contains("no longer acknowledges"));
     parent.disconnect_microservice(p, m).unwrap();
     set_revoked(&parent, p, &route_id).unwrap();
+    // T-000327: a withdrawal does not wait for a newer Git either.
+    let _old_git = crate::git_ops::fixture_git_version("2.34.1");
     topology::TEST_ORIGINS.with(|origins| {
         origins.borrow_mut().insert(MICROSERVICE.into(), b.bare.path().join("inaccessible").to_str().unwrap().into());
     });
@@ -1444,13 +1523,11 @@ fn enrolled_third_checkout(visibility: Visibility) {
         // A full Windows run can outlive the fixture's one-hour evidence
         // window. Answer an actual new probe as the UI would, never a consent
         // request, then require the same result as a pass with fresh evidence.
+        // One round must serve both active directions.
+        let expired = ": awaiting fresh GitHub evidence for the enrolled REQ writer repo";
         let helper_pass = || {
             let issues = sync_pass(&helper, h);
-            if !issues.is_empty()
-                && issues.iter().all(|e| {
-                    e == "awaiting fresh GitHub evidence for the enrolled REQ writer repo"
-                })
-            {
+            if !issues.is_empty() && issues.iter().all(|e| e.ends_with(expired)) {
                 submit_helper(&helper);
                 return sync_pass(&helper, h);
             }
@@ -1624,6 +1701,11 @@ fn enrolled_third_checkout(visibility: Visibility) {
         approve_draft(&ms, remote_project, reverse_name, MICROSERVICE);
         // Also exercise renewal on fast runners, without waiting for expiry.
         helper.remote_req.0.lock().unwrap().clear();
+        let issues = helper_pass();
+        assert!(
+            !issues.iter().any(|e| e.contains("awaiting fresh")),
+            "{issues:?}"
+        );
         pump();
         absent(
             a.bare.path(),

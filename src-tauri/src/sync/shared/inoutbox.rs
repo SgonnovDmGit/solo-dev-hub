@@ -668,7 +668,7 @@ pub(crate) fn snapshot(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::test_support::*;
     use super::*;
 
@@ -685,7 +685,7 @@ mod tests {
     }
 
     // Build published trees directly: no merge driver, fetch or sync pass.
-    fn activated() -> TwoInstalls {
+    pub(in crate::sync::shared) fn activated() -> TwoInstalls {
         let fx = two_installs();
         let (db, id, dir) = (&fx.main_db, fx.main_repo, &fx.main_dir);
         db.set_shared_mode(id, true).unwrap();
@@ -804,6 +804,88 @@ mod tests {
         db.update_repo_description(peer.id, "renamed-again")
             .unwrap();
         assert!(view.recheck(db, &gb(), &host, dir).is_err());
+    }
+
+    #[test]
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+    fn status_reads_a_busy_pair_and_names_an_unproven_one() {
+        use crate::commands::sync::{peer_channels_for, project_requirements_for, status_probe};
+        let fx = activated();
+        let (db, dir) = (&fx.main_db, &fx.main_dir);
+        let mate = db.create_project("Mate", None, "standard").unwrap().id;
+        let add = |name: &str, project: i64, role: &str| {
+            let root = fx._tmp.path().join(name);
+            std::fs::create_dir(&root).unwrap();
+            let repo = db
+                .insert_local_repository(root.to_str().unwrap(), name, Some(project), Some(role))
+                .unwrap();
+            (db.get_repository(db.bump_repo_id(repo.id)).unwrap(), root)
+        };
+        let (client, root) = add("client", fx.project_id, "client");
+        let (mate, _) = add("mate", mate, "server");
+        let host = db.get_repository(fx.main_repo).unwrap();
+        db.add_peer_link(mate.id, host.id).unwrap();
+        write(&root, "docs/InOutBox/outbox/api/REQ-001_a.md", "original");
+        let view = snapshot(db, &gb(), &host, dir).unwrap();
+        assert!(crate::sync::reply_proof::verified(
+            db,
+            &client,
+            &host,
+            "REQ-001_a.md",
+            b"original",
+            None,
+            view.clocks.get(BODY),
+            view.clocks.get(RESPONSE),
+            true,
+        ));
+        let read = || {
+            let row = project_requirements_for(db, fx.project_id)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.filename == "REQ-001_a.md")
+                .unwrap();
+            let channel = peer_channels_for(db, fx.project_id).unwrap().remove(0);
+            (row.status, row.expected_revision, channel.status)
+        };
+        let idle = read();
+        assert_eq!((idle.0.as_str(), idle.2.as_str()), ("responded", "synced"));
+        assert!(idle.1.is_some());
+
+        let guards = [client.id, mate.id, host.id].map(specs_policy_guard);
+        let busy = guards.each_ref().map(|g| g.lock().unwrap());
+        assert_eq!(read(), idle, "a busy checkout keeps its proven status");
+        drop(busy);
+
+        let advance = {
+            let dir = dir.clone();
+            move || {
+                g(&dir, &["commit", "--allow-empty", "-qm", "move"]);
+                g(
+                    &dir,
+                    &["update-ref", "refs/remotes/origin/helper-dev", "HEAD"],
+                );
+            }
+        };
+        let mut left = 1;
+        let once = advance.clone();
+        status_probe::set(Some(Box::new(move || {
+            if left > 0 {
+                left -= 1;
+                once();
+            }
+        })));
+        let moved = read();
+        assert_eq!(
+            (moved.0.as_str(), moved.2.as_str()),
+            ("responded", "synced")
+        );
+        status_probe::set(Some(Box::new(advance)));
+        let unproven = ("unverified".into(), None, "unverified".into());
+        assert_eq!(read(), unproven);
+        status_probe::set(None);
+
+        db.set_setting("github_login", "stranger").unwrap();
+        assert_eq!(read(), unproven, "no snapshot can be read");
     }
 
     #[test]

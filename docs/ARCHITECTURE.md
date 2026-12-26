@@ -53,7 +53,7 @@ The dependency direction is one-way: the UI calls Rust, Rust never calls back in
 | `export/` | Parsing and generating the Markdown formats (bug reports, todo, done). |
 | `crypto/` | AES-256-GCM. Encrypts secret values before they touch SQLite. |
 | `git_ops.rs` | Wrapper over the system `git` binary: availability probe, status, `check-ignore`, pathspec-scoped commits. |
-| `git_sync.rs`, `git_sync/github.rs` | Git plumbing for shared repositories. Shared Sync and enrollment use the OS-keyring GitHub PAT in an isolated HTTPS subprocess with no system credential fallback. Tracking refs are reconciled by compare-and-swap; publication checks branch ancestry and expected remote tips. `master` and `main` remain protected. |
+| `git_sync.rs`, `git_sync/github.rs` | Git plumbing for shared repositories. Every Git network operation of the app (shared Sync, enrollment, cloning, switching sharing off, the remote REQ exchange) uses the OS-keyring GitHub PAT in an isolated HTTPS subprocess. There is no system credential fallback: a network call without a bound repository and account is refused. Tracking refs are reconciled by compare-and-swap; publication checks branch ancestry and expected remote tips. `master` and `main` remain protected. |
 | `merge_driver.rs` | The `merge=sdh` git merge driver: the same executable started by git with `--merge-driver`, before the database opens, merges `todo.md` / `done.md` / `bug-reports.md` by id. |
 | `keyring_store.rs` | The GitHub PAT and the encryption data key, in the OS credential store. |
 | `template_render.rs`, `template_meta.rs`, `template_seeder.rs` | Deploy templates: `@@VAR@@` substitution, `meta.json` placeholder metadata, seeding the bundle into SQLite at startup. |
@@ -123,7 +123,7 @@ Deploy secret values and secret bundles are stored as ciphertext + nonce (AES-25
 
 ### Git through the CLI
 
-`git_ops.rs` spawns the system `git` rather than linking a library — it matches what the user's own tooling does, including their config and credential helpers. On Windows every spawn sets `CREATE_NO_WINDOW`; without it a GUI build flashes a console window on each call, which is invisible in `cargo run` and very visible in a release build.
+`git_ops.rs` spawns the system `git` rather than linking a library — local commands match what the user's own tooling does, including their config. Network commands are the exception: `git_sync/github.rs` runs them without the user's config or credential helpers. On Windows every spawn sets `CREATE_NO_WINDOW`; without it a GUI build flashes a console window on each call, which is invisible in `cargo run` and very visible in a release build.
 
 ### GitHub API from the frontend
 

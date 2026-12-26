@@ -4,6 +4,19 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 
 ## [Unreleased]
 
+## [1.26.7] — 2026-12-26
+
+### Fixed
+- A missing repository folder or an absent `docs/todo.md` no longer deletes open tasks and their history. A missing folder is not recreated, and a missing `docs/bug-reports.md` no longer archives confirmed bugs. A `docs/todo.md` that is not UTF-8 is left alone, and an unreadable line no longer deletes the task it names (T-000331).
+- `docs/bug-reports.md` with an unreadable row, such as an unescaped `|`, is left unchanged and the bug list shows what to fix. Previously the row was silently replaced from the database, losing the status and comment (T-000332).
+- Sync no longer reports an error when project links may not be published to a private repository. Nothing is published in that case, as before (T-000322).
+- The folder picker on a repository card opens in the folder already assigned to that repository (T-000320).
+- Contributor mode works with Git 2.38 and newer, including the Git that ships with macOS. With an older Git, SDH names the version it needs, and ordinary repositories keep syncing (T-000327).
+- The Sync screen no longer shows requirements as new or pending while their repository is busy. A pair that could not be checked is marked "Not verified" (T-000333).
+- A manual sync names the repositories that were busy and repeats itself once they are free (T-000334).
+- Cloning, switching contributor mode off and requirement exchange between installations now use only the GitHub token saved in SDH (T-000324).
+- A contributor's remote requirements are delivered by automatic sync, and one repeated sync is enough for all routes. Previously the GitHub check expired before the next automatic run (T-000344).
+
 ## [1.26.6] — 2026-12-25
 
 ### Fixed

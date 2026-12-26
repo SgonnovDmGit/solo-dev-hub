@@ -29,9 +29,9 @@ case "${1:-}" in
     for tool in /usr/bin/xdg-open /usr/bin/xdg-mime /usr/bin/tini; do
       [[ -x "$tool" ]] || { echo "Missing $tool" >&2; exit 1; }
     done
-    # Shared Sync needs both NUL-delimited worktrees and attributes from a pinned tree.
+    # Shared Sync needs NUL-delimited worktrees and merges without a work tree (Git 2.38).
     if ! git worktree list --porcelain -z >/dev/null 2>&1 ||
-       ! git check-attr --source=HEAD merge -- docs/todo.md >/dev/null 2>&1; then
+       ! git merge-tree --write-tree HEAD HEAD >/dev/null 2>&1; then
       curl -fsSL --retry 3 https://www.kernel.org/pub/software/scm/git/git-2.56.1.tar.xz -o /tmp/git.tar.xz
       echo 'f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f  /tmp/git.tar.xz' | sha256sum -c -
       tar -xJf /tmp/git.tar.xz -C /tmp
@@ -40,7 +40,7 @@ case "${1:-}" in
     fi
     git --version
     git worktree list --porcelain -z >/dev/null
-    git check-attr --source=HEAD merge -- docs/todo.md >/dev/null
+    git merge-tree --write-tree HEAD HEAD >/dev/null
     ;;
   assemble)
     [[ "$ID:$VERSION_CODENAME" == debian:bookworm ]] || { echo "Expected Debian bookworm" >&2; exit 1; }

@@ -1080,6 +1080,33 @@ mod scheduling_tests {
     use std::cell::Cell;
 
     #[test]
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+    fn compact_attributes_must_name_the_exact_driver_for_every_path() {
+        use crate::sync::shared::test_support::{configure, write};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        g(root, &["init", "-q"]);
+        configure(root);
+        write(root, ".sdh/edit-clocks/v3/spaced name.json", "{}\n");
+        let commit = |attributes: &str| {
+            write(root, ".gitattributes", attributes);
+            g(root, &["add", "."]);
+            g(root, &["commit", "-qm", "attributes"]);
+            g(root, &["rev-parse", "HEAD"])
+        };
+        let good = SHARED_ATTRIBUTE_LINES.join("\n");
+        let verified = commit(&good);
+        let wrong_ledger = commit(&format!(
+            "{good}\n\".sdh/edit-clocks/v3/spaced name.json\" merge=sdh\n"
+        ));
+        let missing = commit(&good.replace("docs/done.md merge=sdh", ""));
+        verify_compact_attributes(&gb(), root, &verified).unwrap();
+        for rev in [wrong_ledger, missing] {
+            verify_compact_attributes(&gb(), root, &rev).unwrap_err();
+        }
+    }
+
+    #[test]
     fn chronology_probe_respects_interval_and_rejects_rebound_ticket() {
         let db = AppDb::new(":memory:".into()).unwrap();
         db.set_setting("github_login", "helper").unwrap();
@@ -2054,35 +2081,25 @@ fn prepare_compact<'a>(
 
 fn verify_compact_attributes(git: &GitBinary, root: &Path, rev: &str) -> Result<(), String> {
     use crate::sync::edit_clocks::{compact_ledger_path, CLOCKS_DIR};
-    let paths = ls_tree(git, root, rev, &[CLOCKS_DIR.into()])?;
-    let check = |paths: &[&str], driver: &str| {
-        let mut args = vec!["check-attr", "-z"];
-        let source = format!("--source={rev}");
-        args.extend([source.as_str(), "merge", "--"]);
-        args.extend(paths.iter().copied());
-        let result = git_sync::run_ok(git, root, &args)?;
-        let expected = paths
-            .iter()
-            .map(|path| format!("{path}\0merge\0{driver}\0"))
-            .collect::<String>();
-        if result.stdout != expected.as_bytes() {
-            return Err(format!(
-                "{rev}: incorrect merge attributes (expected {driver})"
-            ));
-        }
-        Ok::<_, String>(())
-    };
+    let ledgers = ls_tree(git, root, rev, &[CLOCKS_DIR.into()])?;
     let probe = compact_ledger_path("docs/todo-notes.md")?;
-    for batch in paths
+    let expected: Vec<_> = ledgers
         .keys()
         .map(String::as_str)
         .chain([probe.as_str()])
-        .collect::<Vec<_>>()
-        .chunks(16)
-    {
-        check(batch, "sdhclocks")?;
+        .map(|path| (path, "sdhclocks"))
+        .chain(IMPORT_FILES.iter().map(|path| (*path, "sdh")))
+        .collect();
+    let paths: Vec<_> = expected.iter().map(|(path, _)| *path).collect();
+    let actual = git_sync::merge_attributes_at(git, root, rev, &paths)?;
+    let expected: String = expected
+        .iter()
+        .map(|(path, driver)| format!("{path}\0merge\0{driver}\0"))
+        .collect();
+    if actual != expected.as_bytes() {
+        return Err(format!("{rev}: incorrect merge attributes"));
     }
-    check(&IMPORT_FILES, "sdh")
+    Ok(())
 }
 
 fn ensure_reachable_history(

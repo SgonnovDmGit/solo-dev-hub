@@ -299,7 +299,7 @@ fn fetch_anchor(
     }
     let bare = tempfile::tempdir().map_err(|_| "cannot open a bare structural cache")?;
     let revision = git_sync::fetch_structural_tip(git, bare.path(), &url(&p.anchor), &p.dev_ref)
-        .map_err(|_| format!("{ANCHOR_FETCH_FAILED}{}/{}", p.anchor, p.dev_ref))?;
+        .map_err(|e| format!("{ANCHOR_FETCH_FAILED}{}/{}: {e}", p.anchor, p.dev_ref))?;
     let s = read_structure(git, bare.path(), &revision)?;
     ss::validate_structure(&s, &p.anchor, admins)?;
     if !ss::logins_equal(&s.main.login, &identity.owner)
@@ -896,22 +896,25 @@ pub(crate) fn maintain_owner(
         return Err("the owner project, role or ref changed before publication".into());
     }
     let scope = publication_scope(db, project_id, &identity, &github, branch, payload)?;
-    // The project exposes pending review through publication_status. Neither
-    // check may publish while waiting, or report waiting as a failed write.
+    // Every refusal is an admission decision, never a failed write: nothing
+    // is published, and the project exposes it through publication_status.
     let ready = |scope| match db.topology_privacy.check(repo.id, scope) {
-        Ok(()) => Ok(true),
-        Err(PublicationStatus::Checking | PublicationStatus::ApprovalRequired) => Ok(false),
-        Err(status) => Err(status.message()),
+        Ok(()) => true,
+        Err(status) => {
+            if status != PublicationStatus::Checking {
+                eprintln!("[topology] {github}: not published: {status:?}");
+            }
+            false
+        }
     };
-    if !ready(scope.clone())? {
+    if !ready(scope.clone()) {
         return Ok(false);
     }
     if !is_anchor {
         let verified = verify_anchor(db, git, &identity)?;
         if verified.identity != identity || verified.payload != scope.exact_graph {
-            return Err(
-                "waiting for the exact canonical graph before publishing its pointer".into(),
-            );
+            // The anchor publishes first; its pointer waits for that graph.
+            return Ok(false);
         }
     }
     // Rebuild the evidence scope after any structural fetch and just before
@@ -923,7 +926,7 @@ pub(crate) fn maintain_owner(
     if latest != scope || db.github_login().as_deref() != Some(login) {
         return Err("the topology publication scope changed before publication".into());
     }
-    if !ready(latest)? {
+    if !ready(latest) {
         return Ok(false);
     }
     publish(&changes)?;
@@ -1159,6 +1162,36 @@ mod tests {
             Some(PublicationStatus::ApprovalRequired)
         );
         assert_eq!(anchor.snapshot(), before);
+        assert!(
+            !outcome
+                .issues
+                .iter()
+                .any(|i| i.target.as_deref() == Some(PATH)),
+            "{:?}",
+            outcome.issues
+        );
+    }
+
+    /// T-000322: a private repo next to a private anchor may not carry the
+    /// pointer. That is a decision, not a failed write.
+    #[test]
+    fn a_private_sibling_is_refused_without_a_sync_failure() {
+        let db = local_db("owner");
+        let anchor = Origin::new("owner/api");
+        let peer = Origin::new("owner/web");
+        let project = fixture_project(&db, &anchor, Some(&peer), "Private pair");
+        let peer_id = db.get_repository_by_name(&peer.slug).unwrap().id;
+        let before = (anchor.snapshot(), peer.snapshot());
+        let git = git();
+        shared::run_phase_a_with_chronology(&db, &git, project);
+        supply_evidence(&db, |_| "private");
+        let outcome =
+            shared::run_phase_a_with_chronology(&db, &git, project).finish(&db, Some(&git));
+        assert_eq!(
+            publication_status(&db, Some(peer_id), None),
+            Some(PublicationStatus::WiderAudience)
+        );
+        assert_eq!((anchor.snapshot(), peer.snapshot()), before);
         assert!(
             !outcome
                 .issues

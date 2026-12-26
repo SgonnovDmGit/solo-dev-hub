@@ -7,6 +7,7 @@
   } from '$lib/api/tauri-commands/remote-req';
   import { refreshTopologyEvidence } from '$lib/stores/topology-evidence';
   import { runProjectSync } from '$lib/sync-run';
+  import { sharedErrorText } from '$lib/utils/sync-issues';
 
   let { projectId, projectType, microservices }: {
     projectId: number;
@@ -71,7 +72,7 @@
       const state = await remoteReqReviewStatus(next.request_id);
       if (attempt === sequence) evidence = state;
     } catch (e) {
-      if (attempt === sequence) error = String(e);
+      if (attempt === sequence) error = sharedErrorText(e);
     } finally {
       if (attempt === sequence) busy = false;
     }
@@ -91,7 +92,7 @@
       await runProjectSync(id);
       if (attempt === sequence) await load(id);
     } catch (e) {
-      if (attempt === sequence) error = String(e);
+      if (attempt === sequence) error = sharedErrorText(e);
     } finally {
       if (attempt === sequence) busy = false;
     }

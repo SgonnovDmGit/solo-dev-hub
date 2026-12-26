@@ -184,7 +184,7 @@ pub(crate) fn prepare(db: &AppDb, git: &GitBinary, input: Registration) -> Resul
     if credentials(&conn)? != auth {
         return Err("GitHub credentials changed during remote REQ discovery; retry".into());
     }
-    pending.retain(|_, p| p.credentials == auth && p.issued.elapsed() < FRESH);
+    expire(&mut pending, &conn, &auth);
     if pending.values().filter(|p| p.review.is_some()).count() >= 32 {
         return Err(
             "too many pending remote REQ reviews; retry when an earlier review expires".into(),

@@ -21,7 +21,7 @@ function ignoreLines(p: IgnoreProposal): string {
 export function formatSyncIssue(issue: SyncIssue, loc: Locale = get(locale)): string {
   const table = translations[loc] as Record<string, string>;
   if (isGitAccessIssue(issue)) {
-    const key = issue.code === 'shared_fetch_failed' ? 'syncIssue.gitFetchAccess' : 'syncIssue.gitPushAccess';
+    const key = issue.code === 'shared_push_failed' ? 'syncIssue.gitPushAccess' : 'syncIssue.gitFetchAccess';
     return fill(table[key], '{subject}', issue.subject);
   }
   const template = table[`syncIssue.${issue.code}`];
@@ -60,6 +60,14 @@ export function formatSyncIssue(issue: SyncIssue, loc: Locale = get(locale)): st
     line += `: ${issue.detail}`;
   }
   return line;
+}
+
+/** T-000327: the error of a shared-mode button as toast text. An outdated Git
+ *  arrives as `git_too_old:<version>` and reads the same as in a sync. */
+export function sharedErrorText(err: unknown): string {
+  const text = String(err);
+  const old = /^git_too_old:(.+)$/.exec(text);
+  return old ? formatSyncIssue({ code: 'git_too_old', subject: 'Git', detail: old[1] }) : text;
 }
 
 function fill(text: string, placeholder: string, value: string): string {
@@ -214,6 +222,7 @@ export function visibleSyncIssues(issues: SyncIssue[], background = false): Sync
       case 'inoutbox_ignore_check_failed':
         if (background) console.debug('InOutBox ignore diagnostic:', issue);
         return !background;
+      case 'git_too_old':
       case 'no_local_path':
       case 'center_lane_conflict':
       case 'missing_counterpart':
@@ -226,6 +235,6 @@ export function visibleSyncIssues(issues: SyncIssue[], background = false): Sync
 
 function isGitAccessIssue(issue: SyncIssue): boolean {
   // NetError's serialized kind, not a match on Git's OS-dependent stderr.
-  return (issue.code === 'shared_fetch_failed' || issue.code === 'shared_push_failed')
+  return ['shared_fetch_failed', 'shared_push_failed', 'clone_failed'].includes(issue.code)
     && issue.detail?.startsWith('Auth:') === true;
 }

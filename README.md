@@ -85,6 +85,8 @@ Built for solo developers, indie hackers, and freelancers running 5+ active GitH
 2. **The build is not notarized yet** (Apple signing is on the v2.0.0 roadmap), so the first launch is blocked. Open it once through System Settings → Privacy & Security → "Open Anyway", or run `xattr -dr com.apple.quarantine "/Applications/Solo Dev Hub.app"`. Updates install without this step.
 3. git: the app finds Homebrew's git (`/opt/homebrew/bin/git` or `/usr/local/bin/git`) or the Command Line Tools one (`xcode-select --install`). The token is kept in the login Keychain.
 
+**Git.** Contributor mode and requirement exchange between separate installations need Git 2.38 or newer on each machine (Ubuntu 22.04 ships 2.34: install a newer one from `ppa:git-core/ppa`). Everything else works with an older Git.
+
 ### First-time setup
 
 1. **Generate a GitHub Personal Access Token** at [github.com/settings/tokens](https://github.com/settings/tokens) with these scopes:
@@ -155,6 +157,7 @@ Start with [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — the layer map, the l
 
 **Shipped**
 
+- **v1.26.7** *(2026-12-26)* — a missing folder or an unreadable document no longer costs tasks or bug edits. Contributor mode works with the Git that ships with macOS, and GitHub access uses only the token saved in SDH.
 - **v1.26.6** *(2026-12-25)* — InOutBox delivers published requests and replies without switching the sender's branch. Sync identifies Git rules that hide new documents and asks before removing them.
 - **v1.26.5** *(2026-12-24)* — enrolled contributors recover their project and role without reapplying. Builds run on Gitea Actions; updates still come from GitHub Releases.
 - **v1.26.4** *(2026-12-20)* — shared Sync uses the saved SDH token. Join requests and approvals retry in the background without a separate Git sign-in.
