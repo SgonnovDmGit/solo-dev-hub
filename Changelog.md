@@ -4,7 +4,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 
 ## [Unreleased]
 
-## [1.26.7] — 2026-12-26
+## [1.26.8] — 2026-12-26
+
+Version 1.26.7 was tagged but never published: its Linux package could not be built. All its changes are listed here.
+
+### Changed
+- Release builds survive brief GitHub outages: the Linux packaging tools are downloaded before the tests, with retries and pinned checksums, and a failed packaging step is repeated (T-000346).
 
 ### Fixed
 - A missing repository folder or an absent `docs/todo.md` no longer deletes open tasks and their history. A missing folder is not recreated, and a missing `docs/bug-reports.md` no longer archives confirmed bugs. A `docs/todo.md` that is not UTF-8 is left alone, and an unreadable line no longer deletes the task it names (T-000331).

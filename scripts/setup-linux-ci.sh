@@ -25,20 +25,32 @@ case "${1:-}" in
       librsvg2-dev patchelf libdbus-1-dev libfuse2 libglib2.0-bin \
       util-linux tini libcurl4-openssl-dev libexpat1-dev zlib1g-dev \
       xdg-utils desktop-file-utils libgtk-3-bin
+    # GitHub answered 503 to Tauri's own downloader in four v1.26.7 builds, each
+    # time after the full suite. Tauri skips a download already in its cache.
+    tools="${XDG_CACHE_HOME:-$HOME/.cache}/tauri"
+    mkdir -p "$tools"
+    while read -r sum name url; do
+      curl -fsSL --retry 5 --retry-all-errors "https://$url" -o "$tools/$name"
+      echo "$sum  $tools/$name" | sha256sum -c -
+      chmod +x "$tools/$name"
+    done <<'TOOLS'
+f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f AppRun-x86_64 github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+e762bea85c8eb0d4b3508d46e5c1f037f717d0f9303ae3b4aafc8b04991fa1ef linuxdeploy-x86_64.AppImage github.com/tauri-apps/binary-releases/releases/download/linuxdeploy/linuxdeploy-x86_64.AppImage
+7804c9eef13e59bf2783aad9882ef9db8f3f3f9e8d631874b1d348d550a3693f linuxdeploy-plugin-gtk.sh raw.githubusercontent.com/tauri-apps/linuxdeploy-plugin-gtk/dda522bce37387f1b853d9095713bfaa924c8423/linuxdeploy-plugin-gtk.sh
+c107b49d84edbffc6ab226ed1007e0626a4f7aa2c3a36b7782bef62351d49e94 linuxdeploy-plugin-gstreamer.sh raw.githubusercontent.com/tauri-apps/linuxdeploy-plugin-gstreamer/2a2e67491c32995a3f279ad0ecbe77abd512b42a/linuxdeploy-plugin-gstreamer.sh
+TOOLS
     # Tauri copies these by absolute path when creating the AppImage.
     for tool in /usr/bin/xdg-open /usr/bin/xdg-mime /usr/bin/tini; do
       [[ -x "$tool" ]] || { echo "Missing $tool" >&2; exit 1; }
     done
-    # Shared Sync needs NUL-delimited worktrees and merges without a work tree (Git 2.38).
-    if ! git worktree list --porcelain -z >/dev/null 2>&1 ||
-       ! git merge-tree --write-tree HEAD HEAD >/dev/null 2>&1; then
-      curl -fsSL --retry 3 https://www.kernel.org/pub/software/scm/git/git-2.56.1.tar.xz -o /tmp/git.tar.xz
-      echo 'f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f  /tmp/git.tar.xz' | sha256sum -c -
-      tar -xJf /tmp/git.tar.xz -C /tmp
-      make -s -C /tmp/git-2.56.1 -j4 prefix=/usr/local NO_RUST=1 NO_TCLTK=1 NO_GETTEXT=1 NO_PERL=1 install
-      hash -r
-    fi
-    git --version
+    # The full suite runs on the oldest Git that shared Sync supports (2.38):
+    # Windows development machines already cover the newest one.
+    curl -fsSL --retry 3 https://www.kernel.org/pub/software/scm/git/git-2.38.5.tar.xz -o /tmp/git.tar.xz
+    echo 'f1b3d39684545a1954a3ab6e11972405c8eb2cf16ae069e96d0502d97843aea5  /tmp/git.tar.xz' | sha256sum -c -
+    tar -xJf /tmp/git.tar.xz -C /tmp
+    make -s -C /tmp/git-2.38.5 -j4 prefix=/usr/local NO_TCLTK=1 NO_GETTEXT=1 NO_PERL=1 install
+    hash -r
+    git --version | grep -Fx 'git version 2.38.5'
     git worktree list --porcelain -z >/dev/null
     git merge-tree --write-tree HEAD HEAD >/dev/null
     ;;

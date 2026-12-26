@@ -3518,6 +3518,8 @@ fn check_parked_todo_transport(dirty_private: bool) {
     let raw = Command::new("git")
         .current_dir(owner)
         .args(["merge-tree", "--write-tree", "HEAD", &detached])
+        // As production does: Git 2.38 has no %S/%X/%Y driver labels.
+        .env(format!("GITHEAD_{detached}"), &detached)
         .output()
         .unwrap();
     assert!(

@@ -469,5 +469,12 @@ mod tests {
         different = labels;
         different[1] = "Temporary merge branch 1".into();
         assert_eq!(labelled_commit("unused", &different), None);
+
+        // A bare `git merge-tree` names a full object id. Git without these
+        // labels leaves the placeholders in place.
+        let (head, theirs) = ("a".repeat(40), "b".repeat(40));
+        let bare = args(&["base", "HEAD", &theirs]);
+        assert_eq!(labelled_commit(&head, &bare), Some(theirs.as_str()));
+        assert_eq!(labelled_commit(&head, &args(&["%S", "%X", "%Y"])), None);
     }
 }
