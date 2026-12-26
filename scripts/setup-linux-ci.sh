@@ -25,6 +25,20 @@ case "${1:-}" in
       librsvg2-dev patchelf libdbus-1-dev libfuse2 libglib2.0-bin \
       util-linux tini libcurl4-openssl-dev libexpat1-dev zlib1g-dev \
       xdg-utils desktop-file-utils libgtk-3-bin
+    # GitHub answered 503 to Tauri's own downloader in four v1.26.7 builds, each
+    # time after the full suite. Tauri skips a download already in its cache.
+    tools="${XDG_CACHE_HOME:-$HOME/.cache}/tauri"
+    mkdir -p "$tools"
+    while read -r sum name url; do
+      curl -fsSL --retry 5 --retry-all-errors "https://$url" -o "$tools/$name"
+      echo "$sum  $tools/$name" | sha256sum -c -
+      chmod +x "$tools/$name"
+    done <<'TOOLS'
+f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f AppRun-x86_64 github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+e762bea85c8eb0d4b3508d46e5c1f037f717d0f9303ae3b4aafc8b04991fa1ef linuxdeploy-x86_64.AppImage github.com/tauri-apps/binary-releases/releases/download/linuxdeploy/linuxdeploy-x86_64.AppImage
+7804c9eef13e59bf2783aad9882ef9db8f3f3f9e8d631874b1d348d550a3693f linuxdeploy-plugin-gtk.sh raw.githubusercontent.com/tauri-apps/linuxdeploy-plugin-gtk/dda522bce37387f1b853d9095713bfaa924c8423/linuxdeploy-plugin-gtk.sh
+c107b49d84edbffc6ab226ed1007e0626a4f7aa2c3a36b7782bef62351d49e94 linuxdeploy-plugin-gstreamer.sh raw.githubusercontent.com/tauri-apps/linuxdeploy-plugin-gstreamer/2a2e67491c32995a3f279ad0ecbe77abd512b42a/linuxdeploy-plugin-gstreamer.sh
+TOOLS
     # Tauri copies these by absolute path when creating the AppImage.
     for tool in /usr/bin/xdg-open /usr/bin/xdg-mime /usr/bin/tini; do
       [[ -x "$tool" ]] || { echo "Missing $tool" >&2; exit 1; }
