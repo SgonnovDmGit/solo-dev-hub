@@ -91,6 +91,37 @@ pub(crate) fn spawn_cmd(program: impl AsRef<OsStr>) -> Command {
     cmd
 }
 
+/// A commit runs the repository's hooks and signing. Two minutes leave room for
+/// a slow check; one that waits for an answer nobody can give is stopped, or it
+/// would hold every later sync (T-000339).
+const COMMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Git holds the index lock while hooks run and cannot clean it up when killed.
+/// Remove the lock this commit took, or the user's own Git stops working.
+fn commit_within(
+    git: &GitBinary,
+    local_path: &Path,
+    cmd: Command,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    let lock = spawn_cmd(&git.0)
+        .args(["rev-parse", "--git-path", "index.lock"])
+        .current_dir(local_path)
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| local_path.join(String::from_utf8_lossy(&out.stdout).trim()))
+        .filter(|lock| !lock.exists());
+    let started = std::time::Instant::now();
+    let result = crate::git_sync::output_within(cmd, "commit", timeout);
+    if result.is_err() && started.elapsed() >= timeout {
+        if let Some(lock) = lock {
+            let _ = std::fs::remove_file(lock);
+        }
+    }
+    result
+}
+
 /// The git binaries to probe, in order, for an OS (`std::env::consts::OS`).
 /// `"git"` is the one on PATH.
 ///
@@ -407,9 +438,7 @@ pub fn commit_paths(
         cmd.arg("-m").arg(b);
     }
     cmd.arg("--").args(paths).current_dir(local_path);
-    let out = cmd
-        .output()
-        .map_err(|e| format!("git commit failed to start: {}", e))?;
+    let out = commit_within(git, local_path, cmd, COMMIT_TIMEOUT)?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         // Defensive: race where nothing remained to commit.
@@ -872,10 +901,8 @@ pub fn commit_paths_index_only(
     if let Some(b) = body {
         cmd.arg("-m").arg(b);
     }
-    let out = cmd
-        .current_dir(local_path)
-        .output()
-        .map_err(|e| format!("git commit failed to start: {}", e))?;
+    cmd.current_dir(local_path);
+    let out = commit_within(git, local_path, cmd, COMMIT_TIMEOUT)?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         if stderr.contains("nothing to commit") || stderr.contains("no changes added") {
@@ -2409,6 +2436,43 @@ mod tests {
     /// later ops would run against an absent index and read every unrelated
     /// tracked file as a deletion. Injected by deleting HEAD's root tree
     /// object — every name still resolves, only the read fails.
+    /// T-000339: a hook that waits for ever must not hold the sync, nor leave
+    /// the user's repository locked.
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
+    #[test]
+    fn a_waiting_commit_hook_is_stopped_and_releases_the_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let git = GitBinary::new(PathBuf::from("git"));
+        run_git(root, &["init", "-q"]);
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        run_git(root, &["add", "a.txt"]);
+        run_git(root, &["commit", "-q", "-m", "first"]);
+        let hook = root.join(".git/hooks/pre-commit");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\nsleep 60\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(root.join("a.txt"), "two\n").unwrap();
+        let mut cmd = spawn_cmd("git");
+        cmd.args(["commit", "-q", "-m", "second", "--", "a.txt"])
+            .current_dir(root);
+        let started = std::time::Instant::now();
+        let error = commit_within(&git, root, cmd, std::time::Duration::from_secs(8)).unwrap_err();
+        assert!(error.contains("commit"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(40));
+        assert!(!root.join(".git/index.lock").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "two\n"
+        );
+        std::fs::remove_file(&hook).unwrap();
+        run_git(root, &["commit", "-q", "-m", "second", "--", "a.txt"]);
+    }
+
     #[test]
     #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
     fn test_commit_paths_index_only_fails_closed_when_the_temp_index_init_fails() {

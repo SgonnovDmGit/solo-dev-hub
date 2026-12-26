@@ -439,10 +439,40 @@ fn run_git_with_spawn<S: AsRef<OsStr>>(
             // `si` dropped here -> EOF for the child.
         });
     }
+    let deadline = deadline.unwrap_or_else(|| Instant::now() + opts.timeout);
+    wait_until(child, &label, deadline, opts.timeout)
+}
+
+/// Run a prepared local command that can start hooks or a signing prompt. It
+/// gets no stdin, and is stopped with everything it spawned when `timeout` ends.
+pub(crate) fn output_within(
+    mut cmd: Command,
+    label: &str,
+    timeout: Duration,
+) -> Result<Output, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("git {label} failed to start: {e}"))?;
+    wait_until(child, label, Instant::now() + timeout, timeout).map_err(|e| e.to_string())
+}
+
+fn wait_until(
+    mut child: Child,
+    label: &str,
+    deadline: Instant,
+    timeout: Duration,
+) -> Result<Output, RunError> {
+    let label = label.to_owned();
     let out_rx = drain(child.stdout.take());
     let err_rx = drain(child.stderr.take());
-
-    let deadline = deadline.unwrap_or_else(|| Instant::now() + opts.timeout);
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
@@ -456,7 +486,7 @@ fn run_git_with_spawn<S: AsRef<OsStr>>(
             kill_process_tree(&mut child);
             return Err(RunError::Timeout {
                 cmd: label,
-                after: opts.timeout,
+                after: timeout,
             });
         }
         std::thread::sleep(Duration::from_millis(5));
