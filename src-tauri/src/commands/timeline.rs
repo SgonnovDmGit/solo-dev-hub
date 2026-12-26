@@ -43,7 +43,7 @@ pub fn record_secret_event(
 
 /// v1.8.0 (T-000135): read-only unified list of already-logged secret pushes.
 /// Delegates to the DB query; no new table, no recording side effects.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_secret_push_events(
     db: State<AppDb>,
     limit: u32,
@@ -53,7 +53,7 @@ pub fn list_secret_push_events(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn read_timeline(
     db: State<AppDb>,
     filter: crate::models::TimelineFilter,

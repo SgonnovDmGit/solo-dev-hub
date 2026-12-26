@@ -20,13 +20,13 @@ pub fn create_local_repository(
 }
 
 /// T-000216: contributor-mode state of one repo.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_repo_shared_state(db: State<AppDb>, repo_id: i64) -> Result<RepoSharedState, String> {
     db.get_shared_state(repo_id).map_err(|e| e.to_string())
 }
 
 /// T-000216: contributor-mode state of every repo that takes part in shared mode.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_repo_shared_states(db: State<AppDb>) -> Result<Vec<RepoSharedState>, String> {
     db.list_shared_states().map_err(|e| e.to_string())
 }
@@ -143,7 +143,7 @@ pub fn auto_sort_all(db: State<AppDb>) -> Result<(), String> {
     db.auto_sort_all().map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_repos_by_project(
     db: State<AppDb>,
     project_id: Option<i64>,
@@ -152,17 +152,17 @@ pub fn list_repos_by_project(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_all_repos(db: State<AppDb>) -> Result<Vec<Repository>, String> {
     db.list_all_repos().map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_repository(db: State<AppDb>, id: i64) -> Result<Repository, String> {
     db.get_repository(id).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_repository_by_name(db: State<AppDb>, github_name: String) -> Result<Repository, String> {
     db.get_repository_by_name(&github_name)
         .map_err(|e| e.to_string())
@@ -516,13 +516,13 @@ pub fn remove_peer_link(db: State<AppDb>, repo_a_id: i64, repo_b_id: i64) -> Res
 }
 
 /// All explicit peer links in the portfolio, newest first.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_peer_links(db: State<AppDb>) -> Result<Vec<PeerLink>, String> {
     db.list_peer_links().map_err(|e| e.to_string())
 }
 
 /// Every repository explicitly linked as a peer of this one.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_repo_peers(db: State<AppDb>, repo_id: i64) -> Result<Vec<Repository>, String> {
     db.peers_of_repo(repo_id).map_err(|e| e.to_string())
 }

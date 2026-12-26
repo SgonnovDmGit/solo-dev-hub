@@ -20,7 +20,7 @@ pub fn store_pat(db: State<AppDb>, token: String, login: String) -> Result<(), S
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_pat() -> Result<Option<String>, String> {
     keyring_store::get_pat()
 }
@@ -45,7 +45,7 @@ pub fn self_update_supported() -> bool {
 
 // ── Settings commands ─────────────────────────────────────────────────────────
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_setting(db: State<AppDb>, key: String) -> Result<Option<String>, String> {
     db.get_setting(&key).map_err(|e| e.to_string())
 }
@@ -84,7 +84,7 @@ pub fn set_setting(
 
 // ── F-021 Docs viewer commands ───────────────────────────────────────────────
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn read_repo_todo(db: State<AppDb>, repo_id: i64) -> Result<ReadTodoResult, String> {
     let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
     let Some(local_path) = repo.local_path else {
@@ -105,7 +105,7 @@ pub fn read_repo_todo(db: State<AppDb>, repo_id: i64) -> Result<ReadTodoResult, 
     Ok(ReadTodoResult { tasks, warnings })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn read_repo_done(db: State<AppDb>, repo_id: i64) -> Result<ReadDoneResult, String> {
     let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
     let Some(local_path) = repo.local_path else {
@@ -146,7 +146,7 @@ pub fn parse_done_entries_in_period_cmd(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn read_repo_files(
     db: State<AppDb>,
     repo_id: i64,
