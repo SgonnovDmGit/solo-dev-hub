@@ -1930,39 +1930,29 @@ fn tree_with_changes(
     // starting index or block the lock; start clean.
     let _ = std::fs::remove_file(&index.0);
     run_ok_with(git, repo, &["read-tree", base], &idx_opts)?;
+    // One process for the whole list: a chronology start rewrites thousands of
+    // journals (T-000347). Mode 0 removes the path.
+    let mut entries = String::new();
     for (change, path) in changes.iter().zip(&paths) {
-        match &change.content {
-            Some(FileContent::Bytes(bytes)) => {
-                let sha = hash_object_write(git, repo, &change.rel_path, bytes)?;
-                let cacheinfo = format!("100644,{},{}", sha, path);
-                run_ok_with(
-                    git,
-                    repo,
-                    &["update-index", "--add", "--cacheinfo", cacheinfo.as_str()],
-                    &idx_opts,
-                )?;
-            }
+        let (mode, sha) = match &change.content {
+            Some(FileContent::Bytes(bytes)) => (
+                "100644",
+                hash_object_write(git, repo, &change.rel_path, bytes)?,
+            ),
             // An existing blob rides through untouched — no clean filters on
             // bytes that are already clean, and the source mode rides with
             // it: `100755`/`120000` entries stay executable/symlink (T-000257).
-            Some(FileContent::Blob { sha, mode }) => {
-                let cacheinfo = format!("{},{},{}", mode, sha, path);
-                run_ok_with(
-                    git,
-                    repo,
-                    &["update-index", "--add", "--cacheinfo", cacheinfo.as_str()],
-                    &idx_opts,
-                )?;
-            }
-            None => {
-                run_ok_with(
-                    git,
-                    repo,
-                    &["update-index", "--force-remove", "--", path.as_str()],
-                    &idx_opts,
-                )?;
-            }
-        }
+            Some(FileContent::Blob { sha, mode }) => (mode.as_str(), sha.clone()),
+            None => ("0", "0".repeat(40)),
+        };
+        entries.push_str(&format!("{mode} {sha}\t{path}\0"));
+    }
+    if !entries.is_empty() {
+        let update = RunOpts {
+            stdin: Some(entries.as_bytes()),
+            ..idx_opts
+        };
+        run_ok_with(git, repo, &["update-index", "-z", "--index-info"], &update)?;
     }
     Ok(stdout_text(&run_ok_with(
         git,

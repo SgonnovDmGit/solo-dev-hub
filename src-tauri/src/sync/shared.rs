@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod activation_retry;
@@ -2578,8 +2578,87 @@ fn require_compact_addresses(git: &GitBinary, root: &Path, rev: &str) -> Result<
 
 /// Probe a real tree, not `rev:path` (where a bad rev also looks absent).
 /// The return value is a verified, immutable blob suitable for transport.
+/// What a commit carries never changes, so the answer is kept.
 fn protocol_blob(git: &GitBinary, root: &Path, rev: &str) -> Result<Option<String>, String> {
-    Ok(protocol_at(git, root, rev)?.map(|(oid, _)| oid))
+    let key = (root.to_path_buf(), rev.to_owned());
+    if let Some(known) = PROTOCOL_BLOBS.lock().unwrap().get(&key) {
+        return Ok(known.clone());
+    }
+    let blob = protocol_at(git, root, rev)?.map(|(oid, _)| oid);
+    if is_full_oid(rev) {
+        PROTOCOL_BLOBS.lock().unwrap().insert(key, blob.clone());
+    }
+    Ok(blob)
+}
+
+type ProtocolBlobs = HashMap<(PathBuf, String), Option<String>>;
+static PROTOCOL_BLOBS: LazyLock<Mutex<ProtocolBlobs>> = LazyLock::new(Default::default);
+
+fn is_full_oid(rev: &str) -> bool {
+    matches!(rev.len(), 40 | 64) && rev.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Look `protocol_blob` up for many commits in one process (T-000347). Only
+/// plain answers are kept; anything unusual is left to the individual probe.
+fn prime_protocol_blobs(git: &GitBinary, root: &Path, revs: &[&str]) -> Result<(), String> {
+    let wanted: BTreeSet<&str> = {
+        let known = PROTOCOL_BLOBS.lock().unwrap();
+        revs.iter()
+            .copied()
+            .filter(|rev| is_full_oid(rev))
+            .filter(|rev| !known.contains_key(&(root.to_path_buf(), rev.to_string())))
+            .collect()
+    };
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let input: String = wanted
+        .iter()
+        .map(|rev| format!("{rev}\n{rev}:{PROTOCOL_PATH}\n"))
+        .collect();
+    let out = run_with_stdin(
+        git,
+        root,
+        &["cat-file", "--batch-check"],
+        input.into_bytes(),
+    )?;
+    let report = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<_> = report.lines().collect();
+    if !out.status.success() || lines.len() != 2 * wanted.len() {
+        return Ok(());
+    }
+    let mut verified: HashMap<&str, bool> = HashMap::new();
+    for (rev, pair) in wanted.into_iter().zip(lines.chunks(2)) {
+        // An absent path and an unreadable commit look alike without this.
+        if !pair[0].starts_with(&format!("{rev} commit ")) {
+            continue;
+        }
+        let blob = if pair[1].ends_with(" missing") {
+            None
+        } else {
+            let Some((sha, _)) = pair[1].split_once(" blob ") else {
+                continue;
+            };
+            let valid = match verified.get(sha) {
+                Some(valid) => *valid,
+                None => {
+                    let valid =
+                        protocol_blob(git, root, rev).ok().flatten().as_deref() == Some(sha);
+                    verified.insert(sha, valid);
+                    valid
+                }
+            };
+            if !valid {
+                continue;
+            }
+            Some(sha.to_owned())
+        };
+        PROTOCOL_BLOBS
+            .lock()
+            .unwrap()
+            .insert((root.to_path_buf(), rev.to_owned()), blob);
+    }
+    Ok(())
 }
 
 fn protocol_at(

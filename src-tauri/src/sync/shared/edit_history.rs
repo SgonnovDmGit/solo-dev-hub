@@ -591,6 +591,8 @@ pub(super) struct Replay {
     todo_origins: BTreeMap<(String, String), Vec<(i64, String)>>,
     legacy_closures: BTreeMap<String, Vec<LegacyClosure>>,
     policy: Option<WriterPolicy>,
+    tips: BTreeSet<String>,
+    ancestry: std::cell::OnceCell<Ancestry>,
 }
 
 struct WriterPolicy {
@@ -708,6 +710,58 @@ fn legacy_task_closures(
     Ok(closures)
 }
 
+/// The commit graph behind a set of tips. The path-limited log has simplified
+/// parents, and a merge-base process per comparison takes minutes on a long
+/// history.
+struct Ancestry {
+    ids: HashMap<String, usize>,
+    parents: Vec<Vec<usize>>,
+}
+
+impl Ancestry {
+    fn load(git: &GitBinary, root: &Path, tips: &BTreeSet<String>) -> Result<Self, String> {
+        let mut args = vec!["--no-replace-objects", "rev-list", "--parents"];
+        args.extend(tips.iter().map(String::as_str));
+        let graph = git_sync::run_ok(git, root, &args)?;
+        let lines: Vec<Vec<&str>> = text(&graph.stdout)?
+            .lines()
+            .map(|line| line.split_ascii_whitespace().collect())
+            .collect();
+        let mut ids = HashMap::new();
+        for line in &lines {
+            let oid = line.first().ok_or("empty commit in ancestry graph")?;
+            ids.insert(oid.to_string(), ids.len());
+        }
+        let parents = lines
+            .iter()
+            .map(|line| {
+                line[1..]
+                    .iter()
+                    .map(|parent| ids.get(*parent).copied())
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| "incomplete shared ancestry graph".to_string())
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self { ids, parents })
+    }
+
+    /// Whether `b` is `a` or descends from it; `None` for an unknown commit.
+    fn contains(&self, a: &str, b: &str) -> Option<bool> {
+        let (a, b) = (*self.ids.get(a)?, *self.ids.get(b)?);
+        let mut seen = vec![false; self.parents.len()];
+        let mut pending = vec![b];
+        while let Some(id) = pending.pop() {
+            if id == a {
+                return Some(true);
+            }
+            if !std::mem::replace(&mut seen[id], true) {
+                pending.extend(&self.parents[id]);
+            }
+        }
+        Some(false)
+    }
+}
+
 /// Before sharing, an ordinary API sync replaces a local copy with the source
 /// repository's contract. Replaying a superseded local edit as today's winner
 /// would roll that import back. The import itself supplies no author time.
@@ -734,46 +788,16 @@ fn replaced_api_edits(
     if deliveries.is_empty() {
         return Ok(BTreeSet::new());
     }
-    // The path-limited log has simplified parents. Read the actual DAG once
-    // rather than spawning merge-base for every import/edit/tip combination.
-    let mut args = vec!["--no-replace-objects", "rev-list", "--parents"];
-    args.extend(tips.iter().map(String::as_str));
-    let graph = git_sync::run_ok(git, root, &args)?;
-    let parents: HashMap<_, _> = text(&graph.stdout)?
-        .lines()
-        .map(|line| {
-            let mut fields = line.split_ascii_whitespace();
-            let oid = fields.next().ok_or("empty commit in ancestry graph")?;
-            Ok::<_, String>((oid, fields.collect::<Vec<_>>()))
-        })
-        .collect::<Result<_, _>>()?;
+    let ancestry = Ancestry::load(git, root, tips)?;
     let mut edges = HashMap::new();
     let mut ancestor = |a: &str, b: &str| -> Result<bool, String> {
-        if a == b {
-            return Ok(true);
-        }
         let pair = (a.to_owned(), b.to_owned());
         if let Some(result) = edges.get(&pair) {
             return Ok(*result);
         }
-        let mut pending = vec![b];
-        let mut seen = std::collections::HashSet::new();
-        let mut result = false;
-        while let Some(id) = pending.pop() {
-            if id == a {
-                result = true;
-                break;
-            }
-            if seen.insert(id) {
-                pending.extend(
-                    parents
-                        .get(id)
-                        .ok_or("incomplete shared ancestry graph")?
-                        .iter()
-                        .copied(),
-                );
-            }
-        }
+        let result = ancestry
+            .contains(a, b)
+            .ok_or("incomplete shared ancestry graph")?;
         edges.insert(pair, result);
         Ok(result)
     };
@@ -860,7 +884,19 @@ impl Replay {
             todo_origins: BTreeMap::new(),
             legacy_closures: BTreeMap::new(),
             policy: None,
+            tips: tips.clone(),
+            ancestry: Default::default(),
         })
+    }
+
+    fn is_ancestor(&self, git: &GitBinary, root: &Path, a: &str, b: &str) -> Result<bool, String> {
+        if self.ancestry.get().is_none() {
+            let _ = self.ancestry.set(Ancestry::load(git, root, &self.tips)?);
+        }
+        match self.ancestry.get().and_then(|known| known.contains(a, b)) {
+            Some(answer) => Ok(answer),
+            None => git_sync::is_ancestor(git, root, a, b),
+        }
     }
 
     fn scan_scope(
@@ -897,6 +933,8 @@ impl Replay {
                 .map(|(_, path)| path.clone()),
         );
         self.replaced_api_edits = replaced;
+        self.tips = tips.clone();
+        self.ancestry = Default::default();
         let already_covered: BTreeSet<_> = covered.iter().map(|c| c.oid.as_str()).collect();
         self.paths.retain(|path, _| !invalidated.contains(path));
         if invalidated.contains(super::TODO_REL) {
@@ -939,6 +977,12 @@ impl Replay {
             .iter()
             .all(|path| path_in_specs(path, &self.scope));
         let edits = replay_edits(batch, &self.scope, task_pair)?;
+        let parents: Vec<_> = batch
+            .iter()
+            .filter(|commit| commit.is_service_author())
+            .filter_map(|commit| commit.parents.first().map(String::as_str))
+            .collect();
+        super::prime_protocol_blobs(git, root, &parents)?;
         let all: BTreeSet<_> = edits
             .iter()
             .flat_map(|edit| edit.objects.iter().copied())
@@ -1060,7 +1104,7 @@ impl Replay {
                 let mut bound = None;
                 for (t, witness) in witnesses {
                     if bound.is_none_or(|best| *t > best)
-                        && git_sync::is_ancestor(git, root, witness, commit)?
+                        && self.is_ancestor(git, root, witness, commit)?
                     {
                         bound = Some(*t);
                     }
@@ -2367,12 +2411,7 @@ fn recovery_plan_with_files(
             ledger.format = COMPACT_FORMAT_VERSION;
             plan.changes.push(FileChange {
                 rel_path: compact_ledger_path(&path)?.into(),
-                content: Some(committed_bytes(
-                    git,
-                    root,
-                    ledger.serialize()?.into_bytes(),
-                    "100644",
-                )?),
+                content: Some(FileContent::Bytes(ledger.serialize()?.into_bytes())),
             });
         }
     }
@@ -2641,7 +2680,7 @@ fn recovery_plan_with_files(
             &seeds,
             allow_seed_suppression,
             now,
-            |a, b| git_sync::is_ancestor(git, root, a, b),
+            |a, b| replay.is_ancestor(git, root, a, b),
         )?;
         if compact_output {
             union.format = COMPACT_FORMAT_VERSION;
@@ -2907,21 +2946,9 @@ fn recovery_plan_with_files(
             }
         }
         if paired.as_deref() != current {
-            let content = paired
-                .map(|bytes| {
-                    if !write_objects {
-                        return Ok(FileContent::Bytes(bytes));
-                    }
-                    let mode = trees[0]
-                        .get(path)
-                        .or_else(|| trees.iter().find_map(|tree| tree.get(path)))
-                        .map_or("100644", |(mode, _)| mode);
-                    committed_bytes(git, root, bytes, mode)
-                })
-                .transpose()?;
             changes.push(FileChange {
                 rel_path: path.into(),
-                content,
+                content: paired.map(FileContent::Bytes),
             });
         }
         let serialized = union.serialize()?.into_bytes();
@@ -2939,14 +2966,26 @@ fn recovery_plan_with_files(
         if activation.is_none() || !unchanged {
             changes.push(FileChange {
                 rel_path: clock.into(),
-                content: Some(if write_objects {
-                    committed_bytes(git, root, serialized, "100644")?
-                } else {
-                    FileContent::Bytes(serialized)
-                }),
+                content: Some(FileContent::Bytes(serialized)),
             });
         }
         Ok(changes)
+    };
+    // The plan's bytes are committed content already: no filters, and the mode
+    // of the published file.
+    let store = |changes: &mut [FileChange]| {
+        if !write_objects {
+            return Ok(());
+        }
+        store_committed(git, root, changes, |path| {
+            if path.starts_with(crate::sync::edit_clocks::CLOCKS_DIR) {
+                return "100644";
+            }
+            trees
+                .iter()
+                .find_map(|tree| tree.get(path))
+                .map_or("100644", |(mode, _)| mode)
+        })
     };
     // Bound resident content by the projection window, not repository size.
     // All windows contribute to the same plan before any refs can move.
@@ -2963,7 +3002,7 @@ fn recovery_plan_with_files(
                 Err(error) => plan.holds.push(error),
             }
         }
-        Ok::<_, String>(())
+        store(&mut plan.changes)
     };
     for (path, ids) in &path_objects {
         if path_errors.contains_key(*path) {
@@ -2995,6 +3034,7 @@ fn recovery_plan_with_files(
             Ok(changes) => plan.changes.extend(changes),
             Err(error) => plan.holds.push(error),
         }
+        store(&mut plan.changes)?;
     }
     plan.holds.extend(path_errors.into_values());
     if !initial_req_disputes.is_empty() {
@@ -3011,6 +3051,48 @@ fn recovery_plan_with_files(
 
 /// The evidence is based on Git blob bytes, not checkout bytes. Do not run
 /// the caller's worktree clean filters over a projected content/clock pair.
+/// `committed_bytes` for every change that still holds bytes, in one process.
+fn store_committed<'a>(
+    git: &GitBinary,
+    root: &Path,
+    changes: &mut [FileChange],
+    mode: impl Fn(&str) -> &'a str,
+) -> Result<(), String> {
+    let mut pending: Vec<_> = changes
+        .iter_mut()
+        .filter(|change| matches!(change.content, Some(FileContent::Bytes(_))))
+        .collect();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir().map_err(|e| format!("projected shared blobs: {e}"))?;
+    let mut list = String::new();
+    for (index, change) in pending.iter().enumerate() {
+        let Some(FileContent::Bytes(bytes)) = &change.content else {
+            unreachable!("filtered above")
+        };
+        let file = dir.path().join(index.to_string());
+        std::fs::write(&file, bytes).map_err(|e| format!("projected shared blobs: {e}"))?;
+        let file = file.to_str().ok_or("temporary folder is not UTF-8")?;
+        list.push_str(file);
+        list.push('\n');
+    }
+    let args = ["hash-object", "-w", "--no-filters", "--stdin-paths"];
+    let out = super::run_with_stdin(git, root, &args, list.into_bytes())?;
+    let shas: Vec<_> = text(&out.stdout)?.lines().collect();
+    if !out.status.success() || shas.len() != pending.len() || !shas.iter().all(|s| is_oid(s)) {
+        return Err("could not store the projected shared blobs".into());
+    }
+    for (change, sha) in pending.iter_mut().zip(shas) {
+        let path = change.rel_path.to_string_lossy().replace('\\', "/");
+        change.content = Some(FileContent::Blob {
+            sha: sha.into(),
+            mode: mode(&path).into(),
+        });
+    }
+    Ok(())
+}
+
 pub(super) fn committed_bytes(
     git: &GitBinary,
     root: &Path,
