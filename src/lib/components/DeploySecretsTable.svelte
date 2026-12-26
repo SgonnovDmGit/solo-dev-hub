@@ -17,6 +17,7 @@
     splitRepoFullName, type RepoSecret, type EnvironmentSecret,
   } from '$lib/api/github';
   import { encryptSecret } from '$lib/api/secrets-crypto';
+  import { withoutOverride } from '$lib/utils/env-override';
   import type { DeploySecret, DeploySecretRole, SecretBundle } from '$lib/types';
 
   interface Props {
@@ -90,27 +91,45 @@
     }
   }
 
-  async function toggleIncluded(s: DeploySecret) {
-    const willBeIncluded = !s.included;
-    const newOverride = s.override_enabled && willBeIncluded;
-    await upsertDeploySecret(deployEnvId, s.secret_name, s.role ?? 'deploy', willBeIncluded, newOverride);
-    // Optimistic update — no full re-render
-    dbSecrets = dbSecrets.map(x =>
-      x.secret_name === s.secret_name
-        ? { ...x, included: willBeIncluded, override_enabled: newOverride }
-        : x
-    );
-    if (s.included && s.override_enabled && $pat) {
+  /** Store the switches of a row; an override being switched off goes from GitHub first. */
+  async function saveSwitches(s: DeploySecret, included: boolean, override: boolean): Promise<void> {
+    const store = async () => {
+      await upsertDeploySecret(deployEnvId, s.secret_name, s.role ?? 'deploy', included, override);
+      // Optimistic update — no full re-render
+      dbSecrets = dbSecrets.map(x =>
+        x.secret_name === s.secret_name ? { ...x, included, override_enabled: override } : x
+      );
+    };
+    try {
+      if (!s.override_enabled || override || !repo?.github_name) {
+        await store();
+        return;
+      }
       const or = ownerRepo();
-      if (or) {
-        try {
-          await deleteEnvironmentSecret($pat, or.owner, or.repo, envName, s.secret_name);
+      if (!$pat || !or) {
+        addToast($tStore('deploy.githubRequired'), 'error');
+        return;
+      }
+      const token = $pat;
+      await withoutOverride(
+        () => deleteEnvironmentSecret(token, or.owner, or.repo, envName, s.secret_name),
+        async () => {
           envSecretsFromGitHub = envSecretsFromGitHub.filter(e => e.name !== s.secret_name);
+          await store();
           // v0.20.0: record deploy secret event for timeline
           await recordDeploySecretEvent(deployEnvId, repoId, 'env_secret_delete', s.secret_name).catch((e) => console.warn(e));
-        } catch {}
-      }
+        },
+      );
+    } catch (e) {
+      addToast($tStore('deploy.overrideNotRemoved').replace('{0}', s.secret_name).replace('{1}', String(e)), 'error');
+      // The switch was already flipped by the browser: draw the stored state.
+      dbSecrets = dbSecrets.map(x => ({ ...x }));
     }
+  }
+
+  async function toggleIncluded(s: DeploySecret) {
+    const included = !s.included;
+    await saveSwitches(s, included, s.override_enabled && included);
   }
 
   async function changeRole(s: DeploySecret, role: DeploySecretRole) {
@@ -133,23 +152,7 @@
   }
 
   async function toggleOverride(s: DeploySecret) {
-    const next = !s.override_enabled;
-    await upsertDeploySecret(deployEnvId, s.secret_name, s.role ?? 'deploy', s.included, next);
-    // Optimistic update — no full re-render
-    dbSecrets = dbSecrets.map(x =>
-      x.secret_name === s.secret_name ? { ...x, override_enabled: next } : x
-    );
-    if (!next && $pat) {
-      const or = ownerRepo();
-      if (or) {
-        try {
-          await deleteEnvironmentSecret($pat, or.owner, or.repo, envName, s.secret_name);
-          envSecretsFromGitHub = envSecretsFromGitHub.filter(e => e.name !== s.secret_name);
-          // v0.20.0: record deploy secret event for timeline
-          await recordDeploySecretEvent(deployEnvId, repoId, 'env_secret_delete', s.secret_name).catch((e) => console.warn(e));
-        } catch {}
-      }
-    }
+    await saveSwitches(s, s.included, !s.override_enabled);
   }
 
   // v1.6.0 (F-000043 T3): opt-in local persistence of a secret's value.
