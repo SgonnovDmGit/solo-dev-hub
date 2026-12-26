@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { IgnoreFix } from '$lib/types';
 import { refreshProposalsSummary } from '$lib/stores/proposals';
-import type { SyncResult, RequirementInfo, RepoRename, CodexEdgeInfo, PeerChannelInfo, InitDocsOutcome, SyncGlobalClaudeResult, SharedPreflight, SharedMergeResult, SharedDisableResult, ApproveJoinResult, JoinRequest, ProjectStructure, ParticipantActivity, ChronologyStatus } from '$lib/types';
+import type { PublishedHeads, SyncResult, RequirementInfo, RepoRename, CodexEdgeInfo, PeerChannelInfo, InitDocsOutcome, SyncGlobalClaudeResult, SharedPreflight, SharedMergeResult, SharedDisableResult, ApproveJoinResult, JoinRequest, ProjectStructure, ParticipantActivity, ChronologyStatus } from '$lib/types';
 
 
 // ── Requirements sync commands ──────────────────────────────────────────────
@@ -162,4 +162,14 @@ export async function getRepoStructure(repoId: number): Promise<ProjectStructure
 /** Owner: when each participant's install last pushed a sync commit. */
 export async function sharedParticipantsActivity(repoId: number): Promise<ParticipantActivity[]> {
   return invoke<ParticipantActivity[]>('shared_participants_activity', { repoId });
+}
+
+/** Shared repos (`owner/name`) whose branch tips are worth asking GitHub about. */
+export async function listSharedHeadTargets(): Promise<string[]> {
+  return invoke<string[]>('list_shared_head_targets');
+}
+
+/** T-000347: branch tips by repo; the backend skips repos where nothing moved. */
+export async function submitSharedHeads(answers: PublishedHeads[]): Promise<void> {
+  return invoke<void>('submit_shared_heads', { answers });
 }

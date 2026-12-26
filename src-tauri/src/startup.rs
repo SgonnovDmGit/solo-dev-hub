@@ -2,15 +2,58 @@ use crate::db::AppDb;
 use crate::models::RulesRefresh;
 use crate::{commands, sync};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{ipc::Invoke, AppHandle, Manager, Runtime};
-use tokio::sync::{watch, Notify};
+use tokio::sync::{watch, Notify, Semaphore};
 
 static CHRONOLOGY_WAKE: Notify = Notify::const_new();
 
 pub(crate) fn wake_chronology() {
+    sync::shared::quiet::forget();
+    look_now();
+}
+
+/// GitHub shows new commits: start the pass without waiting for the timer.
+pub(crate) fn look_now() {
     CHRONOLOGY_WAKE.notify_one();
+}
+
+/// Each worker spawns Git all the time; one per repository starved the rest of
+/// the app on a portfolio of twenty (T-000347).
+const CHRONOLOGY_SLOTS: usize = 3;
+
+/// Project syncs the user is waiting for. Background checks let them finish.
+static FOREGROUND_SYNCS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) struct ForegroundSync;
+
+impl ForegroundSync {
+    pub(crate) fn start() -> Self {
+        FOREGROUND_SYNCS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for ForegroundSync {
+    fn drop(&mut self) {
+        FOREGROUND_SYNCS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Run `work` off the async threads once a slot is free, first come first served.
+pub(super) async fn in_chronology_slot(
+    slots: Arc<Semaphore>,
+    work: impl FnOnce() + Send + 'static,
+) {
+    let Ok(_slot) = slots.acquire_owned().await else {
+        return;
+    };
+    while FOREGROUND_SYNCS.load(Ordering::SeqCst) > 0 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let _ = tauri::async_runtime::spawn_blocking(work).await;
 }
 
 type ChronologyWorkers = HashMap<i64, tauri::async_runtime::JoinHandle<()>>;
@@ -32,17 +75,21 @@ pub(crate) fn start_chronology_maintenance(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let mut workers = ChronologyWorkers::new();
+        let slots = Arc::new(Semaphore::new(CHRONOLOGY_SLOTS));
         let mut discovery: Option<tauri::async_runtime::JoinHandle<()>> = None;
         loop {
             let db = app.state::<AppDb>();
             let (known, probes): (Vec<_>, Vec<_>) = sync::shared::maintenance_candidates(&db)
                 .into_iter()
                 .partition(|attempt| attempt.known);
-            dispatch_chronology(known, &mut workers, |attempt| {
+            let moved = known
+                .into_iter()
+                .filter(|attempt| !sync::shared::quiet::may_skip(&db, attempt));
+            dispatch_chronology(moved, &mut workers, |attempt| {
                 let app = app.clone();
-                tauri::async_runtime::spawn_blocking(move || {
+                tauri::async_runtime::spawn(in_chronology_slot(slots.clone(), move || {
                     maintain_checkout(&app, attempt);
-                })
+                }))
             });
             // Preserve the ordinary discovery path's serial probes.
             // A slow probe cannot occupy the known-shared workers.
@@ -76,6 +123,8 @@ fn maintain_checkout(app: &AppHandle, attempt: sync::shared::ChronologyAttempt) 
         ))
     };
     let before = enrollment();
+    let known = attempt.clone();
+    let quiet = sync::shared::quiet::key(&db, &known);
     if let Ok(git) = crate::git_ops::shared_git() {
         if sync::shared::run_chronology_observed(&db, &git, attempt, &|repo_id| {
             let _ = app.emit("shared-owner-fetched", repo_id);
@@ -91,6 +140,7 @@ fn maintain_checkout(app: &AppHandle, attempt: sync::shared::ChronologyAttempt) 
             commands::rule_proposals::schedule_index_refresh(app);
             commands::rule_proposals::schedule_pending_rule_deliveries(app);
         }
+        sync::shared::quiet::settle(&db, &known, quiet);
     }
 }
 
@@ -172,6 +222,39 @@ mod tests {
         assert!(tauri::async_runtime::block_on(startup.take_report())
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn background_checks_share_three_slots_and_wait_for_a_manual_sync() {
+        tauri::async_runtime::block_on(async {
+            let slots = Arc::new(Semaphore::new(CHRONOLOGY_SLOTS));
+            let running = Arc::new(AtomicUsize::new(0));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let done = Arc::new(AtomicUsize::new(0));
+            let manual = ForegroundSync::start();
+            let jobs: Vec<_> = (0..20)
+                .map(|_| {
+                    let (running, peak, done) = (running.clone(), peak.clone(), done.clone());
+                    tauri::async_runtime::spawn(in_chronology_slot(slots.clone(), move || {
+                        peak.fetch_max(
+                            running.fetch_add(1, Ordering::SeqCst) + 1,
+                            Ordering::SeqCst,
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                        running.fetch_sub(1, Ordering::SeqCst);
+                        done.fetch_add(1, Ordering::SeqCst);
+                    }))
+                })
+                .collect();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(done.load(Ordering::SeqCst), 0, "the user's sync goes first");
+            drop(manual);
+            for job in jobs {
+                job.await.unwrap();
+            }
+            assert_eq!(done.load(Ordering::SeqCst), 20);
+            assert!(peak.load(Ordering::SeqCst) <= CHRONOLOGY_SLOTS);
+        });
     }
 
     #[test]

@@ -2118,7 +2118,7 @@ fn compact_chronology_unavailable_atomic_keeps_background_v2_import_working() {
 
 #[test]
 #[ignore = "spawns git: slow on Windows; run with --include-ignored"]
-fn compact_chronology_recovers_missing_origin_only_with_independent_deltas() {
+fn compact_chronology_restarts_from_published_files_without_an_origin() {
     use crate::git_sync::{commit_files_onto_rev, FileChange, FileContent};
     use crate::sync::autocommit::{SDH_COMMIT_EMAIL, SDH_COMMIT_NAME};
     use crate::sync::edit_clocks::{
@@ -2178,7 +2178,7 @@ fn compact_chronology_recovers_missing_origin_only_with_independent_deltas() {
             rel_path: rel.into(),
             content: Some(FileContent::Bytes(content)),
         };
-        let version = "{\"app_version\":\"1.25.3\"}\n";
+        let version = "{\"app_version\":\"1.26.9\"}\n";
         let orphan = commit_files_onto_rev(
             &git, root, &old, &[
                 patch(PROTOCOL_PATH, serde_json::to_vec(&serde_json::json!({
@@ -2193,40 +2193,79 @@ fn compact_chronology_recovers_missing_origin_only_with_independent_deltas() {
             root,
             &["push", "-q", "origin", &format!("{orphan}:refs/heads/dev")],
         );
-        let attempt = || fixture_maintain_at_version(&fx.main_db, &git, fx.main_repo, "1.25.3");
+        let attempt = || fixture_maintain_at_version(&fx.main_db, &git, fx.main_repo, "1.26.9");
         let status = || maintenance_status(&fx.main_db, fx.main_repo);
         attempt();
         let protocol =
             parse_protocol(fx.remote_file("dev", PROTOCOL_PATH).unwrap().as_bytes()).unwrap();
+        assert_eq!(protocol.chronology, 3, "{:?}", status());
+        assert_eq!(protocol.baseline_commit, orphan);
+        let new = compact_ledger_path(PATH).unwrap();
+        let text = fx.remote_file("dev", &new).unwrap();
+        let entry = ClockLedger::parse_at(text.as_bytes(), &new)
+            .unwrap()
+            .entries
+            .remove(FILE_KEY)
+            .unwrap();
         if manual {
-            assert_eq!(protocol.chronology, 3, "{:?}", status());
-            assert_eq!(protocol.baseline_commit, orphan);
-            let new = compact_ledger_path(PATH).unwrap();
-            let text = fx.remote_file("dev", &new).unwrap();
-            let entry = ClockLedger::parse_at(text.as_bytes(), &new)
-                .unwrap()
-                .entries
-                .remove(FILE_KEY)
-                .unwrap();
             assert_eq!(entry.t, 1_767_225_600);
             assert!(entry.src.starts_with("m:"));
-            assert_eq!(
-                fx.remote_file("dev", PATH).as_deref(),
-                Some("snapshot data\n")
-            );
-            let published = fx.remote_rev("dev").unwrap();
-            attempt();
-            assert_eq!(status().state, "verified", "{:?}", status());
-            assert_eq!(fx.remote_rev("dev").unwrap(), published);
         } else {
-            assert_eq!(protocol.chronology, 2);
-            assert_eq!(fx.remote_rev("dev").unwrap(), orphan);
-            let status = status();
-            assert_eq!(status.state, "blocked", "{status:?}");
-            assert!(status.detail.unwrap().contains(PATH));
+            // T-000348: nothing proves the time, so the file precedes any edit.
+            assert_eq!((entry.t, entry.src.as_str()), (i64::MIN, "initial"));
         }
+        assert_eq!(
+            fx.remote_file("dev", PATH).as_deref(),
+            Some("snapshot data\n")
+        );
+        let published = fx.remote_rev("dev").unwrap();
+        attempt();
+        assert_eq!(status().state, "verified", "{:?}", status());
+        assert_eq!(fx.remote_rev("dev").unwrap(), published);
         w.check_origin();
     }
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn an_unchanged_repository_is_not_checked_again_after_a_refusal() {
+    let w = World::new();
+    let fx = &w.fx;
+    let root = &fx.main_dir;
+    let git = gb();
+    configure_shared_mode(&fx.main_db, &git, fx.main_repo, true, true).unwrap();
+    write(root, "docs/todo.md", &task_line("T-000001", "seed", "open"));
+    g(root, &["add", "-f", "docs/todo.md"]);
+    // A service commit of a login that is not enrolled can never be replayed.
+    g(
+        root,
+        &[
+            "-c",
+            "user.name=Solo Dev Hub",
+            "-c",
+            "user.email=noreply@solodevhub.app",
+            "commit",
+            "-qm",
+            "chore(sdh-sync): sync shared files",
+            "-m",
+            "SDH-Participant: stranger",
+        ],
+    );
+    g(root, &["push", "-q", "origin", "dev"]);
+    let status = || maintenance_status(&fx.main_db, fx.main_repo);
+    let proofs = || fixture_maintenance_trace(&fx.main_db, &git, fx.main_repo).1;
+    for _ in 0..3 {
+        proofs();
+    }
+    let refused = status();
+    assert_eq!(refused.state, "blocked", "{refused:?}");
+    assert_eq!(proofs(), 0, "the same inputs give the same refusal");
+    assert_eq!(status().detail, refused.detail, "the reason stays visible");
+    let tip = fx.remote_rev("dev").unwrap();
+    let tree = g(root, &["rev-parse", &format!("{tip}^{{tree}}")]);
+    let next = g(root, &["commit-tree", &tree, "-p", &tip, "-m", "ordinary"]);
+    g(root, &["push", "-q", "origin", &format!("{next}:dev")]);
+    assert_eq!(proofs(), 1, "a changed ref is checked again");
 }
 
 #[test]

@@ -33,7 +33,7 @@ impl ChronologyStatus {
 pub(crate) struct ChronologyAttempt {
     pub id: i64,
     pub known: bool,
-    root: PathBuf,
+    pub(super) root: PathBuf,
     generation: u64,
 }
 
@@ -64,6 +64,14 @@ struct VerifiedInput {
 }
 
 type Observation = (ChronologyAttempt, ChronologyStatus, Option<VerifiedInput>);
+
+/// How long an unchanged repository keeps a refusal that took a full history
+/// check. The check is a function of the pinned inputs, so repeating it every
+/// half minute only burns Git processes (T-000347); the limit covers whatever
+/// the key does not name, such as a push the remote refused.
+const REFUSAL_TTL: Duration = Duration::from_secs(600);
+static REFUSED: LazyLock<Mutex<HashMap<i64, (VerifiedInput, ChronologyStatus, Instant)>>> =
+    LazyLock::new(Default::default);
 static STATUS: LazyLock<Mutex<HashMap<i64, Observation>>> = LazyLock::new(Default::default);
 
 // Continue only a requested project pass, never every project discovered by
@@ -106,6 +114,22 @@ pub(super) fn defer_neighbor(repo: &Repository, root: &Path, login: &str, projec
             assignment: repo.project_id,
         },
     );
+}
+
+/// A requested project sync waits for this repository.
+pub(super) fn has_deferred(id: i64) -> bool {
+    DEFERRED.lock().unwrap().keys().any(|(repo, _)| *repo == id)
+}
+
+#[cfg(test)]
+pub(super) fn fixture_verified(attempt: &ChronologyAttempt) {
+    let status = ChronologyStatus {
+        state: "verified",
+        phase: "checkout",
+        detail: None,
+    };
+    let observation = (attempt.clone(), status, None);
+    STATUS.lock().unwrap().insert(attempt.id, observation);
 }
 
 pub(super) fn forget_project(repo: i64, project: i64) {
@@ -428,6 +452,43 @@ fn attempt_with_fetch(
     lifecycle_is_current(id, root, generation) && ss::read_shared_import(db, id).blobs != before
 }
 
+/// The proof succeeded and the remote did not take it: worth another try.
+const NOT_PUBLISHED: &str = "publication failed: ";
+
+/// Progress or a delivery problem, not a verdict on the pinned history.
+fn is_passing(error: &str) -> bool {
+    [
+        edit_history::REPLAY_PENDING,
+        NOT_PUBLISHED,
+        "retry after fetch",
+        "Network: ",
+        "Timeout: ",
+        "Auth: ",
+    ]
+    .iter()
+    .any(|kind| error.contains(kind))
+}
+
+/// Everything a history check reads. `None` when the checkout cannot be named:
+/// such a pass is never remembered.
+fn refusal_input(
+    git: &GitBinary,
+    root: &Path,
+    login: &str,
+    structure: &ProjectStructure,
+    share_specs: bool,
+    import: &ss::SharedImport,
+) -> Option<VerifiedInput> {
+    Some(VerifiedInput {
+        login: login.to_owned(),
+        pinned: pin_enrolled(git, root, structure).ok()?,
+        branch: current_branch(git, root).ok()??,
+        head: git_sync::rev_parse(git, root, "HEAD").ok()??,
+        share_specs,
+        imported: import.blobs.clone(),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run(
     db: &AppDb,
@@ -719,6 +780,24 @@ fn run(
         }
     }
     pass.share_specs = effective_share_specs(db, repo, Some(&structure)).map_err(authority)?;
+    let input = refusal_input(git, root, login, &structure, pass.share_specs, &import);
+    if let Some(input) = &input {
+        let refused = REFUSED.lock().unwrap();
+        if let Some((_, status, _)) = refused
+            .get(&id)
+            .filter(|(key, _, at)| key == input && at.elapsed() < REFUSAL_TTL)
+        {
+            return Err(status.clone());
+        }
+    }
+    let refuse = |status: ChronologyStatus| {
+        let passing = status.detail.as_deref().is_some_and(is_passing);
+        if let Some(input) = input.clone().filter(|_| !passing) {
+            let refusal = (input, status.clone(), Instant::now());
+            REFUSED.lock().unwrap().insert(id, refusal);
+        }
+        status
+    };
     if let Some(previous) = previous.filter(|p| {
         p.login == login
             && p.share_specs == pass.share_specs
@@ -811,8 +890,9 @@ fn run(
                 "origin/{dev}:{PROTOCOL_PATH}: previously published marker is missing"
             )));
         }
-        let published =
-            publish_initial(db, git, &pass, &structure, &pinned, &tip).map_err(proof)?;
+        let published = publish_initial(db, git, &pass, &structure, &pinned, &tip)
+            .map_err(proof)
+            .map_err(&refuse)?;
         if let Some(residue) = residue {
             if !residue
                 .with_room(git, || {
@@ -845,7 +925,7 @@ fn run(
                 && (e.contains("no proven owner activation")
                     || e.contains("no proven owner transition")) =>
         {
-            check_writers(git, root, &structure, &pinned, COMPACT_MIN_VERSION)
+            check_writers(git, root, &structure, &pinned, RESTART_MIN_VERSION)
                 .map_err(|reason| ChronologyStatus::retry("writers", format!("{e}; {reason}")))?;
             let old = marker.as_deref().expect("published old marker");
             match publish_compact(
@@ -854,7 +934,7 @@ fn run(
             .map_err(proof)?
             {
                 CompactPublication::Deferred(reason) => {
-                    return Err(proof(format!("{e}; {reason}")))
+                    return Err(refuse(proof(format!("{e}; {reason}"))))
                 }
                 CompactPublication::Published => {}
             }
@@ -1043,7 +1123,7 @@ fn run(
         require_current_v2_pins(&pinned)?;
         import_incoming_verified(db, git, id, root, Some(&checkout_tip)).map_err(proof)?;
         if let Some(reason) = independent_hold {
-            return Err(proof(reason));
+            return Err(refuse(proof(reason)));
         }
         if pin_enrolled(git, root, &structure).map_err(network)? != pinned {
             return Err(network("enrolled refs moved during verification".into()));
@@ -1068,7 +1148,7 @@ fn run(
             Some(detail) => format!("{reason}; {detail}"),
             None => reason,
         });
-        return Err(status);
+        return Err(refuse(status));
     }
     result
 }
@@ -1811,6 +1891,7 @@ fn publish_initial(
             now,
             None,
             false,
+            Some(canonical),
             None,
         )?
         .into_initial(pinned)?;
@@ -1877,12 +1958,13 @@ fn publish_initial(
         .iter()
         .map(|(next, branch, tip)| (next.as_str(), branch.as_str(), Some(tip.as_str())))
         .collect();
-    let results =
-        git_sync::push_refs_checked_atomic(git, root, REMOTE, &refs).map_err(|e| e.to_string())?;
-    check_push_results(refs.len(), &results)?;
+    git_sync::push_refs_checked_atomic(git, root, REMOTE, &refs)
+        .map_err(|e| e.to_string())
+        .and_then(|results| check_push_results(refs.len(), &results))
+        .map_err(|e| format!("{NOT_PUBLISHED}{e}"))?;
     // A successful push response is not yet a verified checkout. The event
     // is recorded only after the canonical result is re-observed below.
-    git_sync::fetch_shared_heads(git, root).map_err(|e| e.to_string())?;
+    git_sync::fetch_shared_heads(git, root).map_err(|e| format!("{NOT_PUBLISHED}{e}"))?;
     let observed = pin_enrolled(git, root, structure)?;
     if updates
         .iter()
@@ -1946,6 +2028,7 @@ fn publish_compact(
                 .map_err(|e| e.to_string())
                 .and_then(|result| check_push_results(refs.len(), &result))
                 .err()
+                .map(|e| format!("{NOT_PUBLISHED}{e}"))
         }
         Err(e) => Some(e.clone()),
     };
@@ -2025,6 +2108,7 @@ fn prepare_compact<'a>(
             scope.clone(),
             enrolled.clone(),
             origin,
+            origin.is_none().then_some(canonical),
         )?;
         let existing = git_sync::show_file(git, root, tip, ".gitattributes")?;
         let existing = existing

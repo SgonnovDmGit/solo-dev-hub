@@ -467,22 +467,21 @@ pub fn sync_project(
     focus_repo: Option<i64>,
     automatic: Option<bool>,
 ) -> Result<SyncResult, String> {
-    let result = sync::run_project_sync_observed(
-        &db,
-        project_id,
-        focus_repo,
-        automatic.unwrap_or(false),
-        &|observation| match observation {
-            sync::ProjectSyncObservation::Stage(stage) => {
-                if let Some(repo_id) = focus_repo {
-                    let _ = app.emit("repo-sync-stage", (repo_id, stage));
+    let automatic = automatic.unwrap_or(false);
+    let _foreground = (!automatic).then(crate::startup::ForegroundSync::start);
+    let result =
+        sync::run_project_sync_observed(&db, project_id, focus_repo, automatic, &|observation| {
+            match observation {
+                sync::ProjectSyncObservation::Stage(stage) => {
+                    if let Some(repo_id) = focus_repo {
+                        let _ = app.emit("repo-sync-stage", (repo_id, stage));
+                    }
+                }
+                sync::ProjectSyncObservation::OwnerFetched(repo_id) => {
+                    let _ = app.emit("shared-owner-fetched", repo_id);
                 }
             }
-            sync::ProjectSyncObservation::OwnerFetched(repo_id) => {
-                let _ = app.emit("shared-owner-fetched", repo_id);
-            }
-        },
-    );
+        });
     crate::commands::rule_proposals::schedule_index_refresh(&app);
     crate::commands::rule_proposals::schedule_pending_rule_deliveries(&app);
     crate::commands::rule_proposals::schedule_auto_decisions(&app);
@@ -1200,7 +1199,7 @@ pub(crate) fn peer_channels_for(
 /// codex svod is delivered to which consumer repo, on which lane, to what inbox,
 /// with a file count. Covers both directions: this project's incoming codices
 /// and (if it IS a codex) its outgoing consumers.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_codex_edges(db: State<AppDb>, project_id: i64) -> Result<Vec<CodexEdgeInfo>, String> {
     codex_edges_for(&db, project_id)
 }
@@ -1402,12 +1401,12 @@ fn confirm_row(
 
 // ── Rename log (F-033) ────────────────────────────────────────────────────────
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_rename_history(db: State<AppDb>) -> Result<Vec<RepoRename>, String> {
     db.list_all_renames().map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_renames_for_repo(db: State<AppDb>, repo_id: i64) -> Result<Vec<RepoRename>, String> {
     db.list_renames_for_repo(repo_id).map_err(|e| e.to_string())
 }
@@ -1975,7 +1974,7 @@ mod tests {
 
 // ── T-000137: per-repo auto-commit branch selector ────────────────────────────
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_autocommit_branch(db: State<AppDb>, repo_id: i64) -> Result<Option<String>, String> {
     db.get_autocommit_branch(repo_id).map_err(|e| e.to_string())
 }
@@ -2094,7 +2093,7 @@ pub fn sync_tasks_for_repo_cmd(
     Ok(result)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn read_tasks_from_db(
     db: State<AppDb>,
     repo_id: i64,
@@ -2103,7 +2102,7 @@ pub fn read_tasks_from_db(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn read_done_from_db(
     db: State<AppDb>,
     repo_id: i64,

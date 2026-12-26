@@ -149,6 +149,20 @@ pub(crate) fn shared_chronology_status(db: State<AppDb>, repo_id: i64) -> shared
     shared::maintenance_status(&db, repo_id)
 }
 
+/// The shared repositories the frontend asks GitHub about in one query.
+#[tauri::command(async)]
+pub fn list_shared_head_targets(db: State<AppDb>) -> Vec<String> {
+    shared::quiet::targets(&db)
+}
+
+/// Its answer. Only a hint where to look: nothing is published on its strength.
+#[tauri::command]
+pub fn submit_shared_heads(answers: Vec<shared::quiet::PublishedHeads>) {
+    if shared::quiet::observe(answers) {
+        crate::startup::look_now();
+    }
+}
+
 #[tauri::command(async)]
 pub fn list_join_requests(db: State<AppDb>, repo_id: i64) -> Result<Vec<JoinRequest>, String> {
     shared::list_join_requests(&db, cached_git().as_ref(), repo_id)

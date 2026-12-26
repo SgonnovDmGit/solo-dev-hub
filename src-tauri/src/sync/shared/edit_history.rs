@@ -275,6 +275,28 @@ impl RecoveredPath {
         ledger: &ClockLedger,
         now: i64,
     ) -> Result<Option<Vec<u8>>, String> {
+        let projected = self.compose(path, current, alternatives, ledger, now)?;
+        if kind_for_path(path).is_some() {
+            Self::verify_document(
+                path,
+                projected.as_deref().unwrap_or_default(),
+                ledger,
+                now,
+                false,
+            )?;
+        }
+        Ok(projected)
+    }
+
+    /// The projection before its keys are checked against the ledger.
+    fn compose<'a>(
+        &self,
+        path: &str,
+        current: Option<&[u8]>,
+        alternatives: impl IntoIterator<Item = Result<Cow<'a, [u8]>, String>>,
+        ledger: &ClockLedger,
+        now: i64,
+    ) -> Result<Option<Vec<u8>>, String> {
         use crate::sync::edit_clocks::FILE_KEY;
         let Some(kind) = kind_for_path(path) else {
             if ledger.tombstone(FILE_KEY, now).is_some() {
@@ -343,7 +365,6 @@ impl RecoveredPath {
             }
         }
         text = apply_occurrences(text)?;
-        Self::verify_document(path, text.as_bytes(), ledger, now, false)?;
         if current == Some(text.as_bytes()) {
             Ok(current.map(<[u8]>::to_vec))
         } else if current.is_none() && text.is_empty() {
@@ -363,23 +384,31 @@ impl RecoveredPath {
         now: i64,
         recovered_only: bool,
     ) -> Result<(), String> {
+        match Self::unbound_keys(path, content, ledger, now, recovered_only)?.first() {
+            Some(key) => Err(format!(
+                "{path}: bytes do not bind edit clock for {key}; run shared sync"
+            )),
+            None => Ok(()),
+        }
+    }
+
+    fn unbound_keys(
+        path: &str,
+        content: &[u8],
+        ledger: &ClockLedger,
+        now: i64,
+        recovered_only: bool,
+    ) -> Result<Vec<String>, String> {
         use crate::sync::edit_clocks::STRUCTURE_KEY;
+        let mut unbound = Vec::new();
         let projected = committed_edit_delta(path, None, Some(content), (b"", b""), 0)?;
-        let row_of_field = |key: &str| {
-            let (row, suffix) = key.rsplit_once('.')?;
-            let subordinate = matches!(suffix, "s" | "m")
-                || suffix
-                    .strip_prefix('f')
-                    .is_some_and(|n| n.parse::<usize>().is_ok());
-            (row.starts_with("r:") && subordinate).then(|| row.to_owned())
-        };
         for (key, winner) in &ledger.entries {
             if recovered_only && !is_recovered_entry(winner) {
                 continue;
             }
             let actual = projected.get(key);
             if actual.is_none()
-                && row_of_field(key).is_some_and(|row| ledger.tombstone(&row, now).is_some())
+                && row_of_field(key).is_some_and(|row| ledger.tombstone(row, now).is_some())
             {
                 continue;
             }
@@ -395,12 +424,159 @@ impl RecoveredPath {
                 && (key == STRUCTURE_KEY
                     || (key.starts_with("r:") && row_of_field(key).is_none() && actual.is_some()));
             if !bind && !composed {
-                return Err(format!(
-                    "{path}: bytes do not bind edit clock for {key}; run shared sync"
-                ));
+                unbound.push(key.clone());
             }
         }
-        Ok(())
+        Ok(unbound)
+    }
+}
+
+/// The baseline stamp: published before any provable edit.
+fn settled(h: String, t: i64) -> ClockEntry {
+    ClockEntry {
+        del: h.is_empty(),
+        h,
+        t,
+        src: "initial".into(),
+    }
+}
+
+/// The row a field, section or marker key belongs to. A row without a number is
+/// keyed by its text, which can hold dots of its own.
+fn row_of_field(key: &str) -> Option<&str> {
+    let (row, suffix) = key.rsplit_once('.')?;
+    let subordinate = matches!(suffix, "s" | "m")
+        || suffix
+            .strip_prefix('f')
+            .is_some_and(|n| n.parse::<usize>().is_ok());
+    (row.starts_with("r:") && subordinate).then_some(row)
+}
+
+/// The row key stands for the whole row: its fields move together.
+fn key_group(key: &str) -> &str {
+    row_of_field(key).unwrap_or(key)
+}
+
+/// Give one row, heading or paragraph the value of the first published copy
+/// that has it, or delete it when none does.
+fn settle_group(ledger: &mut ClockLedger, name: &str, copies: &[ClockLedger]) {
+    let old: Vec<_> = ledger
+        .entries
+        .iter()
+        .filter(|(key, _)| key_group(key) == name)
+        .map(|(key, entry)| (key.clone(), entry.t))
+        .collect();
+    let t = old.iter().map(|(_, t)| *t).max().unwrap_or(i64::MIN) + 1;
+    let copy = copies.iter().find(|copy| copy.get(name).is_some());
+    for (key, _) in old {
+        if copy.is_none_or(|copy| copy.get(&key).is_none()) {
+            ledger.stamp(&key, settled(String::new(), t));
+        }
+    }
+    for (key, entry) in copy.iter().flat_map(|copy| &copy.entries) {
+        if key_group(key) == name {
+            ledger.stamp(key, settled(entry.h.clone(), t));
+        }
+    }
+}
+
+/// A chronology epoch starts from what is already published. `copies` lists
+/// every enrolled copy, the owner's first, so each installation agrees.
+fn adopt_published(path: &str, ledger: &mut ClockLedger, copies: &[ClockLedger]) {
+    // Entries that only transport ever carried precede every real edit. The
+    // owner's copy decides the notes; rows and files survive from any copy,
+    // rows along with the headings they stand under.
+    let mut sections = BTreeSet::new();
+    for (key, value) in copies.iter().flat_map(|copy| &copy.entries) {
+        if key.starts_with("r:") && ledger.get(key).is_none() {
+            ledger.stamp(key, settled(value.h.clone(), i64::MIN));
+        }
+        if key.ends_with(".s") && ledger.get(key_group(key)).is_some_and(|row| !row.del) {
+            sections.insert(value.h.clone());
+        }
+    }
+    for (index, copy) in copies.iter().enumerate() {
+        for (key, value) in &copy.entries {
+            if key == STRUCTURE_KEY || ledger.get(key).is_some() {
+                continue;
+            }
+            let kept = index == 0
+                || key == FILE_KEY
+                || key
+                    .strip_prefix("h:")
+                    .is_some_and(|name| sections.contains(&value_hash(name.as_bytes())));
+            let hash = if kept { value.h.clone() } else { String::new() };
+            ledger.stamp(key, settled(hash, i64::MIN));
+        }
+    }
+    // An unstamped edit or removal already reached every copy: old evidence
+    // must not bring back a value nobody publishes. A composed row has no hash
+    // of its own. SDH itself renders the bug list's skeleton.
+    let rendered = path == super::BUGS_REL;
+    let stale: BTreeSet<_> = ledger
+        .entries
+        .iter()
+        .filter(|(key, _)| *key != STRUCTURE_KEY)
+        .filter(|(key, entry)| {
+            let row = key.starts_with("r:");
+            if entry.del {
+                return rendered && !row && copies.iter().any(|copy| copy.get(key).is_some());
+            }
+            let composed = row && key_group(key) == key.as_str();
+            !copies.iter().any(|copy| {
+                copy.get(key)
+                    .is_some_and(|value| composed || value.h == entry.h)
+            })
+        })
+        .map(|(key, _)| key_group(key).to_owned())
+        .collect();
+    for name in stale {
+        // A deleted row can keep its last field stamps.
+        if ledger.get(&name).is_none_or(|entry| !entry.del) || rendered {
+            settle_group(ledger, &name, copies);
+        }
+    }
+}
+
+/// Where history cannot prove a value, keep the published one instead of
+/// refusing the whole repository. Only the unproved entries are settled.
+fn settle_published(
+    path: &str,
+    ledger: &mut ClockLedger,
+    published: &[Option<Cow<'_, [u8]>>],
+    copies: &[ClockLedger],
+    now: i64,
+    compose: impl Fn(&ClockLedger) -> Result<Option<Vec<u8>>, String>,
+) -> Result<Option<Vec<u8>>, String> {
+    if kind_for_path(path).is_none() {
+        let bytes = published.iter().flatten().next();
+        let t = ledger.get(FILE_KEY).map_or(i64::MIN, |e| e.t + 1);
+        let hash = bytes.map(|b| value_hash(b)).unwrap_or_default();
+        ledger.stamp(FILE_KEY, settled(hash, t));
+        return Ok(bytes.map(|b| b.to_vec()));
+    }
+    let mut done = BTreeSet::new();
+    loop {
+        let projected = compose(ledger)?;
+        let content = projected.as_deref().unwrap_or_default();
+        let unbound = RecoveredPath::unbound_keys(path, content, ledger, now, false)?;
+        let Some(first) = unbound.first() else {
+            return Ok(projected);
+        };
+        let groups: BTreeSet<_> = unbound
+            .iter()
+            .map(|key| key_group(key).to_owned())
+            .filter(|name| !done.contains(name))
+            .collect();
+        if groups.is_empty() {
+            return Err(format!(
+                "{path}: published copies do not settle edit clock for {first}"
+            ));
+        }
+        for name in groups {
+            settle_group(ledger, &name, copies);
+            done.insert(name);
+        }
     }
 }
 
@@ -1394,6 +1570,7 @@ pub(super) fn recovery_changes(
         activation,
         allow_seed_suppression,
         None,
+        None,
     )?
     .require_complete()
 }
@@ -1527,6 +1704,7 @@ fn verify_initial_disputes(
         false,
         false,
         None,
+        None,
     )?;
     if !plan.holds.is_empty() || plan.initial_req_disputes.keys().ne(disputes.bodies.iter()) {
         return Err("disputed REQs disagree with the enrolled Git histories".into());
@@ -1655,6 +1833,7 @@ pub(super) fn published_recovery_plan(
     now: i64,
     activation: Option<&ActivationOrigin>,
     allow_seed_suppression: bool,
+    settle: Option<&str>,
     local_writer: Option<&OwnerPrimaries<'_>>,
 ) -> Result<HistoryPlan, String> {
     recovery_plan(
@@ -1670,6 +1849,7 @@ pub(super) fn published_recovery_plan(
         allow_seed_suppression,
         true,
         false,
+        settle,
         local_writer,
     )
 }
@@ -1699,6 +1879,7 @@ pub(super) fn verify_snapshot(
             origin.transition.is_some() || origin.independent(),
             false,
             false,
+            None,
             None,
         )?
         .require_complete()
@@ -1751,6 +1932,7 @@ pub(super) fn local_clock_repair(
         false,
         false,
         None,
+        None,
     )?
     .require_complete()?;
     if changes.iter().any(|change| {
@@ -1772,6 +1954,7 @@ pub(super) fn compact_changes(
     scope: Vec<String>,
     enrolled: BTreeSet<String>,
     origin: Option<&ActivationOrigin>,
+    settle: Option<&str>,
 ) -> Result<Vec<FileChange>, String> {
     recovery_plan(
         git,
@@ -1786,6 +1969,7 @@ pub(super) fn compact_changes(
         true,
         true,
         true,
+        settle,
         None,
     )?
     .require_complete()
@@ -1942,6 +2126,7 @@ pub(super) fn published_files(
         false,
         false,
         None,
+        None,
         Some(&mut files),
     )?;
     Ok(files)
@@ -1960,6 +2145,7 @@ fn recovery_plan(
     allow_seed_suppression: bool,
     write_objects: bool,
     compact_output: bool,
+    settle: Option<&str>,
     local_writer: Option<&OwnerPrimaries<'_>>,
 ) -> Result<HistoryPlan, String> {
     recovery_plan_with_files(
@@ -1975,6 +2161,7 @@ fn recovery_plan(
         allow_seed_suppression,
         write_objects,
         compact_output,
+        settle,
         local_writer,
         None,
     )
@@ -1993,6 +2180,7 @@ fn recovery_plan_with_files(
     allow_seed_suppression: bool,
     write_objects: bool,
     compact_output: bool,
+    settle: Option<&str>,
     local_writer: Option<&OwnerPrimaries<'_>>,
     mut files: Option<&mut PublishedFiles>,
 ) -> Result<HistoryPlan, String> {
@@ -2051,9 +2239,13 @@ fn recovery_plan_with_files(
             ))
         })
         .transpose()?;
-    let checkpoint = key
+    // The owner's commit that started the epoch carries its baseline.
+    let restart = key.compact.as_ref().filter(|origin| origin.independent);
+    let epoch = key
         .transition
         .as_deref()
+        .or(restart.map(|origin| origin.oid.as_str()));
+    let checkpoint = epoch
         .map(|rev| super::ls_tree_with_modes(git, root, rev, &key.scope))
         .transpose()?;
     let cutover = allow_seed_suppression && checkpoint.is_none();
@@ -2106,11 +2298,20 @@ fn recovery_plan_with_files(
                     if compact && super::req_lanes::historical_delta(&ledger.file, [location]) {
                         return Ok(());
                     }
+                    if key.independent && !compact && settle.is_some() {
+                        // A restart carries no unproved clock over.
+                        if index == 0 {
+                            plan.changes.push(FileChange {
+                                rel_path: location.into(),
+                                content: None,
+                            });
+                        }
+                        return Ok(());
+                    }
                     // The owner also stamped managed root files and private-to-owner
                     // rule files. Convert their metadata on the branch that already
                     // carries it, without sourcing or publishing document contents.
                     if activation.is_some()
-                        && !key.independent
                         && clocked_path(&ledger.file, &all_shared)
                         && !clocked_path(&ledger.file, &key.scope)
                     {
@@ -2193,7 +2394,7 @@ fn recovery_plan_with_files(
             .iter()
             .copied()
             .zip(&trees)
-            .chain(key.transition.as_deref().zip(checkpoint.as_ref()))
+            .chain(epoch.zip(checkpoint.as_ref()))
         {
             if let Some((mode, oid)) = tree.get(path) {
                 if !matches!(mode.as_str(), "100644" | "100755") {
@@ -2247,6 +2448,9 @@ fn recovery_plan_with_files(
     let mut project = |path: &str, contents: Option<&BTreeMap<String, Vec<u8>>>| {
         let evidence = resolved(path)?;
         let mut changes = Vec::new();
+        let first_activation = activation.is_none() && !compact_output;
+        // An epoch starting now adopts what the enrolled copies publish.
+        let settles = settle.is_some() && (first_activation || cutover);
         let clock = if compact_output {
             compact_ledger_path(path)?
         } else {
@@ -2256,12 +2460,14 @@ fn recovery_plan_with_files(
         };
         let mut ledgers = Vec::new();
         if let Some(checkpoint) = &checkpoint {
-            ledgers.extend(read_pair(checkpoint, path, false)?);
+            ledgers.extend(read_pair(checkpoint, path, restart.is_some())?);
         }
         let mut oids = Vec::new();
         for tree in &trees {
             if checkpoint.is_none() && !cutover {
                 ledgers.extend(read_pair(tree, path, compact)?);
+            } else if settles && key.independent {
+                // The old journals are neither evidence nor an obstacle.
             } else if key.independent && !compact {
                 // Old journal bytes are diagnostics only. A tombstone with
                 // no independent deletion evidence cannot move to v3.
@@ -2328,7 +2534,6 @@ fn recovery_plan_with_files(
             None => load_blobs(git, root, vec![oid])
                 .map(|mut batch| Cow::Owned(batch.remove(oid).unwrap())),
         };
-        let first_activation = activation.is_none() && !compact_output;
         if first_activation
             && uses_whole_file_clock(path)
             && evidence.winners.is_empty()
@@ -2343,6 +2548,9 @@ fn recovery_plan_with_files(
                         continue;
                     }
                     if observed.is_some() {
+                        if settle.is_some() {
+                            continue;
+                        }
                         return Err(disagreement());
                     }
                     // A newly enrolled branch may never have received this file.
@@ -2384,6 +2592,9 @@ fn recovery_plan_with_files(
                                 })
                         });
                     if !exact_unproven_removal {
+                        if settle.is_some() {
+                            continue;
+                        }
                         return Err(disagreement());
                     }
                     removals.insert((*tip).to_string(), removal.to_owned());
@@ -2413,7 +2624,10 @@ fn recovery_plan_with_files(
                 ledgers.push(baseline);
             }
         }
-        if ledgers.is_empty() && evidence.winners.is_empty() {
+        if ledgers.is_empty()
+            && evidence.winners.is_empty()
+            && !(settles && oids.iter().any(Option::is_some))
+        {
             if (checkpoint.is_some() || cutover) && oids.iter().any(Option::is_some) {
                 return Err(format!(
                     "{path}: no proven edit clocks after v2; run shared sync"
@@ -2432,7 +2646,7 @@ fn recovery_plan_with_files(
         if compact_output {
             union.format = COMPACT_FORMAT_VERSION;
         }
-        if key.independent && !compact {
+        if key.independent && !compact && !settles {
             for (tip, oid) in tips.iter().zip(&oids) {
                 let Some(oid) = oid else { continue };
                 let value = load(oid)?;
@@ -2466,7 +2680,7 @@ fn recovery_plan_with_files(
             .collect::<BTreeSet<_>>();
         let candidates: Vec<_> = candidates
             .into_iter()
-            .filter(|oid| Some(*oid) != oids[0])
+            .filter(|oid| settles || Some(*oid) != oids[0])
             .collect();
         let current = current.as_deref();
         if first_activation && uses_whole_file_clock(path) {
@@ -2482,7 +2696,28 @@ fn recovery_plan_with_files(
                     .h = hash;
             }
         }
-        let project_union = |union: &ClockLedger| {
+        let published = if settles {
+            let mut order = vec![settle.expect("settling")];
+            order.extend(
+                key.tips
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|t| Some(*t) != settle),
+            );
+            order
+                .into_iter()
+                .filter_map(|tip| tips.iter().position(|t| *t == tip))
+                .map(|i| oids[i].map(load).transpose())
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
+        // Every branch starts the epoch from the same layout.
+        let base = match published.iter().flatten().next() {
+            Some(bytes) if kind_for_path(path).is_some() => Some(bytes.as_ref()),
+            _ => current,
+        };
+        let project_union = |union: &ClockLedger, checked: bool| {
             let alternatives = candidates.iter().map(|oid| {
                 let bytes = load(oid)?;
                 match kind_for_path(path) {
@@ -2492,9 +2727,28 @@ fn recovery_plan_with_files(
                     _ => Ok(bytes),
                 }
             });
-            evidence.project_recovered(path, current, alternatives, union, now)
+            if checked {
+                evidence.project_recovered(path, base, alternatives, union, now)
+            } else {
+                evidence.compose(path, base, alternatives, union, now)
+            }
         };
-        let mut paired = project_union(&union)?;
+        let copies = published
+            .iter()
+            .flatten()
+            .map(|bytes| committed_edit_delta(path, None, Some(bytes), (b"", b""), 0))
+            .collect::<Result<Vec<_>, _>>()?;
+        if settles {
+            adopt_published(path, &mut union, &copies);
+        }
+        let mut paired = match project_union(&union, true) {
+            Err(_) if settles => {
+                settle_published(path, &mut union, &published, &copies, now, |ledger| {
+                    project_union(ledger, false)
+                })?
+            }
+            result => result?,
+        };
         // Old detached deliveries could retain a writer binding to a private
         // parent. A unanimous published value with a newer matching claim
         // must survive until its introduction can be proved. The claim itself
@@ -2555,6 +2809,12 @@ fn recovery_plan_with_files(
                             break;
                         }
                     }
+                    if !proved && settles {
+                        let mut adopted = claim.clone();
+                        adopted.src = "initial".into();
+                        restored |= union.stamp(field, adopted);
+                        continue;
+                    }
                     if !proved {
                         return Err(format!(
                             "{path}: missing writer introduction for agreed field {field}"
@@ -2563,7 +2823,7 @@ fn recovery_plan_with_files(
                 }
             }
             if restored {
-                paired = project_union(&union)?;
+                paired = project_union(&union, true)?;
             }
         }
         if let Some(bytes) = paired
@@ -3777,6 +4037,7 @@ mod tests {
                 None,
                 false,
                 None,
+                None,
             )
             .unwrap()
         };
@@ -4080,6 +4341,7 @@ mod tests {
                 false,
                 false,
                 None,
+                None,
             )
             .unwrap()
             .require_complete()
@@ -4239,6 +4501,7 @@ mod tests {
                 600,
                 Some(&origin),
                 true,
+                None,
                 writer,
             )
             .unwrap()
@@ -4348,6 +4611,7 @@ mod tests {
             vec![path.into(), crate::sync::edit_clocks::CLOCKS_DIR.into()],
             BTreeSet::from(["owner".into(), "helper".into()]),
             Some(&recovered),
+            None,
         )
         .unwrap();
         assert!(compact
@@ -4478,6 +4742,7 @@ mod tests {
                     false,
                     false,
                     None,
+                    None,
                 )
                 .unwrap()
                 .require_complete()
@@ -4519,6 +4784,73 @@ mod tests {
             project(historical_values(kind_for_path(path).unwrap(), source, &clocks).unwrap()),
             wanted.as_bytes()
         );
+    }
+
+    /// T-000348: what a new epoch adopts from the published copies.
+    #[test]
+    fn a_new_epoch_publishes_nothing_that_no_copy_has() {
+        let path = "docs/todo.md";
+        let row =
+            |id: &str, text: &str| format!("- [ ] {id} | {text} | 1 | low | open | 2026-12-01\n");
+        let of = |text: &str| {
+            committed_edit_delta(path, None, Some(text.as_bytes()), (b"", b""), 0).unwrap()
+        };
+        let owner = format!(
+            "Owner note.\n\n## v1.0.0\n\n{}- | Verification v1.33.1: all green\n",
+            row("T-000001", "fixed text")
+        );
+        let helper = format!(
+            "Helper note.\n\n## v1.0.0\n\n{}\n## v2.0.0\n\n{}",
+            row("T-000001", "fixed text"),
+            row("T-500001", "only here")
+        );
+        let mut ledger = ClockLedger::new(path);
+        // The first writing had a stray separator, so its fields are shifted.
+        for (text, t) in [
+            (row("T-000001", "bad | text"), 100),
+            (
+                format!("## v0.9.0\n\n{}", row("T-000009", "closed without a stamp")),
+                100,
+            ),
+            ("- | Verification v1.33.1: all green\n".to_owned(), 100),
+        ] {
+            for (key, entry) in of(&text).entries {
+                ledger.stamp(&key, ClockEntry { t, ..entry });
+            }
+        }
+        let copies = [of(&owner), of(&helper)];
+        adopt_published(path, &mut ledger, &copies);
+        let live = |text: &str| {
+            of(text)
+                .entries
+                .keys()
+                .filter(|key| *key != STRUCTURE_KEY)
+                .all(|key| ledger.get(key).is_some_and(|entry| !entry.del))
+        };
+        assert!(live(&owner), "{ledger:?}");
+        assert!(live(&format!(
+            "## v2.0.0\n\n{}",
+            row("T-500001", "only here")
+        )));
+        assert!(
+            !live("Helper note.\n"),
+            "the owner's copy decides the notes"
+        );
+        for gone in ["r:T-000009", "h:v0.9.0", "r:T-000001.f6"] {
+            assert!(ledger.get(gone).is_none_or(|entry| entry.del), "{gone}");
+        }
+        for copy in &copies {
+            for (key, entry) in &copy.entries {
+                let known = ledger.get(key);
+                if key.contains(".f") && known.is_some_and(|e| !e.del) {
+                    assert_eq!(known.unwrap().h, entry.h, "{key}");
+                }
+            }
+        }
+        // Both installations, whatever the branch, settle alike.
+        let settled = ledger.clone();
+        adopt_published(path, &mut ledger, &copies);
+        assert_eq!(ledger.entries, settled.entries);
     }
 
     #[test]

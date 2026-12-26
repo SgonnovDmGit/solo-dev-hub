@@ -6,6 +6,7 @@
   import { get } from 'svelte/store';
   import { loadSettings, pat } from '$lib/stores/settings';
   import { startTopologyEvidence } from '$lib/stores/topology-evidence';
+  import { startSharedHeads } from '$lib/stores/shared-heads';
   import { initUiScale } from '$lib/ui-scale';
   import { loadProjects } from '$lib/stores/projects';
   import { startAutoSyncTimer } from '$lib/stores/autosync';
@@ -116,6 +117,7 @@
     await initLocale();
     await loadSettings();
     startTopologyEvidence();
+    startSharedHeads();
     await initUiScale();
     await Promise.all([loadProjects(), loadAllRepos(), refreshShared()]);
     // T-000207: the startup rule delivery (after a seed that changed the bundle)

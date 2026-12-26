@@ -278,6 +278,12 @@ export interface ApproveJoinResult {
 }
 
 /** Read-only outcome of the latest repository maintenance attempt. */
+/** Branch tips of one repo as GitHub reports them: branch name to commit id. */
+export interface PublishedHeads {
+  repo: string;
+  heads: Record<string, string>;
+}
+
 export interface ChronologyStatus {
   state: 'verified' | 'retrying' | 'blocked';
   phase: 'fetch' | 'enrollment' | 'writers' | 'proof' | 'checkout';

@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 mod activation_retry;
 pub(super) mod exchange;
 mod maintenance;
+pub(crate) mod quiet;
 pub(super) use maintenance::verify_bound_origin;
 pub(super) mod req_lanes;
 #[cfg(test)]
@@ -7695,6 +7696,7 @@ fn repair_published_history(
             Some(&origin),
             false,
             None,
+            None,
         )?;
         blockers.is_empty()
             && (compact_ready
@@ -7776,6 +7778,7 @@ fn repair_published_history(
             now,
             Some(&origin),
             v2 || upgrade,
+            upgrade.then_some(dev.as_str()),
             Some(&local_writer),
         )?;
         let blocked = !planned.holds.is_empty();
@@ -14107,6 +14110,8 @@ const CHRONOLOGY_MIN_VERSION: &str = "1.25.0";
 const CLOCK_PATH_MIN_VERSION: &str = "1.25.1";
 const HISTORY_REPAIR_MIN_VERSION: &str = "1.25.2";
 const COMPACT_MIN_VERSION: &str = "1.25.3";
+/// Reads the baseline that an independent restart carries (T-000348).
+const RESTART_MIN_VERSION: &str = "1.26.9";
 
 fn clock_migration_allowed(
     git: &GitBinary,

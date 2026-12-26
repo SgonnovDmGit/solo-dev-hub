@@ -7,6 +7,32 @@ use std::collections::HashMap;
 use std::path::Path;
 
 impl AppDb {
+    /// Changes whenever anything a background pass publishes about projects does:
+    /// the rows themselves, not their history (T-000347).
+    pub fn background_fingerprint(&self) -> SqlResult<u64> {
+        use std::hash::{Hash, Hasher};
+        let conn = self.conn.lock().unwrap();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for sql in [
+            "SELECT * FROM projects ORDER BY id",
+            "SELECT * FROM repositories ORDER BY id",
+            "SELECT * FROM peer_links ORDER BY repo_a_id, repo_b_id",
+            "SELECT * FROM project_microservices ORDER BY 1, 2",
+            "SELECT key, value FROM settings WHERE key IN ('github_login', 'shared_admin_verified') ORDER BY key",
+        ] {
+            let mut stmt = conn.prepare(sql)?;
+            let columns = stmt.column_count();
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                for column in 0..columns {
+                    format!("{:?}", row.get_ref(column)?).hash(&mut hasher);
+                }
+            }
+            sql.hash(&mut hasher);
+        }
+        Ok(hasher.finish())
+    }
+
     // ── Repositories ──────────────────────────────────────────────────────────
 
     /// Test-only wrapper returning `Repository` directly. Converts Ambiguous into

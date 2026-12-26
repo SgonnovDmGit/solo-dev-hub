@@ -304,6 +304,8 @@ pub fn run() {
             commands::shared::disable_shared_mode,
             commands::shared::approve_join_request,
             commands::shared::shared_chronology_status,
+            commands::shared::list_shared_head_targets,
+            commands::shared::submit_shared_heads,
             commands::shared::accept_new_main_branch,
             commands::shared::merge_shared_upstream,
             commands::shared::list_join_requests,
