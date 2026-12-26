@@ -7,18 +7,16 @@
 // the dispatcher doesn't need to update user_version separately).
 //
 // The dispatcher iterates `MIGRATIONS` in order, skipping versions already
-// applied (i.e. `target_version <= current`). The signature uses
-// `&Connection` rather than `&Transaction` because the original code never
-// wrapped migrations in an explicit transaction, and each SQL batch already
-// atomically bumps `user_version`. Switching to Transaction here would be a
-// behavioral change and is out of scope for the relocation pass.
+// applied (i.e. `target_version <= current`). Since T-000338 it runs each step in
+// a transaction, except the ones in `OWN_TRANSACTION`.
 
 use super::*;
 use rusqlite::Connection;
 
 type MigrationFn = fn(&Connection) -> SqlResult<()>;
+type Migration = (i32, &'static str, MigrationFn);
 
-const MIGRATIONS: &[(i32, &str, MigrationFn)] = &[
+const MIGRATIONS: &[Migration] = &[
     (1, "initial_schema", mig_v1_initial),
     (2, "bug_notes_category", mig_v2_bug_notes_category),
     (3, "repositories_local_path", mig_v3_local_path),
@@ -134,15 +132,81 @@ fn mig_v43_rule_acceptance_binding(conn: &Connection) -> SqlResult<()> {
     )
 }
 
+/// These steps open their own transaction.
+const OWN_TRANSACTION: &[i32] = &[41, 42, 44];
+const BACKUP_PREFIX: &str = "data.before-schema-";
+const BACKUPS_KEPT: usize = 2;
+
+/// Copy the database next to itself. A database that cannot be copied is not
+/// upgraded: the copy is the way back.
+fn back_up(conn: &Connection, latest: i32) -> SqlResult<()> {
+    let Some(file) = conn.path().filter(|p| !p.is_empty()).map(PathBuf::from) else {
+        return Ok(()); // in memory
+    };
+    let Some(dir) = file.parent() else {
+        return Ok(());
+    };
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S%3f");
+    let copy = dir.join(format!("{BACKUP_PREFIX}v{latest}-{stamp}.db"));
+    conn.execute("VACUUM INTO ?1", [copy.to_string_lossy()])?;
+    // Only our own copies: the name sorts by time within one prefix.
+    let mut old: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(BACKUP_PREFIX) && name.ends_with(".db")
+        })
+        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+        .collect();
+    old.sort();
+    let extra = old.len().saturating_sub(BACKUPS_KEPT);
+    for (_, path) in old.into_iter().take(extra) {
+        if path != copy {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    Ok(())
+}
+
 impl AppDb {
     pub(super) fn run_migrations(&self) -> SqlResult<()> {
+        self.run_migration_list(MIGRATIONS)
+    }
+
+    /// T-000338: each step commits together with its version or not at all, and
+    /// an existing database is copied aside before the first one.
+    fn run_migration_list(&self, migrations: &[Migration]) -> SqlResult<()> {
         let conn = self.conn.lock().unwrap();
         let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-
-        for &(target, _name, mig_fn) in MIGRATIONS {
-            if version < target {
+        let pending: Vec<_> = migrations.iter().filter(|m| version < m.0).collect();
+        let Some(&&(latest, ..)) = pending.last() else {
+            return Ok(());
+        };
+        if version > 0 {
+            back_up(&conn, latest)?;
+        }
+        for &&(target, _name, mig_fn) in &pending {
+            if OWN_TRANSACTION.contains(&target) {
                 mig_fn(&conn)?;
+                continue;
             }
+            // The rebuild in v30 needs foreign keys off, and SQLite ignores that
+            // switch inside a transaction.
+            if target == 30 {
+                conn.execute_batch("PRAGMA foreign_keys=OFF;")?;
+            }
+            let step = (|| {
+                let tx = conn.unchecked_transaction()?;
+                mig_fn(&tx)?;
+                tx.commit()
+            })();
+            if target == 30 {
+                conn.execute_batch("PRAGMA foreign_keys=ON;")?;
+            }
+            step?;
         }
         Ok(())
     }
@@ -1460,6 +1524,79 @@ mod tests {
 
     fn make_db() -> AppDb {
         AppDb::new(PathBuf::from(":memory:")).unwrap()
+    }
+
+    fn upgrade_dir() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("data.db");
+        (dir, file)
+    }
+
+    fn copies(dir: &std::path::Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.to_string_lossy().contains(BACKUP_PREFIX))
+            .collect()
+    }
+
+    /// T-000338: a step that breaks half-way leaves the old schema and a copy.
+    #[test]
+    fn a_failed_upgrade_leaves_the_previous_schema_and_a_copy() {
+        let (dir, file) = upgrade_dir();
+        let db = AppDb::new(file.clone()).unwrap();
+        assert!(
+            copies(dir.path()).is_empty(),
+            "a new database needs no copy"
+        );
+        db.create_project("kept", None, "standard").unwrap();
+        let version = |db: &AppDb| -> i32 {
+            let conn = db.conn.lock().unwrap();
+            conn.pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap()
+        };
+        let current = version(&db);
+        fn good(conn: &Connection) -> SqlResult<()> {
+            conn.execute_batch("CREATE TABLE step_one (id INTEGER); PRAGMA user_version = 9001;")
+        }
+        fn broken(conn: &Connection) -> SqlResult<()> {
+            conn.execute_batch("CREATE TABLE half_way (id INTEGER); PRAGMA user_version = 9002;")?;
+            conn.execute_batch("INSERT INTO no_such_table VALUES (1);")
+        }
+        let list: &[Migration] = &[(9001, "good", good), (9002, "broken", broken)];
+        assert!(db.run_migration_list(list).is_err());
+        assert_eq!(version(&db), 9001, "the finished step stays");
+        let half: i64 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'half_way'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(half, 0, "the broken step left nothing");
+        let copy = copies(dir.path());
+        assert_eq!(copy.len(), 1);
+        let restored = AppDb::new(copy[0].clone()).unwrap();
+        assert_eq!(version(&restored), current);
+        assert_eq!(restored.list_projects().unwrap()[0].name, "kept");
+    }
+
+    #[test]
+    fn only_the_newest_own_copies_are_kept() {
+        let (dir, file) = upgrade_dir();
+        let db = AppDb::new(file).unwrap();
+        let manual = dir.path().join("data.before-v1261-dev.db");
+        std::fs::write(&manual, "the owner's own copy").unwrap();
+        for _ in 0..4 {
+            back_up(&db.conn.lock().unwrap(), 9001).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(copies(dir.path()).len(), BACKUPS_KEPT);
+        assert!(manual.exists());
     }
 
     #[test]
