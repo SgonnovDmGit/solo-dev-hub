@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { publish } from './publish-release.mjs';
+import { buildWithRetry } from './bundle-retry.mjs';
 import { bundles, collect, digest, filesFor, identity, repository } from './release-assets.mjs';
 import { checkRunners, giteaEndpoint, release } from './release.mjs';
 
@@ -37,6 +38,22 @@ test('Mac proof is push-only and cannot become a release or run as a rehearsal',
   const tag = identity({ ...env, GITHUB_REF: `refs/tags/${proof.tag}` });
   assert.equal(tag.runnerCheck, false);
   assert.equal(tag.publish, true);
+});
+
+test('a failed packaging download repeats only the packaging and keeps the first error', () => {
+  const calls = [];
+  const waits = [];
+  const run = failures => command => {
+    calls.push(command);
+    if (calls.length <= failures) throw new Error(`failure ${calls.length}`);
+    return 'built';
+  };
+  assert.equal(buildWithRetry(run(0), ms => waits.push(ms)), 'built');
+  assert.deepEqual([calls.splice(0), waits.splice(0)], [['build'], []]);
+  assert.equal(buildWithRetry(run(2), ms => waits.push(ms)), 'built');
+  assert.deepEqual([calls.splice(0), waits.splice(0)], [['build', 'bundle', 'bundle'], [15_000, 30_000]]);
+  assert.throws(() => buildWithRetry(run(9), ms => waits.push(ms)), /failure 1/);
+  assert.equal(calls.length, 3);
 });
 
 test('assembly rejects mixed commits, changed bytes and a missing Linux deb', () => {

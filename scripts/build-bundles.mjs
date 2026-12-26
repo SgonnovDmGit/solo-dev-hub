@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { buildWithRetry } from './bundle-retry.mjs';
 import { bundles, checkBranches, digest, filesFor, identity } from './release-assets.mjs';
 
 const platform = process.argv[2];
@@ -25,12 +26,12 @@ const entries = bundles(version)[platform].map(([name, keys]) => [name, runnerCh
 const files = {};
 
 function build(target, formats) {
-  execFileSync(process.execPath, [
-    'node_modules/@tauri-apps/cli/tauri.js', 'build', '--ci', '--target', target,
+  buildWithRetry(command => execFileSync(process.execPath, [
+    'node_modules/@tauri-apps/cli/tauri.js', command, '--ci', '--target', target,
     '--bundles', formats,
     ...(runnerCheck ? ['--config', '{"bundle":{"createUpdaterArtifacts":false}}'] : []),
-    '--', '--locked',
-  ], { stdio: 'inherit' });
+    ...(command === 'build' ? ['--', '--locked'] : []),
+  ], { stdio: 'inherit' }), ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms));
   return join(process.env.CARGO_TARGET_DIR || 'src-tauri/target', target, 'release/bundle');
 }
 
@@ -43,8 +44,7 @@ function stage(dir, [name, keys], source = name.replace('Solo.Dev.Hub', 'Solo De
 }
 
 if (platform === 'macos') {
-  const intelOnly = process.env.GITHUB_EVENT_NAME === 'push' && process.env.GITHUB_REF === 'refs/heads/dev';
-  for (const arch of intelOnly ? ['x86_64'] : ['x86_64', 'aarch64']) {
+  for (const arch of ['x86_64', 'aarch64']) {
     const dir = build(`${arch}-apple-darwin`, 'app,dmg');
     const app = join(dir, 'macos', 'Solo Dev Hub.app');
     const expected = arch === 'aarch64' ? 'arm64' : 'x86_64';

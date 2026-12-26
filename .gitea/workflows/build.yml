@@ -83,14 +83,15 @@ jobs:
           if-no-files-found: error
 
   macos:
-    if: github.ref != 'refs/heads/ci/runner-check'
+    # Packages only, for releases and rehearsals: the full suite runs on Linux,
+    # Mac tests run on ci/macos-check.
+    if: github.ref != 'refs/heads/ci/runner-check' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/'))
     runs-on: sdh-macos
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - run: npm ci
-      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
       - run: node scripts/build-bundles.mjs macos
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}

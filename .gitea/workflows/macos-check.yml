@@ -42,3 +42,5 @@ jobs:
           name: macos-check
           path: dist-ci/macos/
           if-no-files-found: error
+      # Last, so that the disk images are available while the slow suite runs.
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib

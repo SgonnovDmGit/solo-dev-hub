@@ -29,16 +29,14 @@ case "${1:-}" in
     for tool in /usr/bin/xdg-open /usr/bin/xdg-mime /usr/bin/tini; do
       [[ -x "$tool" ]] || { echo "Missing $tool" >&2; exit 1; }
     done
-    # Shared Sync needs NUL-delimited worktrees and merges without a work tree (Git 2.38).
-    if ! git worktree list --porcelain -z >/dev/null 2>&1 ||
-       ! git merge-tree --write-tree HEAD HEAD >/dev/null 2>&1; then
-      curl -fsSL --retry 3 https://www.kernel.org/pub/software/scm/git/git-2.56.1.tar.xz -o /tmp/git.tar.xz
-      echo 'f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f  /tmp/git.tar.xz' | sha256sum -c -
-      tar -xJf /tmp/git.tar.xz -C /tmp
-      make -s -C /tmp/git-2.56.1 -j4 prefix=/usr/local NO_RUST=1 NO_TCLTK=1 NO_GETTEXT=1 NO_PERL=1 install
-      hash -r
-    fi
-    git --version
+    # The full suite runs on the oldest Git that shared Sync supports (2.38):
+    # Windows development machines already cover the newest one.
+    curl -fsSL --retry 3 https://www.kernel.org/pub/software/scm/git/git-2.38.5.tar.xz -o /tmp/git.tar.xz
+    echo 'f1b3d39684545a1954a3ab6e11972405c8eb2cf16ae069e96d0502d97843aea5  /tmp/git.tar.xz' | sha256sum -c -
+    tar -xJf /tmp/git.tar.xz -C /tmp
+    make -s -C /tmp/git-2.38.5 -j4 prefix=/usr/local NO_TCLTK=1 NO_GETTEXT=1 NO_PERL=1 install
+    hash -r
+    git --version | grep -Fx 'git version 2.38.5'
     git worktree list --porcelain -z >/dev/null
     git merge-tree --write-tree HEAD HEAD >/dev/null
     ;;
