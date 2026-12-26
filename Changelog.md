@@ -4,6 +4,21 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 
 ## [Unreleased]
 
+Update every installation of a shared project. Chronology that has to start over waits until the owner and all contributors run 1.26.9.
+
+### Changed
+- Background checks of shared repositories no longer run Git when nothing has changed. SDH asks GitHub about all repositories in one request, runs at most three checks at a time and gives way to a manual sync (T-000347).
+- Before a database upgrade SDH saves a copy next to it and applies each step completely or not at all. If the upgrade fails, a window explains what happened instead of the app closing silently (T-000338).
+- Screens read the database without blocking the window (T-000341).
+
+### Fixed
+- Edit chronology no longer stops for good on old history. It starts from the published files: where the branches disagree and history gives no answer, the owner's version is kept, and tasks and bugs only a contributor has are preserved. Unchanged refusals are not recalculated every time, and the Participants tab shows the reason and progress (T-000348).
+- An old unsent SDH copy of a participant's branch no longer blocks delivery with a merge conflict nobody can resolve (T-000348).
+- The Sync screen no longer stays on "Syncing..." while repositories are being checked (T-000347).
+- Turning off an environment override or excluding a secret takes effect only after GitHub has removed the environment secret. Previously SDH showed it as off while deploys kept using the old value (T-000337).
+- Switching repositories quickly on the Secrets tab no longer shows or sends secrets to the wrong repository (T-000340).
+- An automatic commit stops after two minutes if a Git hook or signing prompt never returns. Previously sync could hang until a restart (T-000339).
+
 ## [1.26.8] — 2026-12-26
 
 Version 1.26.7 was tagged but never published: its Linux package could not be built. All its changes are listed here.
