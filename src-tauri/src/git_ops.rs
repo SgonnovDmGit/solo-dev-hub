@@ -2444,7 +2444,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let git = GitBinary::new(PathBuf::from("git"));
-        run_git(root, &["init", "-q"]);
+        init_test_repo(root);
         std::fs::write(root.join("a.txt"), "one\n").unwrap();
         run_git(root, &["add", "a.txt"]);
         run_git(root, &["commit", "-q", "-m", "first"]);

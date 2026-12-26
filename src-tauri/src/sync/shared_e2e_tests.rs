@@ -3893,6 +3893,18 @@ fn check_parked_todo_transport(dirty_private: bool) {
         winning_todo[1],
     );
     let _version = fixture_writer_version_guard("1.25.3");
+    // The owner's parked helper-dev belongs to the old chronology. The first
+    // sync starts it again from origin and delivers the one stale file.
+    let upgraded_helper = fx.remote_rev("helper-dev").unwrap();
+    w.sync_owner();
+    assert!(matches!(
+        g(
+            &fx.origin,
+            &["diff", "--name-only", &upgraded_helper, "helper-dev"]
+        )
+        .as_str(),
+        "" | ".sdh/app-versions/owner.json"
+    ));
     let settled_upgrade = w.origin_refs();
     let owner_pass = w.sync_owner();
     let helper_pass = w.sync_helper();
