@@ -3105,10 +3105,11 @@ impl HistoryCommit {
             })
     }
 
+    /// The identity decides, not the message: a person can copy the sync
+    /// subject and trailer into an ordinary commit (T-000348).
     pub(super) fn is_service_author(&self) -> bool {
         self.author_name == super::SDH_COMMIT_NAME.as_bytes()
             || self.author_email == super::SDH_COMMIT_EMAIL.as_bytes()
-            || !self.participant.is_empty()
     }
 
     /// Only the introduction of a stamp in the same commit can cover the
@@ -5108,70 +5109,76 @@ mod tests {
     #[test]
     #[ignore = "spawns git: slow on Windows; run with --include-ignored"]
     fn history_sees_a_manual_deletion_even_after_service_transport_readds_the_bytes() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        g(root, &["init", "-qb", "dev"]);
-        configure(root);
-        let path = "docs/todo.md";
-        let original = "# Todo\n\n## v1.24.0\n\nOld note\n";
-        write(root, path, original);
-        g(root, &["add", path]);
-        g(
-            root,
-            &["commit", "-qm", "initial", "--date=2026-01-01T10:00:00Z"],
-        );
-        write(root, path, "# Todo\n");
-        g(
-            root,
-            &[
-                "commit",
-                "-qam",
-                "manual removal",
-                "--date=2026-01-02T16:00:00+03:00",
-            ],
-        );
-        let deletion = g(root, &["rev-parse", "HEAD"]);
-        let date = chrono::DateTime::parse_from_rfc3339("2026-01-02T13:00:00Z")
-            .unwrap()
-            .timestamp();
-        write(root, path, original);
-        g(
-            root,
-            &[
-                "-c",
-                "user.name=Solo Dev Hub",
-                "-c",
-                "user.email=noreply@solodevhub.app",
-                "commit",
-                "-qam",
-                "chore(sdh-sync): sync shared files",
-                "-m",
-                "SDH-Participant: owner",
-            ],
-        );
-        let tip = g(root, &["rev-parse", "HEAD"]);
-        let scope = vec![path.to_owned()];
-        let git = gb();
-        let tips = BTreeSet::from([tip]);
-        let mut replay = Replay::new(&git, root, &tips, scope.clone()).unwrap();
-        assert!(replay.complete().is_err());
-        assert!(replay
-            .advance(&git, root, |login| login == "owner")
-            .unwrap());
-        let recovery = replay.complete().unwrap()[path].as_ref().unwrap();
-        let ledger = recovery
-            .select(
-                path,
-                &[],
-                &BTreeMap::new(),
-                false,
-                super::super::unix_now(),
-                |a, b| git_sync::is_ancestor(&git, root, a, b),
-            )
-            .unwrap();
-        let winner = ledger.get("h:v1.24.0").unwrap();
-        assert!(winner.del, "{winner:?}");
-        assert_eq!(winner.t, date);
-        assert_eq!(recovery.winners["h:v1.24.0"].commit, deletion);
+        // A person can paste the sync message into a commit of their own.
+        for message in [
+            "manual removal",
+            "chore(sdh-sync): sync shared files\n\nSDH-Participant: owner",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            g(root, &["init", "-qb", "dev"]);
+            configure(root);
+            let path = "docs/todo.md";
+            let original = "# Todo\n\n## v1.24.0\n\nOld note\n";
+            write(root, path, original);
+            g(root, &["add", path]);
+            g(
+                root,
+                &["commit", "-qm", "initial", "--date=2026-01-01T10:00:00Z"],
+            );
+            write(root, path, "# Todo\n");
+            g(
+                root,
+                &[
+                    "commit",
+                    "-qam",
+                    message,
+                    "--date=2026-01-02T16:00:00+03:00",
+                ],
+            );
+            let deletion = g(root, &["rev-parse", "HEAD"]);
+            let date = chrono::DateTime::parse_from_rfc3339("2026-01-02T13:00:00Z")
+                .unwrap()
+                .timestamp();
+            write(root, path, original);
+            g(
+                root,
+                &[
+                    "-c",
+                    "user.name=Solo Dev Hub",
+                    "-c",
+                    "user.email=noreply@solodevhub.app",
+                    "commit",
+                    "-qam",
+                    "chore(sdh-sync): sync shared files",
+                    "-m",
+                    "SDH-Participant: owner",
+                ],
+            );
+            let tip = g(root, &["rev-parse", "HEAD"]);
+            let scope = vec![path.to_owned()];
+            let git = gb();
+            let tips = BTreeSet::from([tip]);
+            let mut replay = Replay::new(&git, root, &tips, scope.clone()).unwrap();
+            assert!(replay.complete().is_err());
+            assert!(replay
+                .advance(&git, root, |login| login == "owner")
+                .unwrap());
+            let recovery = replay.complete().unwrap()[path].as_ref().unwrap();
+            let ledger = recovery
+                .select(
+                    path,
+                    &[],
+                    &BTreeMap::new(),
+                    false,
+                    super::super::unix_now(),
+                    |a, b| git_sync::is_ancestor(&git, root, a, b),
+                )
+                .unwrap();
+            let winner = ledger.get("h:v1.24.0").unwrap();
+            assert!(winner.del, "{winner:?}");
+            assert_eq!(winner.t, date);
+            assert_eq!(recovery.winners["h:v1.24.0"].commit, deletion);
+        }
     }
 }
