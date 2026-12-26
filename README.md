@@ -157,7 +157,7 @@ Start with [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — the layer map, the l
 
 **Shipped**
 
-- **v1.26.7** *(2026-12-26)* — a missing folder or an unreadable document no longer costs tasks or bug edits. Contributor mode works with the Git that ships with macOS, and GitHub access uses only the token saved in SDH.
+- **v1.26.8** *(2026-12-26)* — a missing folder or an unreadable document no longer costs tasks or bug edits. Contributor mode works with the Git that ships with macOS, and GitHub access uses only the token saved in SDH.
 - **v1.26.6** *(2026-12-25)* — InOutBox delivers published requests and replies without switching the sender's branch. Sync identifies Git rules that hide new documents and asks before removing them.
 - **v1.26.5** *(2026-12-24)* — enrolled contributors recover their project and role without reapplying. Builds run on Gitea Actions; updates still come from GitHub Releases.
 - **v1.26.4** *(2026-12-20)* — shared Sync uses the saved SDH token. Join requests and approvals retry in the background without a separate Git sign-in.
