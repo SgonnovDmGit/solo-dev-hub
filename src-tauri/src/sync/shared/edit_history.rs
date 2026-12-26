@@ -2484,6 +2484,7 @@ fn recovery_plan_with_files(
         }
     }
     let mut initial_req_disputes = BTreeMap::new();
+    let reader = std::cell::RefCell::new(BlobReader::default());
     let mut project = |path: &str, contents: Option<&BTreeMap<String, Vec<u8>>>| {
         let evidence = resolved(path)?;
         let mut changes = Vec::new();
@@ -2570,8 +2571,7 @@ fn recovery_plan_with_files(
         }
         let load = |oid: &str| match contents {
             Some(contents) => Ok(Cow::Borrowed(contents[oid].as_slice())),
-            None => load_blobs(git, root, vec![oid])
-                .map(|mut batch| Cow::Owned(batch.remove(oid).unwrap())),
+            None => reader.borrow_mut().read(git, root, oid).map(Cow::Owned),
         };
         if first_activation
             && uses_whole_file_clock(path)
@@ -3772,6 +3772,85 @@ fn load_sized_blobs(
 
 const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
 
+/// Reads one object at a time through a single `cat-file` process, for a
+/// document whose versions together do not fit into memory.
+#[derive(Default)]
+struct BlobReader(
+    Option<(
+        std::process::Child,
+        std::io::BufReader<std::process::ChildStdout>,
+    )>,
+);
+
+impl BlobReader {
+    fn read(&mut self, git: &GitBinary, root: &Path, oid: &str) -> Result<Vec<u8>, String> {
+        let result = self.request(git, root, oid);
+        if result.is_err() {
+            // The rest of a refused answer must not become the next one.
+            self.stop();
+        }
+        result
+    }
+
+    fn request(&mut self, git: &GitBinary, root: &Path, oid: &str) -> Result<Vec<u8>, String> {
+        use std::io::{BufRead, Read, Write};
+        use std::process::Stdio;
+        if !is_oid(oid) {
+            return Err(format!("invalid shared-history object id {oid}"));
+        }
+        if self.0.is_none() {
+            let mut child = crate::git_ops::spawn_cmd(&git.0)
+                .args(["--no-replace-objects", "cat-file", "--batch"])
+                .current_dir(root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("git cat-file failed to start: {e}"))?;
+            let stdout = child.stdout.take().expect("piped stdout");
+            self.0 = Some((child, std::io::BufReader::new(stdout)));
+        }
+        let (child, stdout) = self.0.as_mut().expect("started above");
+        let failed = |e: std::io::Error| format!("shared-history object {oid}: {e}");
+        let stdin = child.stdin.as_mut().expect("piped stdin");
+        writeln!(stdin, "{oid}")
+            .and_then(|()| stdin.flush())
+            .map_err(failed)?;
+        let mut header = String::new();
+        stdout.read_line(&mut header).map_err(failed)?;
+        let size = header
+            .trim_end()
+            .strip_prefix(oid)
+            .and_then(|rest| rest.strip_prefix(" blob "))
+            .and_then(|size| size.parse::<usize>().ok())
+            .ok_or_else(|| format!("missing or invalid shared-history object {oid}"))?;
+        // The object is followed by one line feed.
+        let mut bytes = vec![0; size + 1];
+        stdout.read_exact(&mut bytes).map_err(failed)?;
+        if bytes.pop() != Some(b'\n') {
+            return Err(format!("truncated shared-history object {oid}"));
+        }
+        Ok(bytes)
+    }
+}
+
+impl BlobReader {
+    fn stop(&mut self) {
+        if let Some((mut child, _)) = self.0.take() {
+            // Without stdin the process ends by itself.
+            drop(child.stdin.take());
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for BlobReader {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 fn blob_sizes<'a>(
     git: &GitBinary,
     root: &Path,
@@ -3878,6 +3957,24 @@ mod tests {
         assert_eq!(blob_read_batch_len(&["half", "half", "small"], &sizes), 2);
         assert_eq!(blob_read_batch_len(&["small", "big"], &sizes), 1);
         assert_eq!(blob_read_batch_len(&["big", "small"], &sizes), 1);
+    }
+
+    #[test]
+    fn one_process_reads_objects_in_turn_and_recovers_after_a_missing_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        g(root, &["init", "-q"]);
+        let git = gb();
+        let store = |bytes: &[u8]| match committed_bytes(&git, root, bytes.to_vec(), "100644") {
+            Ok(FileContent::Blob { sha, .. }) => sha,
+            other => panic!("{other:?}"),
+        };
+        let (first, second) = (store(b"one\ntwo"), store(b""));
+        let mut reader = BlobReader::default();
+        assert_eq!(reader.read(&git, root, &first).unwrap(), b"one\ntwo");
+        assert_eq!(reader.read(&git, root, &second).unwrap(), b"");
+        assert!(reader.read(&git, root, &"0".repeat(40)).is_err());
+        assert_eq!(reader.read(&git, root, &first).unwrap(), b"one\ntwo");
     }
 
     #[test]
