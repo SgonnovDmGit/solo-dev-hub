@@ -11,7 +11,7 @@
   import { addToast } from '$lib/stores/ui';
   import { tStore } from '$lib/i18n';
   import {
-    getRepoPublicKey, createOrUpdateRepoSecret,
+    getRepoPublicKey, createOrUpdateRepoSecret, listRepoSecrets,
     splitRepoFullName,
   } from '$lib/api/github';
   import { encryptSecret } from '$lib/api/secrets-crypto';
@@ -89,7 +89,9 @@
   async function applyBundle(bundleId: number) {
     const bundle = bundles.find((b) => b.id === bundleId);
     if (!bundle) return;
+    const target = repoFullName;
     const items = await getBundleDecrypted(bundleId);
+    if (target !== repoFullName) return;
     secretsText = mergeBundleIntoEnvText(secretsText, items);
     handleTextInput();
     addToast($tStore('bundles.appliedToast' as any).replace('{0}', bundle.name), 'success');
@@ -115,12 +117,16 @@
       return;
     }
 
+    // T-000340: the push belongs to the repo it was started in, even when
+    // another one is opened meanwhile.
+    const target = repoFullName;
+    const token = $pat;
     pushing = true;
     try {
-      const { owner, repo } = splitRepoFullName(repoFullName);
-      await pushSecretsToRepo($pat, owner, repo, result.secrets);
+      const { owner, repo } = splitRepoFullName(target);
+      await pushSecretsToRepo(token, owner, repo, result.secrets);
       // v0.18.0: register each pushed secret in all deploys of this repo (idempotent INSERT OR IGNORE)
-      const repoIdForSync = $allRepos.find(r => r.github_name === repoFullName)?.id;
+      const repoIdForSync = $allRepos.find(r => r.github_name === target)?.id;
       if (repoIdForSync !== undefined) {
         for (const s of result.secrets) {
           try { await registerRepoSecretInDeploys(repoIdForSync, s.name); } catch {}
@@ -132,7 +138,9 @@
       // resets its selection) and ensure every pushed name actually landed.
       // Catches silent "API returned 201 but secret not saved" cases (and gives
       // the user a real error instead of a misleading success).
-      const fresh = await secretsListRef?.reload() ?? [];
+      const fresh = target === repoFullName
+        ? await secretsListRef?.reload() ?? []
+        : await listRepoSecrets(token, owner, repo);
       const freshNames = new Set(fresh.map((s) => s.name));
       const missing = result.secrets.filter((s) => !freshNames.has(s.name)).map((s) => s.name);
       if (missing.length > 0) {
@@ -141,9 +149,13 @@
           'error',
         );
       } else {
-        addToast($tStore('secrets.pushSuccess' as any).replace('{0}', repoFullName), 'success');
-        secretsText = '';
-        parseErrors = [];
+        addToast($tStore('secrets.pushSuccess' as any).replace('{0}', target), 'success');
+        if (target === repoFullName) {
+          secretsText = '';
+          parseErrors = [];
+        } else {
+          bulkDrafts[target] = '';
+        }
       }
     } catch (err: any) {
       if (err?.status === 403 || err?.status === 401) {
