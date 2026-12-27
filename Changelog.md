@@ -15,6 +15,7 @@ Update every installation of a shared project. Chronology that has to start over
 ### Fixed
 - Edit chronology no longer stops for good on old history. It starts from the published files: where the branches disagree and history gives no answer, the owner's version is kept, and tasks and bugs only a contributor has are preserved. Unchanged refusals are not recalculated every time, and the Participants tab shows the reason and progress (T-000348).
 - On a large portfolio the first check of a long history no longer starts over again and again because other repositories pushed its progress out of memory. SDH also uses less memory (T-000348).
+- A working folder accepts published chronology even if the mirror has already put the same files there uncommitted. Files that differ are still left alone (T-000348).
 - Leftover chronology of read receipts no longer blocks the move to the compact format (T-000348).
 - An old unsent SDH copy of a participant's branch no longer blocks delivery with a merge conflict nobody can resolve (T-000348).
 - The Sync screen no longer stays on "Syncing..." while repositories are being checked (T-000347).

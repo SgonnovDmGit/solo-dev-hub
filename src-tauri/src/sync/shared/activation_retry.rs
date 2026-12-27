@@ -80,6 +80,7 @@ impl Residue {
             &self.blobs,
             &[],
             &paths,
+            false,
             install,
         )
     }
@@ -93,8 +94,7 @@ pub(super) fn adopt_published(
     target: &str,
     install: impl FnOnce() -> Result<bool, String>,
 ) -> Result<bool, String> {
-    const ATTRS: &str = ".gitattributes";
-    let paths = [PROTOCOL_PATH.into(), ATTRS.into()];
+    let paths = obstructed(git, checkout, head, target)?;
     let before = ls_tree_with_modes(git, checkout, head, &paths)?;
     let incoming = ls_tree_with_modes(git, checkout, target, &paths)?;
     let index = index_entries(git, checkout, &paths)?;
@@ -127,22 +127,25 @@ pub(super) fn adopt_published(
             Err(e) => return Err(format!("{path}: {e}")),
         };
         #[cfg(unix)]
-        if path == ATTRS {
+        if path != PROTOCOL_PATH {
             use std::os::unix::fs::PermissionsExt;
             if meta.permissions().mode() & 0o111 != 0 {
                 continue;
             }
         }
         let _ = meta;
-        let blob = raw_blobs(git, checkout, checkout, [path])?
-            .remove(path)
-            .ok_or("missing checkout artifact hash")?;
-        // The marker is disposable checkout metadata, even if it is invalid.
-        // Attributes can contain user rules: only move an exact incoming copy.
-        if path == PROTOCOL_PATH || blob == *oid {
-            backups.insert(path.clone(), blob);
-        }
+        backups.insert(path.clone(), oid.clone());
     }
+    if backups.is_empty() {
+        return install();
+    }
+    let found = raw_blobs(git, checkout, checkout, backups.keys())?;
+    // The marker is disposable checkout metadata, even if it is invalid. Any
+    // other file can hold local work: only move an exact incoming copy.
+    let backups: BTreeMap<_, _> = found
+        .into_iter()
+        .filter(|(path, blob)| path == PROTOCOL_PATH || backups.get(path) == Some(blob))
+        .collect();
     if backups.is_empty() {
         return install();
     }
@@ -151,7 +154,54 @@ pub(super) fn adopt_published(
         return Err("chronology checkout binding changed".into());
     }
     let common = git_sync::transport::git_path(git, &root, "--git-common-dir")?;
-    preserve_before_checkout(git, &root, &common, &backups, &index, &paths, install)
+    let exact = !backups.contains_key(PROTOCOL_PATH);
+    preserve_before_checkout(
+        git, &root, &common, &backups, &index, &paths, exact, install,
+    )
+}
+
+/// The marker and every file the update replaces that differs from the index.
+/// The mirror writes a neighbour's contracts into the checkout; when the same
+/// bytes arrive in a commit, Git refuses to replace them with themselves.
+fn obstructed(
+    git: &GitBinary,
+    checkout: &Path,
+    head: &str,
+    target: &str,
+) -> Result<Vec<String>, String> {
+    let names = |raw: Vec<u8>| -> Vec<String> {
+        // A name that is not UTF-8 stays an ordinary obstruction for Git.
+        raw.split(|b| *b == 0)
+            .filter(|name| !name.is_empty())
+            .filter_map(|name| String::from_utf8(name.to_vec()).ok())
+            .collect()
+    };
+    let diff = [
+        "diff-tree",
+        "-r",
+        "-z",
+        "--no-renames",
+        "--name-only",
+        "--diff-filter=AMT",
+    ];
+    let incoming = names(git_bytes(
+        git,
+        checkout,
+        &[&diff[..], &[head, target]].concat(),
+        &[],
+    )?);
+    let mut paths = BTreeSet::from([PROTOCOL_PATH.to_owned()]);
+    if !incoming.is_empty() {
+        let args = [
+            "--literal-pathspecs",
+            "ls-files",
+            "-z",
+            "--modified",
+            "--others",
+        ];
+        paths.extend(names(git_bytes_batched(git, checkout, &args, &incoming)?));
+    }
+    Ok(paths.into_iter().collect())
 }
 
 fn check_artifact_parents(root: &Path, path: &str) -> Result<(), String> {
@@ -177,6 +227,8 @@ fn preserve_before_checkout(
     blobs: &BTreeMap<String, String>,
     index: &[u8],
     paths: &[String],
+    // The moved files are byte for byte what `install` brings.
+    exact: bool,
     install: impl FnOnce() -> Result<bool, String>,
 ) -> Result<bool, String> {
     let backup = tempfile::Builder::new()
@@ -208,6 +260,9 @@ fn preserve_before_checkout(
         install()
     })();
     if matches!(result, Ok(true)) {
+        if exact {
+            let _ = fs::remove_dir_all(backup);
+        }
         return result;
     }
     let mut unrestored = Vec::new();
@@ -470,6 +525,65 @@ mod tests {
         .unwrap();
         assert_eq!(expected.iter().filter(|b| **b == 0).count(), 2);
         assert_eq!(index_entries(&git, root, &paths).unwrap(), expected);
+    }
+
+    #[test]
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+    fn files_equal_to_the_incoming_ones_do_not_block_the_update() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let git = gb();
+        g(root, &["init", "-qb", "dev"]);
+        configure(root);
+        let api = "docs/server-api/api.md";
+        let added = "docs/server-api/added.md";
+        let other = "docs/server-api/other.md";
+        write(root, api, "v1\n");
+        write(root, other, "v1\n");
+        write(root, "code.txt", "v1\n");
+        g(root, &["add", "."]);
+        g(root, &["commit", "-qm", "base"]);
+        let head = g(root, &["rev-parse", "HEAD"]);
+        write(root, api, "v2\n");
+        write(root, added, "v2\n");
+        write(root, other, "v2\n");
+        g(root, &["add", "."]);
+        g(root, &["commit", "-qm", "contracts"]);
+        let target = g(root, &["rev-parse", "HEAD"]);
+        let adopt = || {
+            adopt_published(&git, root, &head, &target, || {
+                git_sync::transport::install_current(&git, root, "dev", &head, &target)
+            })
+        };
+        let read = |rel: &str| fs::read_to_string(root.join(rel)).unwrap();
+
+        // What the mirror leaves behind: the neighbour's files, not committed.
+        g(root, &["reset", "-q", "--hard", &head]);
+        write(root, api, "v2\n");
+        write(root, added, "v2\n");
+        write(root, other, "my own edit\n");
+        write(root, "code.txt", "my code\n");
+        assert!(!adopt().is_ok_and(|installed| installed));
+        assert_eq!(g(root, &["rev-parse", "HEAD"]), head);
+        assert_eq!(read(api), "v2\n");
+        assert_eq!(read(added), "v2\n");
+        assert_eq!(read(other), "my own edit\n");
+
+        write(root, other, "v1\n");
+        assert!(adopt().unwrap());
+        assert_eq!(g(root, &["rev-parse", "HEAD"]), target);
+        assert_eq!(read(added), "v2\n");
+        assert_eq!(read(other), "v2\n");
+        assert_eq!(read("code.txt"), "my code\n");
+        assert_eq!(g(root, &["status", "--porcelain"]), "M code.txt");
+        let kept = |item: fs::DirEntry| {
+            let name = item.file_name();
+            name.to_string_lossy().starts_with("sdh-activation-retry-")
+        };
+        assert!(!fs::read_dir(root.join(".git"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(kept));
     }
 
     #[test]
