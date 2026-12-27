@@ -18,6 +18,7 @@ Update every installation of a shared project. Chronology that has to start over
 - A working folder accepts published chronology even if the mirror has already put the same files there uncommitted. Files that differ are still left alone (T-000348).
 - A local branch that drifted away from GitHub because of old SDH commits returns to the published one when those commits add nothing to it. The previous tip stays under `refs/sdh/replaced/` (T-000348).
 - Leftover chronology of read receipts no longer blocks the move to the compact format (T-000348).
+- A local `dev` that is far behind no longer overwrites newer chronology. While the owner worked on another branch, a sync could return a contributor's branch to an older format (T-000348).
 - An old unsent SDH copy of a participant's branch no longer blocks delivery with a merge conflict nobody can resolve (T-000348).
 - The Sync screen no longer stays on "Syncing..." while repositories are being checked (T-000347).
 - Turning off an environment override or excluding a secret takes effect only after GitHub has removed the environment secret. Previously SDH showed it as off while deploys kept using the old value (T-000337).

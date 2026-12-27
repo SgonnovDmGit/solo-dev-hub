@@ -4101,6 +4101,55 @@ fn compact_maintenance_keeps_a_clean_parked_checkout_current() {
     );
 }
 
+/// The owner works on the participant's branch, and their own local `dev` stays
+/// behind from before the format changed. A pass delivered that old marker, with
+/// its journals, over the published one.
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn a_stale_local_dev_never_rolls_back_the_published_chronology() {
+    use crate::sync::edit_clocks::{
+        parse_protocol, CHRONOLOGY_VERSION, CLOCKS_DIR, COMPACT_CHRONOLOGY_VERSION, PROTOCOL_PATH,
+    };
+
+    let w = World::new();
+    w.join();
+    let fx = &w.fx;
+    let owner = &fx.main_dir;
+    let version = |marker: &str| parse_protocol(marker.as_bytes()).unwrap().chronology;
+    let published = || {
+        ["dev", "helper-dev"].map(|branch| {
+            let marker = fx.remote_file(branch, PROTOCOL_PATH).unwrap();
+            let journals = format!("{CLOCKS_DIR}/");
+            let journals = g(&fx.origin, &["ls-tree", "--name-only", branch, &journals]);
+            (version(&marker), journals)
+        })
+    };
+    w.sync_owner();
+    let before = published();
+    assert_eq!(before[1].0, COMPACT_CHRONOLOGY_VERSION, "{before:?}");
+
+    let old = g(owner, &["log", "--format=%H", "dev", "--", PROTOCOL_PATH])
+        .lines()
+        .find(|rev| {
+            let marker = g(owner, &["show", &format!("{rev}:{PROTOCOL_PATH}")]);
+            version(&marker) == CHRONOLOGY_VERSION
+        })
+        .map(str::to_owned)
+        .expect("the first activation is in the history");
+    g(owner, &["checkout", "-q", "-B", "dev", &old]);
+    write(owner, "private.rs", "unfinished\n");
+    g(owner, &["add", "private.rs"]);
+    g(owner, &["commit", "-qm", "unfinished local work"]);
+    let stale = g(owner, &["rev-parse", "dev"]);
+    g(owner, &["checkout", "-q", "helper-dev"]);
+
+    for _ in 0..2 {
+        w.sync_owner();
+        assert_eq!(published(), before);
+    }
+    assert_eq!(g(owner, &["rev-parse", "dev"]), stale);
+}
+
 #[test]
 #[ignore = "spawns git: slow on Windows; run with --include-ignored"]
 fn parked_todo_transport_does_not_undo_a_newer_release_slot() {

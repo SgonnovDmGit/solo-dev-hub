@@ -11797,7 +11797,11 @@ fn push_recipients(
     };
     let mut onto_remote: Vec<(String, String)> = Vec::new();
     let mut fetched_tips = HashMap::new();
-    let authority = if pass.role == Some(Role::Main) && pass.owner_protocol.is_some() {
+    let mut owner_protocol = pass.owner_protocol.clone();
+    let authority = if let Some((_, marker)) = owner_protocol
+        .as_ref()
+        .filter(|_| pass.role == Some(Role::Main))
+    {
         let verify = || -> Result<_, String> {
             let local = pass
                 .structure
@@ -11809,10 +11813,19 @@ fn push_recipients(
             if trusted.main != local.main || !ss::logins_equal(&trusted.main.login, &pass.login) {
                 return Err("the owner identity or branch changed before publication".into());
             }
-            Ok((dev, trusted))
+            let published = protocol_blob(git, &root, &dev)?;
+            Ok((dev, trusted, published.is_some_and(|sha| sha != *marker)))
         };
         match verify() {
-            Ok(binding) => Some(binding),
+            // The local owner branch can be far behind while another branch is
+            // checked out. Its marker activates a repository, but never
+            // replaces a published one: that rolled a participant from
+            // chronology 3 back to 1.
+            Ok((_, _, true)) => {
+                owner_protocol = None;
+                None
+            }
+            Ok((dev, trusted, false)) => Some((dev, trusted)),
             Err(e) => {
                 pass.issue(
                     repo_issue(Code::SharedClockDegraded, &pass.repo)
@@ -11849,7 +11862,7 @@ fn push_recipients(
         }
         fetched_tips.insert(b.clone(), remote.clone());
         if remote.as_deref() == Some(local.as_str()) {
-            if pass.owner_protocol.is_some() || req_fences.paths().next().is_some() {
+            if owner_protocol.is_some() || req_fences.paths().next().is_some() {
                 onto_remote.push((b, local));
             }
             continue;
@@ -11878,9 +11891,7 @@ fn push_recipients(
                     false,
                 ) {
                     Ok(Some(sha)) => onto_remote.push((b.clone(), sha)),
-                    Ok(None)
-                        if pass.owner_protocol.is_some() || req_fences.paths().next().is_some() =>
-                    {
+                    Ok(None) if owner_protocol.is_some() || req_fences.paths().next().is_some() => {
                         onto_remote.push((b.clone(), remote.to_owned()))
                     }
                     Ok(None) => {}
@@ -11990,9 +12001,7 @@ fn push_recipients(
                             .is_some_and(|own| same_branch(own, &b)),
                 ) {
                     Ok(Some(sha)) => onto_remote.push((b.clone(), sha)),
-                    Ok(None)
-                        if pass.owner_protocol.is_some() || req_fences.paths().next().is_some() =>
-                    {
+                    Ok(None) if owner_protocol.is_some() || req_fences.paths().next().is_some() => {
                         onto_remote.push((b.clone(), remote.to_owned()))
                     }
                     Ok(None) => {}
@@ -12007,7 +12016,7 @@ fn push_recipients(
         }
         onto_remote.push((b, local));
     }
-    if let Some((dev_tip, marker)) = pass.owner_protocol.clone() {
+    if let Some((dev_tip, marker)) = owner_protocol {
         onto_remote = onto_remote
             .into_iter()
             .filter_map(|(branch, tip)| {
