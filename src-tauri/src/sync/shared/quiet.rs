@@ -74,15 +74,8 @@ pub(crate) fn forget(id: i64) {
 
 pub(crate) fn key(db: &AppDb, attempt: &ChronologyAttempt) -> Option<Key> {
     let repo = db.get_repository(attempt.id).ok()?;
-    let name = repo.github_name?.to_ascii_lowercase();
-    let published = PUBLISHED
-        .lock()
-        .unwrap()
-        .get(&name)
-        .filter(|(_, at)| at.elapsed() < FRESH)
-        .map(|(heads, _)| heads.clone())?;
     Some(Key {
-        published,
+        published: published(&repo)?,
         checkout: checkout(&attempt.root)?,
         projects: db.background_fingerprint(attempt.id).ok()?,
         resets: {
@@ -92,9 +85,45 @@ pub(crate) fn key(db: &AppDb, attempt: &ChronologyAttempt) -> Option<Key> {
     })
 }
 
+fn published(repo: &Repository) -> Option<Heads> {
+    let name = repo.github_name.as_ref()?.to_ascii_lowercase();
+    let known = PUBLISHED.lock().unwrap();
+    let (heads, at) = known.get(&name)?;
+    (at.elapsed() < FRESH).then(|| heads.clone())
+}
+
+/// The part of `project_rest`'s comparison only a shared repository has. `None`
+/// while its chronology is still being worked on.
+pub(in crate::sync) fn project_part(
+    db: &AppDb,
+    repo: &Repository,
+    root: &Path,
+) -> Option<impl std::hash::Hash> {
+    let status = maintenance_status(db, repo.id);
+    if !finished(&status) || renews_evidence(db, repo.id) || maintenance::has_deferred(repo.id) {
+        return None;
+    }
+    let resets = RESETS.lock().unwrap();
+    let resets = (resets.0, resets.1.get(&repo.id).copied());
+    Some((published(repo)?, checkout(root)?, resets, status.phase))
+}
+
+/// A contributor's remote requirements need their evidence renewed by the pass
+/// itself (T-000344).
+fn renews_evidence(db: &AppDb, id: i64) -> bool {
+    let owner = db.get_shared_state(id).is_ok_and(|state| state.shared_mode);
+    !owner && super::super::topology::has_source(db, id).unwrap_or(true)
+}
+
+/// Waiting for other installations, or for the user to free the checkout: both
+/// show in the key, and trying again meanwhile changes nothing.
+fn finished(status: &ChronologyStatus) -> bool {
+    matches!(status.state, "verified" | "blocked") || matches!(status.phase, "writers" | "checkout")
+}
+
 /// The committed state of the checkout, read without spawning Git. `None` for a
 /// linked worktree, whose refs live elsewhere: such a repository is never skipped.
-fn checkout(root: &Path) -> Option<String> {
+pub(in crate::sync) fn checkout(root: &Path) -> Option<String> {
     let git = root.join(".git");
     let head = std::fs::read_to_string(git.join("HEAD")).ok()?;
     let stamp = |rel: &str| {
@@ -123,15 +152,7 @@ fn checkout(root: &Path) -> Option<String> {
 }
 
 pub(crate) fn may_skip(db: &AppDb, attempt: &ChronologyAttempt) -> bool {
-    // A contributor's remote requirements need their evidence renewed by the
-    // pass itself (T-000344).
-    let owner = db
-        .get_shared_state(attempt.id)
-        .is_ok_and(|state| state.shared_mode);
-    if !owner && super::super::topology::has_source(db, attempt.id).unwrap_or(true) {
-        return false;
-    }
-    if maintenance::has_deferred(attempt.id) {
+    if renews_evidence(db, attempt.id) || maintenance::has_deferred(attempt.id) {
         return false;
     }
     let settled = SETTLED.lock().unwrap().get(&attempt.id).cloned();
@@ -143,10 +164,7 @@ pub(crate) fn may_skip(db: &AppDb, attempt: &ChronologyAttempt) -> bool {
 /// it: if anything moved meanwhile, the next pass has to look again.
 pub(crate) fn settle(db: &AppDb, attempt: &ChronologyAttempt, before: Option<Key>) {
     let status = maintenance_status(db, attempt.id);
-    // Waiting for other installations, or for the user to free the checkout:
-    // both show in the key, and trying again meanwhile changes nothing.
-    let done = matches!(status.state, "verified" | "blocked")
-        || matches!(status.phase, "writers" | "checkout");
+    let done = finished(&status);
     let after = key(db, attempt);
     let mut settled = SETTLED.lock().unwrap();
     match before.filter(|key| done && Some(key) == after.as_ref()) {

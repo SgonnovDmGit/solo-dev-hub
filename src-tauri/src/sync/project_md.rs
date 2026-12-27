@@ -271,7 +271,7 @@ Only the pairs listed here may exchange PACT / HANDOFF / NOTE (skills `sdh-peer-
 
     let docs_dir = repo_root.join("docs");
     fs::create_dir_all(&docs_dir).map_err(|e| e.to_string())?;
-    fs::write(docs_dir.join("project.md"), md).map_err(|e| e.to_string())?;
+    super::fs::write_if_changed(&docs_dir.join("project.md"), &md)?;
     Ok(())
 }
 

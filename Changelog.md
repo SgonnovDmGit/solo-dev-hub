@@ -9,6 +9,7 @@ Update every installation of a shared project. Chronology that has to start over
 ### Changed
 - Background checks of shared repositories no longer run Git when nothing has changed. SDH asks GitHub about all repositories in one request, runs at most three checks at a time and gives way to a manual sync. The first check of a long history starts far fewer Git processes (T-000347).
 - Auto-sync waits the configured interval after a run ends. On a large portfolio a run took longer than the interval, so the next one started at once and Git never rested. Files synced by the run are committed together at its end (T-000347).
+- Auto-sync skips projects where nothing has changed since the last complete run: no files, commits, pushes, links or rules. A full check still happens every four hours, and a manual sync always runs in full. `CLAUDE.md` and `docs/project.md` are no longer rewritten when their text is the same (T-000347).
 - Before a database upgrade SDH saves a copy next to it and applies each step completely or not at all. If the upgrade fails, a window explains what happened instead of the app closing silently (T-000338).
 - Screens read the database without blocking the window (T-000341).
 

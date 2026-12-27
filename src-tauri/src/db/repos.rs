@@ -6,6 +6,26 @@ use super::*;
 use std::collections::HashMap;
 use std::path::Path;
 
+fn hash_rows(
+    conn: &rusqlite::Connection,
+    queries: &[&str],
+    hasher: &mut impl std::hash::Hasher,
+) -> SqlResult<()> {
+    use std::hash::Hash;
+    for sql in queries {
+        let mut stmt = conn.prepare(sql)?;
+        let columns = stmt.column_count();
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            for column in 0..columns {
+                format!("{:?}", row.get_ref(column)?).hash(hasher);
+            }
+        }
+        sql.hash(hasher);
+    }
+    Ok(())
+}
+
 impl AppDb {
     /// Changes whenever anything a background pass of `repo_id` publishes about
     /// projects does. Of the other repositories only what links them counts:
@@ -15,26 +35,20 @@ impl AppDb {
         use std::hash::{Hash, Hasher};
         let conn = self.conn.lock().unwrap();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        for sql in [
-            "SELECT * FROM projects ORDER BY id",
-            "SELECT id, project_id, github_name, github_id, role, description, language,
+        hash_rows(
+            &conn,
+            &[
+                "SELECT * FROM projects ORDER BY id",
+                "SELECT id, project_id, github_name, github_id, role, description, language,
                     local_path, autocommit_branch, codex_source_path, shared_mode,
                     shared_role, share_specs, rule_proposals_mode
              FROM repositories ORDER BY id",
-            "SELECT * FROM peer_links ORDER BY repo_a_id, repo_b_id",
-            "SELECT * FROM project_microservices ORDER BY 1, 2",
-            "SELECT key, value FROM settings WHERE key IN ('github_login', 'shared_admin_verified') ORDER BY key",
-        ] {
-            let mut stmt = conn.prepare(sql)?;
-            let columns = stmt.column_count();
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                for column in 0..columns {
-                    format!("{:?}", row.get_ref(column)?).hash(&mut hasher);
-                }
-            }
-            sql.hash(&mut hasher);
-        }
+                "SELECT * FROM peer_links ORDER BY repo_a_id, repo_b_id",
+                "SELECT * FROM project_microservices ORDER BY 1, 2",
+                "SELECT key, value FROM settings WHERE key IN ('github_login', 'shared_admin_verified') ORDER BY key",
+            ],
+            &mut hasher,
+        )?;
         conn.query_row(
             "SELECT shared_status, shared_import FROM repositories WHERE id = ?1",
             [repo_id],
@@ -46,6 +60,25 @@ impl AppDb {
             },
         )?;
         Ok(hasher.finish())
+    }
+
+    /// Changes whenever the texts a project sync renders into repositories do,
+    /// or the state of their proposals (T-000347).
+    pub fn rules_fingerprint(&self) -> SqlResult<u64> {
+        let conn = self.conn.lock().unwrap();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        hash_rows(
+            &conn,
+            &[
+                "SELECT * FROM templates ORDER BY 1",
+                "SELECT * FROM rule_conflicts ORDER BY 1",
+                "SELECT * FROM rule_proposals ORDER BY 1, 2",
+                "SELECT * FROM rule_acceptances ORDER BY 1, 2, 3, 4",
+                "SELECT key, value FROM settings WHERE key IN ('language', 'rule_fork_canon') ORDER BY key",
+            ],
+            &mut hasher,
+        )?;
+        Ok(std::hash::Hasher::finish(&hasher))
     }
 
     // ── Repositories ──────────────────────────────────────────────────────────

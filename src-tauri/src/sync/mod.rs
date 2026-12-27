@@ -18,6 +18,7 @@ pub mod managed_block;
 pub mod merge_by_id;
 pub mod peer_channels;
 pub mod project_md;
+mod project_rest;
 pub mod project_sync;
 pub(crate) mod published_peers;
 pub(crate) mod reply_proof;

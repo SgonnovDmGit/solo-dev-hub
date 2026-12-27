@@ -4101,6 +4101,55 @@ fn compact_maintenance_keeps_a_clean_parked_checkout_current() {
     );
 }
 
+/// T-000347: with nobody pushing, an automatic pass leaves a shared project
+/// alone; a teammate's push, seen in GitHub's answer, brings it back.
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn a_settled_shared_project_rests_until_a_teammate_pushes() {
+    use crate::sync::shared::quiet;
+
+    let w = World::new();
+    w.join();
+    let fx = &w.fx;
+    let git = gb();
+    let name = fx.main_db.get_repository(fx.main_repo).unwrap().github_name;
+    let name = name.unwrap();
+    let ask_github = || {
+        let heads = ["dev", "helper-dev"]
+            .map(|branch| (branch.to_owned(), fx.remote_rev(branch).unwrap()))
+            .into();
+        let repo = name.clone();
+        quiet::observe(vec![quiet::PublishedHeads { repo, heads }]);
+    };
+    let ran = || {
+        let ran = std::cell::Cell::new(false);
+        let home = Some(w.owner_home.path().to_path_buf());
+        maintain_chronology(&fx.main_db, &git, fx.main_repo);
+        ask_github();
+        super::project_sync::automatic_pass(&fx.main_db, fx.project_id, home, &|_| ran.set(true))
+            .unwrap();
+        arm_driver(&fx.main_dir);
+        ran.get()
+    };
+    let settled = || (0..4).any(|_| !ran());
+    assert!(ran());
+    assert!(settled(), "nothing moves, so the project has to rest");
+    let before = w.origin_refs();
+    assert!(!ran());
+    assert_eq!(w.origin_refs(), before);
+
+    write(
+        &fx.helper_dir,
+        "docs/done.md",
+        &done_md(&["T-000900", "T-500001"]),
+    );
+    w.sync_helper();
+    assert_ne!(w.origin_refs(), before);
+    assert!(ran(), "the teammate's push");
+    let done = fs::read_to_string(fx.main_dir.join("docs/done.md")).unwrap();
+    assert!(done.contains("T-500001"), "{done}");
+}
+
 /// The owner works on the participant's branch, and their own local `dev` stays
 /// behind from before the format changed. A pass delivered that old marker, with
 /// its journals, over the published one.
