@@ -5033,6 +5033,23 @@ mod tests {
         assert!(e.contains("middle of a merge"), "{e}");
     }
 
+    #[test]
+    fn a_deleted_worktree_does_not_hide_the_other_checkouts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("main");
+        std::fs::create_dir(&root).unwrap();
+        let git = |args: &[&str]| run_ok(&gb(), &root, args).map(|_| ()).unwrap();
+        git(&["init", "-qb", "dev"]);
+        let user = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
+        git(&[&user[..], &["commit", "-qm", "init", "--allow-empty"]].concat());
+        let gone = tmp.path().join("gone");
+        git(&["worktree", "add", "-q", "--detach", gone.to_str().unwrap()]);
+        std::fs::remove_dir_all(&gone).unwrap();
+        let checkout = |branch| transport::checkout(&gb(), &root, branch).unwrap();
+        assert!(checkout("dev").is_some());
+        assert!(checkout("feature").is_none());
+    }
+
     #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
     #[test]
     fn merge_or_abort_aborts_even_when_listing_conflicts_fails() {

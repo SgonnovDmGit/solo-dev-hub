@@ -27,8 +27,10 @@ pub(crate) fn checkout(
             return Err("unrecognized worktree record".into());
         };
         // During rebase/bisect HEAD can be detached although Git still
-        // reserves the original branch for that worktree.
-        if fields.clone().any(|f| f == "detached") {
+        // reserves the original branch for that worktree. A deleted worktree
+        // has no operation to finish, and Git cannot even start in it.
+        let flag = |name| fields.clone().any(|f| f.split(' ').next() == Some(name));
+        if flag("detached") && !flag("prunable") {
             let dir = git_path(git, Path::new(path), "--absolute-git-dir")?;
             for name in [
                 "rebase-merge/head-name",
