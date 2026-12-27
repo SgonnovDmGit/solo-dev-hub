@@ -3973,9 +3973,6 @@ fn check_parked_todo_transport(dirty_private: bool) {
 }
 
 fn check_compact_transport_adoption(w: &World, before_upgrade: &str) {
-    use crate::git_sync::{
-        commit_files_onto_rev, push_refs_checked, FileChange, FileContent, PushOutcome,
-    };
     use crate::sync::edit_clocks::PROTOCOL_PATH;
 
     let fx = &w.fx;
@@ -3989,49 +3986,39 @@ fn check_compact_transport_adoption(w: &World, before_upgrade: &str) {
     };
     let status = maintenance_status(&fx.main_db, fx.main_repo);
     assert_eq!(status.state, "verified", "{status:?}");
-    let adopted = at("HEAD");
     let published = fx.remote_rev("dev").unwrap();
-    assert_eq!(at("HEAD^1"), before_upgrade);
-    assert_eq!(at("HEAD^2"), published);
+    assert_eq!(at("HEAD"), published);
     assert_eq!(at("HEAD^{tree}"), at("origin/dev^{tree}"));
     assert_eq!(
         at(&format!("HEAD:{PROTOCOL_PATH}")),
         at(&format!("origin/dev:{PROTOCOL_PATH}"))
     );
+    // The parked ancestry stays on this installation, under its own ref.
+    let contains = format!("--contains={before_upgrade}");
+    let kept = |dir: &Path| {
+        let out = g_may_fail(dir, &["for-each-ref", &contains, "refs/sdh/replaced/dev"]);
+        out.status.success() && !out.stdout.is_empty()
+    };
+    assert!(kept(owner));
+    assert!(!kept(&fx.origin));
 
     // Invalidate the cached proof at the same checkout binding.
     rebind_local_path(&fx.main_db, fx.main_repo, owner.to_str()).unwrap();
     verify();
-    assert_eq!(at("HEAD"), adopted, "no redundant join for the same tip");
+    assert_eq!(at("HEAD"), published, "nothing to join for the same tip");
 
-    // Model the next normal Git publication by the owner from a clean
-    // checkout. The parked ancestry must stay on this installation.
-    let next = commit_files_onto_rev(
-        &git,
-        owner,
-        &published,
-        &[FileChange {
-            rel_path: "README.md".into(),
-            content: Some(FileContent::Bytes(b"ordinary published change\n".to_vec())),
-        }],
-        "ordinary published change",
-        "Owner",
-        "owner@example.invalid",
-    )
-    .unwrap()
-    .unwrap();
-    let pushed =
-        push_refs_checked(&git, owner, "origin", &[(&next, "dev", Some(&published))]).unwrap();
-    assert_eq!(pushed, [("dev".into(), PushOutcome::Pushed)]);
-    verify();
-    assert_eq!(at("HEAD^1"), adopted);
-    assert_eq!(at("HEAD^2"), next);
-    assert_eq!(at("HEAD^{tree}"), at("origin/dev^{tree}"));
-    assert_eq!(fx.remote_rev("dev").as_deref(), Some(next.as_str()));
-    let updated = at("HEAD");
-    verify();
-    assert_eq!(at("HEAD"), updated);
-    assert_eq!(fx.remote_rev("dev").as_deref(), Some(next.as_str()));
+    // The next ordinary commit and push from this checkout. On top of a join
+    // it would have moved the published transition off the owner lineage.
+    write(owner, "README.md", "ordinary published change\n");
+    g(owner, &["add", "README.md"]);
+    g(owner, &["commit", "-qm", "ordinary published change"]);
+    g(owner, &["push", "-q", "origin", "dev"]);
+    let next = at("HEAD");
+    for _ in 0..2 {
+        verify();
+        assert_eq!(at("HEAD"), next);
+        assert_eq!(fx.remote_rev("dev").as_deref(), Some(next.as_str()));
+    }
 }
 
 #[test]
