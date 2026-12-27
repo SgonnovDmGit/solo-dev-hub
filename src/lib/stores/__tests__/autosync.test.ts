@@ -8,9 +8,11 @@ import { get, writable } from 'svelte/store';
 
 const syncProject = vi.fn();
 const setSharedAdminVerified = vi.fn();
+const finishAutomaticSync = vi.fn(async () => ({ errors: [] }));
 vi.mock('$lib/api/tauri-commands', () => ({
   syncProject: (id: number) => syncProject(id),
   probeSharedRepos: vi.fn(),
+  finishAutomaticSync: () => finishAutomaticSync(),
   setSharedAdminVerified: (...args: unknown[]) => setSharedAdminVerified(...args),
 }));
 
@@ -134,6 +136,33 @@ describe('auto-sync rule findings', () => {
     autoSyncEnabled.set(true);
     await vi.advanceTimersByTimeAsync(60_000);
     expect(syncProject.mock.calls).toEqual([[info.id]]);
+  });
+
+  it('commits the synced files once, after the last project and even if one failed', async ({ onTestFinished }) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { projects } = await import('../projects');
+    const original = get(projects);
+    onTestFinished(() => { warn.mockRestore(); projects.set(original); });
+    projects.set([7, 8, 9].map((id) => ({ ...original[0], id })));
+    finishAutomaticSync.mockClear();
+    syncProject.mockResolvedValueOnce(result({})).mockRejectedValueOnce(new Error('x')).mockResolvedValue(result({}));
+    await runOneTick();
+    expect(syncProject).toHaveBeenCalledTimes(3);
+    expect(finishAutomaticSync).toHaveBeenCalledTimes(1);
+    expect(finishAutomaticSync.mock.invocationCallOrder[0]).toBeGreaterThan(syncProject.mock.invocationCallOrder[2]);
+  });
+
+  it('rests for the whole interval after a run longer than the interval', async () => {
+    syncProject.mockImplementation(
+      () => new Promise((done) => setTimeout(() => done(result({})), 20 * 60_000)),
+    );
+    await runOneTick();
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    expect(refreshAfterSync).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(14 * 60_000);
+    expect(syncProject).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    expect(syncProject).toHaveBeenCalledTimes(2);
   });
 
   it('stays quiet on ordinary errors and when no rule changed', async () => {

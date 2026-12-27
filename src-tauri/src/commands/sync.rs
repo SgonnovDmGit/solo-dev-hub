@@ -482,10 +482,25 @@ pub fn sync_project(
                 }
             }
         });
-    crate::commands::rule_proposals::schedule_index_refresh(&app);
-    crate::commands::rule_proposals::schedule_pending_rule_deliveries(&app);
-    crate::commands::rule_proposals::schedule_auto_decisions(&app);
+    if !automatic {
+        schedule_rule_work(&app);
+    }
     result
+}
+
+/// Closes a run of automatic project syncs: the portfolio-wide work they share
+/// is done once instead of after each project (T-000347).
+#[tauri::command(async)]
+pub fn finish_automatic_sync(app: tauri::AppHandle, db: State<AppDb>) -> SyncResult {
+    let result = sync::commit_synced_files(&db);
+    schedule_rule_work(&app);
+    result
+}
+
+fn schedule_rule_work(app: &tauri::AppHandle) {
+    crate::commands::rule_proposals::schedule_index_refresh(app);
+    crate::commands::rule_proposals::schedule_pending_rule_deliveries(app);
+    crate::commands::rule_proposals::schedule_auto_decisions(app);
 }
 
 /// Contributor mode: probe the role-less repos for a shared structure and run
@@ -497,9 +512,7 @@ pub fn probe_shared_repos(
     repo_id: Option<i64>,
 ) -> Result<SyncResult, String> {
     let result = sync::probe_shared_repos(&db, repo_id);
-    crate::commands::rule_proposals::schedule_index_refresh(&app);
-    crate::commands::rule_proposals::schedule_pending_rule_deliveries(&app);
-    crate::commands::rule_proposals::schedule_auto_decisions(&app);
+    schedule_rule_work(&app);
     result
 }
 

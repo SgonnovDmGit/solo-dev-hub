@@ -20,6 +20,13 @@ export async function syncProject(projectId: number, focusRepo?: number, automat
   return result;
 }
 
+/** Closes a run of automatic syncs: commits their files, once for the portfolio. */
+export async function finishAutomaticSync(): Promise<SyncResult> {
+  const result = await invoke<SyncResult>('finish_automatic_sync');
+  void refreshProposalsSummary();
+  return result;
+}
+
 /** T-000334: resolves once every one of these repos has been free at least once. */
 export async function waitForRepos(ids: number[]): Promise<void> {
   return invoke<void>('wait_for_repos', { ids });

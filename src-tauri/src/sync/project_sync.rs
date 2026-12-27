@@ -1832,6 +1832,15 @@ pub enum ProjectSyncObservation {
     OwnerFetched(i64),
 }
 
+/// The last step of a run of automatic passes: commit what they synced.
+pub fn commit_synced_files(db: &AppDb) -> SyncResult {
+    let mut c = SyncCounters::new();
+    if let Some(git) = crate::git_ops::check_git_available() {
+        autocommit_portfolio_repos(db, &git, &Default::default(), &mut c);
+    }
+    c.into_result()
+}
+
 pub fn run_project_sync_observed(
     db: &AppDb,
     project_id: i64,
@@ -2108,8 +2117,12 @@ fn project_pass(
         for detail in sync::topology::remote_req::run_project(db, &git, project_id) {
             c.push(sync::topology::remote_req::issue(detail));
         }
-        phase(ProjectSyncStage::OtherRepos);
-        autocommit_portfolio_repos(db, &git, &handled, &mut c);
+        // The timer walks the projects one by one and commits the portfolio
+        // once, after the last of them (T-000347).
+        if explicit {
+            phase(ProjectSyncStage::OtherRepos);
+            autocommit_portfolio_repos(db, &git, &handled, &mut c);
+        }
     }
     // v0.20.0: record sync event. SyncResult fields per models.rs — copied + responses + migrated
     let total_changes = (c.copied + c.responses + c.migrated) as i64;
@@ -2945,6 +2958,27 @@ mod tests {
         job.join().unwrap();
         let only = BTreeSet::from([id]);
         assert_eq!(skipped.unwrap(), (only.clone(), only));
+    }
+
+    /// T-000347: the timer syncs project after project; what they left in the
+    /// portfolio is committed once, by the step that closes the run.
+    #[test]
+    #[ignore = "spawns git: slow on Windows, run with --include-ignored (CI does)"]
+    fn automatic_passes_leave_the_commit_to_the_end_of_the_run() {
+        let db = make_db();
+        let dir = TempDir::new().unwrap();
+        let id = autocommit_fixture(&db, dir.path(), false);
+        let project = db.get_repository(id).unwrap().project_id.unwrap();
+        let committed = || {
+            let files = ["ls-tree", "-r", "--name-only", "HEAD", "docs/server-api"];
+            autocommit_git(dir.path(), &files)
+        };
+        project_pass(&db, project, None, false, None, false, &|_| {}).unwrap();
+        assert_eq!(committed(), "");
+        let closed = commit_synced_files(&db);
+        assert!(closed.errors.is_empty(), "{:?}", closed.errors);
+        assert_eq!(closed.committed.len(), 1);
+        assert_eq!(committed(), "docs/server-api/api.md");
     }
 
     /// T-000243 review (thirteenth pass): the portfolio autocommit loop

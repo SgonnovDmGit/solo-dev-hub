@@ -280,6 +280,7 @@ pub fn run() {
             // Requirements sync
             commands::sync::sync_global_claude_md,
             commands::sync::sync_project,
+            commands::sync::finish_automatic_sync,
             commands::sync::probe_shared_repos,
             commands::sync::wait_for_repos,
             commands::sync::init_docs_for_repo,
