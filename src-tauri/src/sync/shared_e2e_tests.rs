@@ -2255,6 +2255,61 @@ fn compact_chronology_restarts_from_published_files_without_an_origin() {
         attempt();
         assert_eq!(status().state, "verified", "{:?}", status());
         assert_eq!(fx.remote_rev("dev").unwrap(), published);
+
+        // T-000349: a no-ff release that dev is fast-forwarded to leaves the
+        // transition behind a second parent.
+        let tree = |rev: &str| g(root, &["rev-parse", &format!("{rev}^{{tree}}")]);
+        let after = tree(&published);
+        let merge = |first: &str, second: &str, subject: &str| {
+            let args = [
+                "commit-tree",
+                &after,
+                "-p",
+                first,
+                "-p",
+                second,
+                "-m",
+                subject,
+            ];
+            let tip = g(root, &args);
+            g(root, &["push", "-q", "origin", &format!("{tip}:dev")]);
+            for _ in 0..2 {
+                attempt();
+            }
+            assert_eq!(status().state, "verified", "{subject}: {:?}", status());
+            assert_eq!(fx.remote_rev("dev").unwrap(), tip, "{subject}");
+            tip
+        };
+        let released = merge(&orphan, &published, "release");
+        // The other way round: the copy delivered to a participant is on the
+        // first-parent lineage, the owner's own transition is not.
+        let work = g(
+            root,
+            &[
+                "commit-tree",
+                &tree(&orphan),
+                "-p",
+                &orphan,
+                "-m",
+                "participant work",
+            ],
+        );
+        let copy = g(
+            root,
+            &[
+                "-c",
+                &format!("user.name={SDH_COMMIT_NAME}"),
+                "-c",
+                &format!("user.email={SDH_COMMIT_EMAIL}"),
+                "commit-tree",
+                &after,
+                "-p",
+                &work,
+                "-m",
+                &g(root, &["log", "-1", "--format=%B", &published]),
+            ],
+        );
+        merge(&copy, &released, "merge of the published dev");
         w.check_origin();
     }
 }
@@ -4207,6 +4262,60 @@ fn a_rule_without_a_journal_still_reaches_the_participant() {
     }
     w.sync_helper();
     assert_eq!(w.helper_file(RULE), text);
+}
+
+/// An older SDH published a note without its journal. Every branch holds the same
+/// bytes, so one such file must not stop the chronology of the repository.
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn an_agreed_note_without_a_journal_does_not_stop_the_repository() {
+    use crate::git_sync::{commit_files_onto_rev, FileChange, FileContent};
+    use crate::sync::autocommit::{SDH_COMMIT_EMAIL, SDH_COMMIT_NAME};
+    use crate::sync::edit_clocks::compact_ledger_path;
+
+    const NOTE: &str = "docs/InOutBox/outbox/peer/NOTE-001_unclocked.md";
+    let w = World::new();
+    w.join();
+    w.sync_owner();
+    let fx = &w.fx;
+    let journal = compact_ledger_path(NOTE).unwrap();
+    let text = "# Published without a journal\n";
+    g(&fx.main_dir, &["fetch", "-q", "origin"]);
+    for branch in ["dev", "helper-dev"] {
+        let change = FileChange {
+            rel_path: NOTE.into(),
+            content: Some(FileContent::Bytes(text.into())),
+        };
+        let next = commit_files_onto_rev(
+            &gb(),
+            &fx.main_dir,
+            &fx.remote_rev(branch).unwrap(),
+            &[change],
+            "chore(sdh-sync): sync shared files\n\nSDH-Participant: owner",
+            SDH_COMMIT_NAME,
+            SDH_COMMIT_EMAIL,
+        )
+        .unwrap()
+        .unwrap();
+        let refspec = format!("{next}:refs/heads/{branch}");
+        g(&fx.main_dir, &["push", "-q", "origin", &refspec]);
+    }
+    for _ in 0..3 {
+        maintain_chronology(&fx.main_db, &gb(), fx.main_repo);
+    }
+    let status = maintenance_status(&fx.main_db, fx.main_repo);
+    assert_eq!(status.state, "verified", "{status:?}");
+    for branch in ["dev", "helper-dev"] {
+        assert_eq!(fx.remote_file(branch, NOTE).as_deref(), Some(text));
+        assert!(fx.remote_file(branch, &journal).is_some(), "{branch}");
+    }
+
+    // The next edit is an ordinary one and reaches the other side.
+    let edited = "# Edited by its author\n";
+    write(&fx.main_dir, NOTE, edited);
+    w.sync_owner();
+    w.sync_helper();
+    assert_eq!(w.helper_file(NOTE), edited);
 }
 
 /// The owner works on the participant's branch, and their own local `dev` stays

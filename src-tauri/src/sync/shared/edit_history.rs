@@ -1334,82 +1334,42 @@ impl ActivationOrigin {
                     )
                     && marker_change(commit, Some(marker)).is_some()
             });
-            let transition = candidates
+            let first = candidates
                 .next()
                 .ok_or("canonical chronology 3 has no proven owner transition")?;
-            // Participant delivery may later be merged into the owner ref.
-            // Only a transition on its first-parent lineage is canonical.
+            // The copy delivered to a participant may be merged into the owner
+            // ref, so the first-parent lineage goes first. An ordinary pull or
+            // a no-ff release leaves the owner's own commit behind a second
+            // parent: there each candidate stands on its proof (T-000349).
             let first_parent = git_sync::run_ok(
                 git,
                 root,
                 &["--no-replace-objects", "rev-list", "--first-parent", dev],
             )?;
             let lineage: BTreeSet<_> = text(&first_parent.stdout)?.lines().collect();
-            let mut transitions = std::iter::once(transition)
+            let (direct, merged): (Vec<_>, Vec<_>) = std::iter::once(first)
                 .chain(candidates)
-                .filter(|commit| lineage.contains(commit.oid.as_str()));
-            let transition = transitions
-                .next()
-                .ok_or("canonical chronology 3 transition is not on the owner lineage")?;
-            if transitions.next().is_some() {
+                .partition(|commit| lineage.contains(commit.oid.as_str()));
+            if direct.len() > 1 {
                 return Err("canonical chronology 3 has multiple owner transitions".into());
             }
-            let parent = &transition.parents[0];
-            let structure = git_sync::show_file_capped(
-                git,
-                root,
-                parent,
-                super::STRUCTURE_REL_PATH,
-                super::ss::MAX_STRUCTURE_BYTES,
-            )?
-            .ok_or("canonical chronology 3 transition has no owner structure")?;
-            let structure = super::ss::parse_structure(&structure)?;
-            if !super::ss::logins_equal(&structure.main.login, owner)
-                || transition.changes.contains_key(super::STRUCTURE_REL_PATH)
-            {
-                return Err("canonical chronology 3 transition changed owner authority".into());
-            }
-            let compact = CompactOrigin {
-                oid: transition.oid.clone(),
-                marker: marker.to_owned(),
-                owner: owner.to_owned(),
-                independent: transition.subject == COMPACT_RECOVERY_SUBJECT,
-            };
-            if compact.independent {
-                if protocol.disputed_reqs.is_some()
-                    || &protocol.baseline_commit != parent
-                    || prior_compact(git, root, &history, transition)?
-                {
-                    return Err(
-                        "independent compact origin does not bind its canonical parent".into(),
-                    );
-                }
-                return Ok(Self {
-                    oid: transition.oid.clone(),
-                    parent: parent.clone(),
+            let mut refusal = None;
+            for transition in direct.into_iter().chain(merged) {
+                match Self::compact_origin(
+                    git,
+                    root,
+                    marker,
+                    owner,
                     activated_at,
-                    transition: None,
-                    marker: marker.to_owned(),
-                    compact: Some(compact),
-                    held: BTreeSet::new(),
-                    held_heads: BTreeMap::new(),
-                });
+                    &protocol,
+                    &history,
+                    transition,
+                ) {
+                    Ok(origin) => return Ok(origin),
+                    Err(e) => refusal = refusal.or(Some(e)),
+                }
             }
-            let old = marker_change(transition, Some(marker))
-                .and_then(|change| change.before.as_ref())
-                .ok_or("canonical chronology 3 transition has no v2 parent marker")?;
-            let old_protocol =
-                crate::sync::edit_clocks::parse_protocol(&super::cat_blob(git, root, &old.oid)?)?;
-            if old_protocol.chronology != super::RECOVERED_CHRONOLOGY_VERSION
-                || old_protocol.disputed_reqs != protocol.disputed_reqs
-                || old_protocol.baseline_commit != protocol.baseline_commit
-                || old_protocol.activated_at != protocol.activated_at
-            {
-                return Err("canonical chronology 3 does not preserve the v2 origin".into());
-            }
-            let mut origin = Self::find(git, root, parent, &old.oid, owner)?;
-            origin.compact = Some(compact);
-            return Ok(origin);
+            return Err(refusal.expect("at least one candidate"));
         }
         if history
             .iter()
@@ -1511,6 +1471,73 @@ impl ActivationOrigin {
             held,
             held_heads: protocol.disputed_reqs.map(|d| d.heads).unwrap_or_default(),
         })
+    }
+
+    /// Prove that `transition` is the owner's move to compact journals.
+    fn compact_origin(
+        git: &GitBinary,
+        root: &Path,
+        marker: &str,
+        owner: &str,
+        activated_at: i64,
+        protocol: &crate::sync::edit_clocks::ProtocolFile,
+        history: &[HistoryCommit],
+        transition: &HistoryCommit,
+    ) -> Result<Self, String> {
+        let parent = &transition.parents[0];
+        let structure = git_sync::show_file_capped(
+            git,
+            root,
+            parent,
+            super::STRUCTURE_REL_PATH,
+            super::ss::MAX_STRUCTURE_BYTES,
+        )?
+        .ok_or("canonical chronology 3 transition has no owner structure")?;
+        let structure = super::ss::parse_structure(&structure)?;
+        if !super::ss::logins_equal(&structure.main.login, owner)
+            || transition.changes.contains_key(super::STRUCTURE_REL_PATH)
+        {
+            return Err("canonical chronology 3 transition changed owner authority".into());
+        }
+        let compact = CompactOrigin {
+            oid: transition.oid.clone(),
+            marker: marker.to_owned(),
+            owner: owner.to_owned(),
+            independent: transition.subject == COMPACT_RECOVERY_SUBJECT,
+        };
+        if compact.independent {
+            if protocol.disputed_reqs.is_some()
+                || &protocol.baseline_commit != parent
+                || prior_compact(git, root, history, transition)?
+            {
+                return Err("independent compact origin does not bind its canonical parent".into());
+            }
+            return Ok(Self {
+                oid: transition.oid.clone(),
+                parent: parent.clone(),
+                activated_at,
+                transition: None,
+                marker: marker.to_owned(),
+                compact: Some(compact),
+                held: BTreeSet::new(),
+                held_heads: BTreeMap::new(),
+            });
+        }
+        let old = marker_change(transition, Some(marker))
+            .and_then(|change| change.before.as_ref())
+            .ok_or("canonical chronology 3 transition has no v2 parent marker")?;
+        let old_protocol =
+            crate::sync::edit_clocks::parse_protocol(&super::cat_blob(git, root, &old.oid)?)?;
+        if old_protocol.chronology != super::RECOVERED_CHRONOLOGY_VERSION
+            || old_protocol.disputed_reqs != protocol.disputed_reqs
+            || old_protocol.baseline_commit != protocol.baseline_commit
+            || old_protocol.activated_at != protocol.activated_at
+        {
+            return Err("canonical chronology 3 does not preserve the v2 origin".into());
+        }
+        let mut origin = Self::find(git, root, parent, &old.oid, owner)?;
+        origin.compact = Some(compact);
+        Ok(origin)
     }
 
     pub(super) fn compact(&self) -> bool {
@@ -1687,6 +1714,10 @@ pub(super) fn recovery_changes(
         None,
     )?
     .require_complete()
+}
+
+fn no_proof(path: &str) -> String {
+    format!("{path}: no proven edit clocks after v2; run shared sync")
 }
 
 #[derive(Default)]
@@ -2699,15 +2730,24 @@ fn recovery_plan_with_files(
             Some(contents) => Ok(Cow::Borrowed(contents[oid].as_slice())),
             None => reader.borrow_mut().read(git, root, oid).map(Cow::Owned),
         };
-        if first_activation
+        // T-000348: a file published without its journal has no evidence either.
+        // While every copy agrees there is nothing to lose, so it starts the
+        // same way instead of stopping the whole repository.
+        let unproven = (checkpoint.is_some() || cutover) && !settles;
+        if (first_activation || (unproven && compact))
             && uses_whole_file_clock(path)
             && evidence.winners.is_empty()
             && ledgers.iter().all(|l| l.entries.is_empty())
         {
             if let Some(oid) = oids.iter().flatten().next() {
                 let mut removals = BTreeMap::new();
-                let disagreement =
-                    || format!("{path}: enrolled branches disagree on the initial file");
+                let disagreement = || {
+                    if unproven {
+                        no_proof(path)
+                    } else {
+                        format!("{path}: enrolled branches disagree on the initial file")
+                    }
+                };
                 for (tip, observed) in tips.iter().zip(&oids) {
                     if observed.as_ref() == Some(oid) {
                         continue;
@@ -2756,7 +2796,7 @@ fn recovery_plan_with_files(
                                         })
                                 })
                         });
-                    if !exact_unproven_removal {
+                    if unproven || !exact_unproven_removal {
                         if settle.is_some() {
                             continue;
                         }
@@ -2794,9 +2834,7 @@ fn recovery_plan_with_files(
             && !(settles && oids.iter().any(Option::is_some))
         {
             if (checkpoint.is_some() || cutover) && oids.iter().any(Option::is_some) {
-                return Err(format!(
-                    "{path}: no proven edit clocks after v2; run shared sync"
-                ));
+                return Err(no_proof(path));
             }
             return Ok(changes);
         }

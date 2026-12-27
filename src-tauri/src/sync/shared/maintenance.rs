@@ -1170,7 +1170,11 @@ fn run(
         }
         register_merge_driver(git, root).map_err(checkout)?;
         require_current_v2_pins(&pinned)?;
-        import_incoming_verified(db, git, id, root, Some(&checkout_tip)).map_err(proof)?;
+        if let Err(e) = import_incoming_verified(db, git, id, root, Some(&checkout_tip)) {
+            // What the import misses may be the very repair that is not
+            // published yet: name that instead of "run SDH sync".
+            return Err(proof(independent_hold.unwrap_or(e)));
+        }
         if let Some(reason) = independent_hold {
             return Err(refuse(proof(reason)));
         }

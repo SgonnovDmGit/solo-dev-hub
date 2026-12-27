@@ -24,6 +24,9 @@ Update every installation of a shared project. Chronology that has to start over
 - A local `dev` that is far behind no longer overwrites newer chronology. While the owner worked on another branch, a sync could return a contributor's branch to an older format (T-000348).
 - Rules and the codex are delivered again in projects where the chronology started over: the first change of such a file used to be held for good (T-000348).
 - A linked Git worktree whose folder was deleted no longer stops the chronology of its repository (T-000348).
+- An ordinary `git pull` or a release merged with `--no-ff` no longer stops the edit chronology of a shared repository (T-000349).
+- One document that an older SDH published without its journal no longer stops the chronology of the whole repository while every branch holds the same version (T-000348).
+- While a long history is still being read, the Participants tab shows the progress instead of asking for a sync that would not help (T-000348).
 - An old unsent SDH copy of a participant's branch no longer blocks delivery with a merge conflict nobody can resolve (T-000348).
 - The Sync screen no longer stays on "Syncing..." while repositories are being checked (T-000347).
 - Turning off an environment override or excluding a secret takes effect only after GitHub has removed the environment secret. Previously SDH showed it as off while deploys kept using the old value (T-000337).
