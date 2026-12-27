@@ -62,6 +62,23 @@ pub(super) fn settle_commit(db: &AppDb, repo: i64, key: Option<u64>) {
     settle(&COMMITS, db, repo, key);
 }
 
+/// A history that never gets read must not hold the automatic sync for good.
+const HISTORY_WAIT: Duration = Duration::from_secs(30 * 60);
+static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// The pass would put itself off and be repeated as soon as the history is read.
+pub(super) fn waits_for_history(db: &AppDb, project: i64) -> bool {
+    // Phase A also visits the servers this project exchanges requirements with.
+    let own = db.list_repos_by_project(Some(project)).unwrap_or_default();
+    let neighbors = super::project_sync::local_req_git_neighbors(db, project);
+    STARTED.elapsed() < HISTORY_WAIT
+        && neighbors
+            .into_iter()
+            .filter_map(|id| db.get_repository(id).ok())
+            .chain(own)
+            .any(|repo| shared::quiet::history_unread(db, &repo))
+}
+
 /// Everything an automatic pass of `project` depends on. `None`: it cannot be
 /// told, or a repository still has work to finish.
 pub(super) fn project_key(db: &AppDb, project: i64, home: Option<&Path>) -> Option<u64> {
@@ -71,9 +88,16 @@ pub(super) fn project_key(db: &AppDb, project: i64, home: Option<&Path>) -> Opti
     // Requirements, contracts and codices travel along these links.
     let linked = db.list_project_microservices(project).ok()?;
     let parents = db.list_parents_of_microservice(project).ok()?;
+    let is_codex = |id| db.get_project(id).is_ok_and(|p| p.project_type == "codex");
+    let codex = is_codex(project);
     for id in linked.into_iter().chain(parents.into_iter().map(|p| p.id)) {
-        let repos = db.list_repos_by_project(Some(id)).ok()?;
-        repos.into_iter().for_each(&mut add);
+        if codex || is_codex(id) {
+            let repos = db.list_repos_by_project(Some(id)).ok()?;
+            repos.into_iter().for_each(&mut add);
+        } else {
+            // A missing server repository is reported by the pass itself.
+            db.server_repo_of_microservice(id).map(&mut add).ok();
+        }
     }
     for repo in own {
         let peers = db.peers_of_repo(repo.id).ok()?;

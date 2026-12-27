@@ -286,7 +286,7 @@ fn plan_trees(
                     read_pair(p, encoded.as_deref(), read)
                 }?
             } {
-                None if active && (present || b.is_some()) => {
+                None if active && (present || b.is_some()) && !needs_no_clock(p) => {
                     Err(format!("{clock}: missing edit clocks on {name} for {p}"))
                 }
                 l => Ok(l),

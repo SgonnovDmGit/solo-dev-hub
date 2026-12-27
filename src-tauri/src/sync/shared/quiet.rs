@@ -93,19 +93,27 @@ fn published(repo: &Repository) -> Option<Heads> {
 }
 
 /// The part of `project_rest`'s comparison only a shared repository has. `None`
-/// while its chronology is still being worked on.
+/// until its chronology has been looked at.
 pub(in crate::sync) fn project_part(
     db: &AppDb,
     repo: &Repository,
     root: &Path,
 ) -> Option<impl std::hash::Hash> {
-    let status = maintenance_status(db, repo.id);
-    if !finished(&status) || renews_evidence(db, repo.id) || maintenance::has_deferred(repo.id) {
+    let outcome = maintenance::last_outcome(repo.id)?;
+    if renews_evidence(db, repo.id) {
         return None;
     }
     let resets = RESETS.lock().unwrap();
     let resets = (resets.0, resets.1.get(&repo.id).copied());
-    Some((published(repo)?, checkout(root)?, resets, status.phase))
+    Some((published(repo)?, checkout(root)?, resets, outcome))
+}
+
+/// The first check after a start reads long histories in portions. A project
+/// pass meanwhile only puts itself off and is repeated in full afterwards.
+pub(in crate::sync) fn history_unread(db: &AppDb, repo: &Repository) -> bool {
+    repo.local_path.is_some()
+        && is_shared_repo(db, repo.id)
+        && maintenance::last_outcome(repo.id).is_none_or(|outcome| outcome.reading)
 }
 
 /// A contributor's remote requirements need their evidence renewed by the pass

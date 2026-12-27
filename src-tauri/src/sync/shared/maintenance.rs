@@ -73,6 +73,31 @@ const REFUSAL_TTL: Duration = Duration::from_secs(600);
 static REFUSED: LazyLock<Mutex<HashMap<i64, (VerifiedInput, ChronologyStatus, Instant)>>> =
     LazyLock::new(Default::default);
 static STATUS: LazyLock<Mutex<HashMap<i64, Observation>>> = LazyLock::new(Default::default);
+static OUTCOMES: LazyLock<Mutex<HashMap<i64, Outcome>>> = LazyLock::new(Default::default);
+
+/// How the last finished check of a repository ended. Unlike the status, it does
+/// not flicker while the next check is running.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct Outcome {
+    state: &'static str,
+    phase: &'static str,
+    /// A long history is read in portions; this one is not finished yet.
+    pub(super) reading: bool,
+}
+
+pub(super) fn last_outcome(id: i64) -> Option<Outcome> {
+    OUTCOMES.lock().unwrap().get(&id).cloned()
+}
+
+fn record_outcome(id: i64, status: &ChronologyStatus) {
+    let detail = status.detail.as_deref().unwrap_or_default();
+    let outcome = Outcome {
+        state: status.state,
+        phase: status.phase,
+        reading: detail.contains(edit_history::REPLAY_PENDING),
+    };
+    OUTCOMES.lock().unwrap().insert(id, outcome);
+}
 
 // Continue only a requested project pass, never every project discovered by
 // the background timer. Different parent projects may share this checkout.
@@ -437,18 +462,19 @@ fn attempt_with_fetch(
         fetch_heads,
         &progress,
     );
-    match result {
-        Ok(proof) => put(
-            generation,
-            ChronologyStatus {
+    let (status, proof) = match result {
+        Ok(proof) => {
+            let verified = ChronologyStatus {
                 state: "verified",
                 phase: "checkout",
                 detail: None,
-            },
-            Some(proof),
-        ),
-        Err(status) => put(generation, status, None),
-    }
+            };
+            (verified, Some(proof))
+        }
+        Err(status) => (status, None),
+    };
+    record_outcome(id, &status);
+    put(generation, status, proof);
     lifecycle_is_current(id, root, generation) && ss::read_shared_import(db, id).blobs != before
 }
 

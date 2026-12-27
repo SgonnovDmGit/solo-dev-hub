@@ -10,6 +10,7 @@ Update every installation of a shared project. Chronology that has to start over
 - Background checks of shared repositories no longer run Git when nothing has changed. SDH asks GitHub about all repositories in one request, runs at most three checks at a time and gives way to a manual sync. The first check of a long history starts far fewer Git processes (T-000347).
 - Auto-sync waits the configured interval after a run ends. On a large portfolio a run took longer than the interval, so the next one started at once and Git never rested. Files synced by the run are committed together at its end (T-000347).
 - Auto-sync skips projects where nothing has changed since the last complete run: no files, commits, pushes, links or rules. A full check still happens every four hours, and a manual sync always runs in full. `CLAUDE.md` and `docs/project.md` are no longer rewritten when their text is the same (T-000347).
+- After a start, auto-sync waits for the first reading of long histories instead of going over the same projects several times (T-000347).
 - Before a database upgrade SDH saves a copy next to it and applies each step completely or not at all. If the upgrade fails, a window explains what happened instead of the app closing silently (T-000338).
 - Screens read the database without blocking the window (T-000341).
 
@@ -20,6 +21,8 @@ Update every installation of a shared project. Chronology that has to start over
 - A local branch that drifted away from GitHub because of old SDH commits returns to the published one when those commits add nothing to it. The previous tip stays under `refs/sdh/replaced/` (T-000348).
 - Leftover chronology of read receipts no longer blocks the move to the compact format (T-000348).
 - A local `dev` that is far behind no longer overwrites newer chronology. While the owner worked on another branch, a sync could return a contributor's branch to an older format (T-000348).
+- Rules and the codex are delivered again in projects where the chronology started over: the first change of such a file used to be held for good (T-000348).
+- A linked Git worktree whose folder was deleted no longer stops the chronology of its repository (T-000348).
 - An old unsent SDH copy of a participant's branch no longer blocks delivery with a merge conflict nobody can resolve (T-000348).
 - The Sync screen no longer stays on "Syncing..." while repositories are being checked (T-000347).
 - Turning off an environment override or excluding a secret takes effect only after GitHub has removed the environment secret. Previously SDH showed it as off while deploys kept using the old value (T-000337).

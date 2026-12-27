@@ -4150,6 +4150,65 @@ fn a_settled_shared_project_rests_until_a_teammate_pushes() {
     assert!(done.contains("T-500001"), "{done}");
 }
 
+/// An independent start of the chronology writes no journals for the files only
+/// the owner publishes. The next edit of a rule still has to reach the others.
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn a_rule_without_a_journal_still_reaches_the_participant() {
+    use crate::git_sync::{commit_files_onto_rev, FileChange};
+    use crate::sync::autocommit::{SDH_COMMIT_EMAIL, SDH_COMMIT_NAME};
+    use crate::sync::edit_clocks::compact_ledger_path;
+
+    const RULE: &str = "docs/sdh_skills/sdh-debugging.md";
+    let w = World::new();
+    w.join();
+    w.sync_owner();
+    let fx = &w.fx;
+    let journal = compact_ledger_path(RULE).unwrap();
+    for branch in ["dev", "helper-dev"] {
+        assert!(fx.remote_file(branch, &journal).is_some(), "{branch}");
+        let tip = fx.remote_rev(branch).unwrap();
+        g(&fx.main_dir, &["fetch", "-q", "origin"]);
+        let change = FileChange {
+            rel_path: journal.clone().into(),
+            content: None,
+        };
+        let next = commit_files_onto_rev(
+            &gb(),
+            &fx.main_dir,
+            &tip,
+            &[change],
+            "chore(sdh-sync): sync shared files\n\nSDH-Participant: owner",
+            SDH_COMMIT_NAME,
+            SDH_COMMIT_EMAIL,
+        )
+        .unwrap()
+        .unwrap();
+        let refspec = format!("{next}:refs/heads/{branch}");
+        g(&fx.main_dir, &["push", "-q", "origin", &refspec]);
+    }
+    g(&fx.main_dir, &["pull", "-q", "--ff-only", "origin", "dev"]);
+    w.sync_helper();
+
+    let text = "# The owner's new debugging rule\n";
+    fx.main_db
+        .upsert_template_file("_global", "skill.sdh-debugging.md.tmpl", text, true)
+        .unwrap();
+    for _ in 0..3 {
+        let pass = w.sync_owner();
+        let held = |issue: &crate::models::SyncIssue| {
+            let detail = issue.detail.as_deref().unwrap_or_default();
+            detail.contains("missing edit clocks")
+        };
+        assert!(!pass.errors.iter().any(held), "{:?}", pass.errors);
+    }
+    for branch in ["dev", "helper-dev"] {
+        assert_eq!(fx.remote_file(branch, RULE).as_deref(), Some(text));
+    }
+    w.sync_helper();
+    assert_eq!(w.helper_file(RULE), text);
+}
+
 /// The owner works on the participant's branch, and their own local `dev` stays
 /// behind from before the format changed. A pass delivered that old marker, with
 /// its journals, over the published one.

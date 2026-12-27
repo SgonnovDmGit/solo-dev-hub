@@ -1864,6 +1864,9 @@ pub(super) fn automatic_pass(
     home: Option<PathBuf>,
     observe: &dyn Fn(ProjectSyncObservation),
 ) -> Result<SyncResult, String> {
+    if project_rest::waits_for_history(db, project_id) {
+        return Ok(SyncCounters::new().into_result());
+    }
     let key = || project_rest::project_key(db, project_id, home.as_deref());
     let before = key();
     if project_rest::project_rests(db, project_id, before) {
@@ -2160,7 +2163,8 @@ fn finish_pass(db: &AppDb, project_id: i64, explicit: bool, mut c: SyncCounters)
     let mut busy = std::mem::take(&mut c.busy);
     busy.append(&mut c.exchange.busy);
     let mut result = c.into_result();
-    result.complete = busy.is_empty();
+    let deferred = |issue: &SyncIssue| issue.code == Code::SharedChronologyDeferred;
+    result.complete = busy.is_empty() && !result.errors.iter().any(deferred);
     if !explicit || busy.is_empty() {
         return result;
     }

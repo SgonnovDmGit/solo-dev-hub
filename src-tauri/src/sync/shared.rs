@@ -1710,6 +1710,9 @@ fn stamp_worktree_with_layout(
                 {
                     return Ok(());
                 }
+                if needs_no_clock(&rel) && wt_clock.is_none() {
+                    return Ok(());
+                }
                 return Err(format!("missing edit clocks on HEAD for {rel}"));
             }
             let read = |path: &str| {
@@ -1973,6 +1976,15 @@ fn is_subsequence(sub: &[String], full: &[String]) -> bool {
 /// Files only the owner writes: the owner's copy always wins.
 fn sole_writer(path: &str) -> bool {
     path == STRUCTURE_REL_PATH || path == PROTOCOL_PATH || path.starts_with("docs/sdh_skills/")
+}
+
+/// Rules and the codex mirror: only the owner publishes them, so there is never
+/// a dispute for a clock to settle. The independent start of a chronology and
+/// its recovery leave them out, and a missing journal is not a gap (T-000348).
+fn needs_no_clock(path: &str) -> bool {
+    [SKILLS_DIR, CODEX_DIR]
+        .iter()
+        .any(|dir| path.strip_prefix(dir).is_some_and(|p| p.starts_with('/')))
 }
 
 /// `.sdh/requests/<login>.json` of a login that is a participant by now.
@@ -3773,9 +3785,12 @@ fn planned_clock(
         )),
         l => Ok(l),
     };
-    let ours_required = active.0
+    let clocked = !artifact.is_some_and(needs_no_clock);
+    let ours_required = clocked
+        && active.0
         && artifact.is_some_and(|rel| ctx.ours.sha(rel).is_some() || ctx.base.contains_key(rel));
-    let theirs_required = active.1
+    let theirs_required = clocked
+        && active.1
         && artifact.is_some_and(|rel| ctx.theirs.contains_key(rel) || ctx.base.contains_key(rel));
     let parse = |bytes: Option<&[u8]>, location: &str| {
         bytes
