@@ -1742,17 +1742,34 @@ fn compact_chronology_waits_for_authoritative_writer_and_retries_atomic_ref_reje
             del: true,
         },
     );
+    // They clocked read receipts too. Nothing does now, so that journal has no
+    // owner to convert it for: it goes away and the receipt stays.
+    let receipt = "docs/InOutBox/outbox/neighbor/ANNOUNCE-001_news.md.ack/helper";
+    let receipt_clock = ledger_path(receipt);
+    let mut receipt_ledger = ClockLedger::new(receipt);
+    receipt_ledger.stamp(
+        FILE_KEY,
+        ClockEntry {
+            h: value_hash(b""),
+            t: 1_767_225_599,
+            src: "w:old-owner".into(),
+            del: false,
+        },
+    );
     let owner_tip = fx.remote_rev("dev").unwrap();
+    let put = |rel: &str, text: String| FileChange {
+        rel_path: rel.into(),
+        content: Some(FileContent::Bytes(text.into_bytes())),
+    };
     let with_rule = commit_files_onto_rev(
         &git,
         a,
         &owner_tip,
-        &[FileChange {
-            rel_path: rule_clock.clone().into(),
-            content: Some(FileContent::Bytes(
-                rule_ledger.serialize().unwrap().into_bytes(),
-            )),
-        }],
+        &[
+            put(&rule_clock, rule_ledger.serialize().unwrap()),
+            put(receipt, String::new()),
+            put(&receipt_clock, receipt_ledger.serialize().unwrap()),
+        ],
         "existing owner rule journal",
         "Fixture",
         "fixture@example.invalid",
@@ -1806,6 +1823,11 @@ fn compact_chronology_waits_for_authoritative_writer_and_retries_atomic_ref_reje
     for branch in ["dev", "helper-dev"] {
         let migrated_rule = fx.remote_file(branch, &compact_ledger_path(rule).unwrap());
         assert!(fx.remote_file(branch, &rule_clock).is_none());
+        assert!(fx.remote_file(branch, &receipt_clock).is_none());
+        assert_eq!(
+            fx.remote_file(branch, receipt).as_deref(),
+            (branch == "dev").then_some("")
+        );
         if branch == "dev" {
             let ledger = ClockLedger::parse(migrated_rule.unwrap().as_bytes(), rule).unwrap();
             assert_eq!(ledger.entries, rule_ledger.entries);

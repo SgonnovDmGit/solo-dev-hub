@@ -10,9 +10,10 @@ use crate::sync::edit_clocks::{
 use crate::sync::heading_occurrences::{self, Occurrence, OccurrenceEdit};
 use crate::sync::merge_by_id::{kind_for_path, merge_shared_file_projection, parse, Line};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::time::Instant;
 
 pub(super) const BATCH_COMMITS: usize = 200;
 pub(super) const REPLAY_PENDING: &str = "shared edit history pending; checked";
@@ -1071,6 +1072,21 @@ impl Replay {
         Ok(self.cursor == self.history.len())
     }
 
+    /// A rough size in memory: the changes and the recovered events dominate.
+    fn weight(&self) -> usize {
+        let changes: usize = self.history.iter().map(|c| c.changes.len() + 1).sum();
+        let events: usize = self
+            .paths
+            .values()
+            .flatten()
+            .map(|p| {
+                let manual: usize = p.newest_manual.values().map(Vec::len).sum();
+                p.winners.len() + p.occurrences.len() + p.independent_values.len() + manual + 1
+            })
+            .sum();
+        (changes + events) * 1024
+    }
+
     pub(super) fn complete(
         &self,
     ) -> Result<&BTreeMap<String, Result<RecoveredPath, String>>, String> {
@@ -1192,21 +1208,75 @@ struct ReplayKey {
 }
 
 type CachedReplay = Arc<Mutex<Option<(ReplayKey, Replay)>>>;
+type CacheSlot = (PathBuf, Option<(String, Vec<String>, bool)>);
+
+/// Estimated bytes of idle replays worth keeping. Dropping one means reading
+/// that whole history again once its branch moves.
+const MAX_IDLE_REPLAYS: usize = 256 * 1024 * 1024;
+/// A long history is read over many passes, with other repositories between
+/// them. Losing the part already read would restart it forever (T-000348).
+const UNFINISHED_KEPT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+#[derive(Default)]
+struct ReplayCache(HashMap<CacheSlot, (CachedReplay, Instant)>);
+
+impl ReplayCache {
+    fn slot(&mut self, key: CacheSlot, now: Instant, budget: usize) -> CachedReplay {
+        if !self.0.contains_key(&key) {
+            self.make_room(now, budget);
+        }
+        let (slot, used) = self
+            .0
+            .entry(key)
+            .or_insert_with(|| (Default::default(), now));
+        *used = now;
+        slot.clone()
+    }
+
+    /// Drop the least recently used replays nobody holds until the rest fits.
+    fn make_room(&mut self, now: Instant, budget: usize) {
+        let mut total = 0;
+        let mut idle = Vec::new();
+        self.0.retain(|key, (slot, used)| {
+            if Arc::strong_count(slot) > 1 {
+                return true;
+            }
+            let Ok(state) = slot.try_lock() else {
+                return true;
+            };
+            let Some((_, replay)) = state.as_ref() else {
+                return false;
+            };
+            let weight = replay.weight();
+            total += weight;
+            let unfinished = replay.cursor < replay.history.len();
+            if !unfinished || now.duration_since(*used) >= UNFINISHED_KEPT {
+                idle.push((*used, weight, key.clone()));
+            }
+            true
+        });
+        idle.sort_by_key(|(used, ..)| *used);
+        for (_, weight, key) in idle {
+            if total <= budget {
+                break;
+            }
+            total -= weight;
+            self.0.remove(&key);
+        }
+    }
+}
 
 fn replay_cache(root: &Path, verification: Option<(&str, &[String], bool)>) -> CachedReplay {
-    type CacheSlot = (PathBuf, Option<(String, Vec<String>, bool)>);
-    static CACHE: OnceLock<Mutex<HashMap<CacheSlot, CachedReplay>>> = OnceLock::new();
-    let mut cache = CACHE.get_or_init(Mutex::default).lock().unwrap();
+    static CACHE: LazyLock<Mutex<ReplayCache>> = LazyLock::new(Default::default);
     let key = (
         root.to_path_buf(),
         verification.map(|(tip, scope, local_only)| (tip.to_owned(), scope.to_vec(), local_only)),
     );
-    if cache.len() >= 64 && !cache.contains_key(&key) {
-        cache.retain(|_, value| Arc::strong_count(value) > 1);
-    }
-    cache.entry(key).or_default().clone()
+    let mut cache = CACHE.lock().unwrap();
+    cache.slot(key, Instant::now(), MAX_IDLE_REPLAYS)
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct ActivationOrigin {
     oid: String,
     parent: String,
@@ -1218,7 +1288,7 @@ pub(super) struct ActivationOrigin {
     held_heads: BTreeMap<String, String>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct CompactOrigin {
     oid: String,
     marker: String,
@@ -1907,6 +1977,44 @@ pub(super) fn verify_snapshot(
     origin: &ActivationOrigin,
     proof_heads: &[String],
 ) -> Result<(), String> {
+    // Pinned commits, the enrolled editors and the marker decide the answer, so
+    // a success stays one. Without this every pass kept the whole replay of
+    // every branch alive, or read it again (T-000347).
+    type Proof = (
+        PathBuf,
+        String,
+        Vec<String>,
+        BTreeSet<String>,
+        ActivationOrigin,
+        Vec<String>,
+    );
+    static PROVED: LazyLock<Mutex<HashSet<Proof>>> = LazyLock::new(Default::default);
+    const MAX_PROVED: usize = 2048;
+    let proof = |heads: &[String]| {
+        (
+            root.to_path_buf(),
+            tip.to_owned(),
+            scope.clone(),
+            enrolled.clone(),
+            origin.clone(),
+            heads.to_vec(),
+        )
+    };
+    let own = proof(&[]);
+    let with_heads = proof(proof_heads);
+    {
+        let proved = PROVED.lock().unwrap();
+        if proved.contains(&own) || proved.contains(&with_heads) {
+            return Ok(());
+        }
+    }
+    let remember = |proof| {
+        let mut proved = PROVED.lock().unwrap();
+        if proved.len() >= MAX_PROVED {
+            proved.clear();
+        }
+        proved.insert(proof);
+    };
     let mut scope = scope;
     scope.push(crate::sync::edit_clocks::CLOCKS_DIR.into());
     let plan = |tips| {
@@ -1929,7 +2037,10 @@ pub(super) fn verify_snapshot(
         .require_complete()
     };
     let error = match plan(BTreeSet::from([tip.to_owned()])) {
-        Ok(changes) if changes.is_empty() => return Ok(()),
+        Ok(changes) if changes.is_empty() => {
+            remember(own);
+            return Ok(());
+        }
         Ok(changes) => format!(
             "{}: snapshot needs edit-clock repair; run SDH sync",
             changes[0].rel_path.display()
@@ -1946,6 +2057,7 @@ pub(super) fn verify_snapshot(
         )?
         .is_empty()
     {
+        remember(with_heads);
         return Ok(());
     }
     Err(error)
@@ -2340,6 +2452,20 @@ fn recovery_plan_with_files(
                 let ledger = ClockLedger::parse_at(bytes, location)?;
                 if !known_ledgers.contains(location) {
                     if compact && super::req_lanes::historical_delta(&ledger.file, [location]) {
+                        return Ok(());
+                    }
+                    // Read receipts had clocks once. Nothing consults such a
+                    // journal any more, and no history can vouch for it.
+                    if !compact
+                        && path_in_specs(&ledger.file, &all_shared)
+                        && !clocked_path(&ledger.file, &all_shared)
+                    {
+                        if index == 0 {
+                            plan.changes.push(FileChange {
+                                rel_path: location.into(),
+                                content: None,
+                            });
+                        }
                         return Ok(());
                     }
                     if key.independent && !compact && settle.is_some() {
@@ -3943,6 +4069,70 @@ pub(super) fn visit_journal_blobs(
 mod tests {
     use super::*;
     use crate::sync::shared::test_support::{configure, g, gb, write};
+
+    #[test]
+    fn a_long_history_keeps_its_progress_while_others_come_and_go() {
+        let commit = |oid: String| HistoryCommit {
+            oid,
+            parents: Vec::new(),
+            author_time: 0,
+            author_name: Vec::new(),
+            author_email: Vec::new(),
+            subject: String::new(),
+            participant: String::new(),
+            changes: BTreeMap::new(),
+        };
+        let fill = |slot: &CachedReplay, cursor| {
+            let key = ReplayKey {
+                tips: BTreeSet::new(),
+                scope: Vec::new(),
+                enrolled: BTreeSet::new(),
+                transition: None,
+                marker: None,
+                compact: None,
+                independent: false,
+            };
+            let replay = Replay {
+                history: (0..10).map(|n| commit(n.to_string())).collect(),
+                replaced_api_edits: BTreeSet::new(),
+                scope: Vec::new(),
+                cursor,
+                paths: BTreeMap::new(),
+                todo_origins: BTreeMap::new(),
+                legacy_closures: BTreeMap::new(),
+                policy: None,
+                tips: BTreeSet::new(),
+                ancestry: Default::default(),
+            };
+            let weight = replay.weight();
+            *slot.lock().unwrap() = Some((key, replay));
+            weight
+        };
+        let key = |name: &str| (PathBuf::from(name), None);
+        let filled = |cache: &mut ReplayCache, name: &str, at| {
+            let slot = cache.slot(key(name), at, usize::MAX);
+            let full = slot.lock().unwrap().is_some();
+            full
+        };
+        let start = Instant::now();
+        let at = |minutes: u64| start + std::time::Duration::from_secs(60 * minutes);
+        let mut cache = ReplayCache::default();
+        let weight = fill(&cache.slot(key("long"), at(0), 0), 5);
+        let budget = 3 * weight;
+        for n in 1..20 {
+            let slot = cache.slot(key(&format!("done-{n}")), at(n), budget);
+            fill(&slot, 10);
+        }
+        assert!(filled(&mut cache, "long", at(20)), "unfinished work stays");
+        assert!(filled(&mut cache, "done-19", at(20)), "recently used");
+        assert!(!filled(&mut cache, "done-1", at(20)), "long unused");
+
+        let held = cache.slot(key("done-19"), at(21), budget);
+        cache.slot(key("new"), at(60), 0);
+        assert!(filled(&mut cache, "done-19", at(60)), "in use");
+        drop(held);
+        assert!(!filled(&mut cache, "long", at(60)), "abandoned work goes");
+    }
 
     #[test]
     fn blob_reads_batch_small_objects_and_isolate_large_objects() {
