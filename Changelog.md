@@ -25,6 +25,7 @@ Update every installation of a shared project. Chronology that has to start over
 - Turning off an environment override or excluding a secret takes effect only after GitHub has removed the environment secret. Previously SDH showed it as off while deploys kept using the old value (T-000337).
 - Switching repositories quickly on the Secrets tab no longer shows or sends secrets to the wrong repository (T-000340).
 - An automatic commit stops after two minutes if a Git hook or signing prompt never returns. Previously sync could hang until a restart (T-000339).
+- A Windows build started from a path with a lower-case drive letter no longer opens a blank window. The interface build checks its own result and fails instead of packing a broken one (T-000347).
 
 ## [1.26.8] — 2026-12-26
 
