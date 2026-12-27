@@ -1046,8 +1046,14 @@ fn run(
                 return Err(proof(reason));
             }
             let old_tree = origin.compact() && !compact_at(git, root, &head).map_err(checkout)?;
+            let mut spent = None;
             let install = if forward {
                 target.clone()
+            } else if let Some(join) =
+                join_spent_history(git, root, &branch, &head, target, login).map_err(checkout)?
+            {
+                spent = Some(join.clone());
+                join
             } else if published_parent.is_some()
                 && git_bytes(
                     git,
@@ -1105,7 +1111,24 @@ fn run(
                     "{branch}: checkout cannot fast-forward without disturbing local work"
                 )));
             }
-            install
+            if spent.is_some() {
+                // The join has the published tree, so neither the index nor a
+                // file changes here. A commit made meanwhile keeps the join.
+                let moved = git_sync::update_ref_cas(
+                    git,
+                    root,
+                    &local_ref(&branch),
+                    target,
+                    spent.as_deref(),
+                )
+                .map_err(checkout)?;
+                if !moved {
+                    return Err(checkout(format!("{branch}: checkout changed; retrying")));
+                }
+                target.clone()
+            } else {
+                install
+            }
         };
         let binding = format!("{} {dev}", structure.main.login);
         // Pending local document edits do not substitute for the Git snapshot.
@@ -1153,11 +1176,116 @@ fn run(
     result
 }
 
+/// Old deliveries of this install can leave the checked out branch beside the
+/// published one for good: an ordinary pull would put the published chronology
+/// on a side line, and nobody but the app made those commits. When all of them
+/// are its own and joining them adds nothing to the published tree, the
+/// checkout can simply continue from there (T-000348). Returns a commit with
+/// the published tree above both histories; the replaced tip keeps a ref.
+fn join_spent_history(
+    git: &GitBinary,
+    root: &Path,
+    branch: &str,
+    head: &str,
+    published: &str,
+    login: &str,
+) -> Result<Option<String>, String> {
+    let authors = git_sync::run_ok(
+        git,
+        root,
+        &[
+            "--no-replace-objects",
+            "log",
+            "--no-merges",
+            "--format=%an <%ae>",
+            &format!("{published}..{head}"),
+        ],
+    )?;
+    let ours = format!("{SDH_COMMIT_NAME} <{SDH_COMMIT_EMAIL}>");
+    if String::from_utf8_lossy(&authors.stdout)
+        .lines()
+        .any(|author| author != ours)
+    {
+        return Ok(None);
+    }
+    let message = format!("{TRANSPORT_MERGE_SUBJECT}\n\nSDH-Participant: {login}");
+    let merged = git_sync::transport::merge_candidate(
+        git,
+        root,
+        branch,
+        head,
+        published,
+        &message,
+        SDH_COMMIT_NAME,
+        SDH_COMMIT_EMAIL,
+        &[],
+        &BTreeSet::new(),
+    );
+    let Ok(git_sync::transport::Candidate::Merged(join)) = merged else {
+        return Ok(None);
+    };
+    let tree = |rev: &str| {
+        let out = git_sync::run_ok(git, root, &["rev-parse", &format!("{rev}^{{tree}}")])?;
+        Ok::<_, String>(out.stdout)
+    };
+    if tree(&join)? != tree(published)? {
+        return Ok(None);
+    }
+    let kept = format!("refs/sdh/replaced/{branch}/{head}");
+    if git_sync::rev_parse(git, root, &kept)?.is_none() {
+        git_sync::update_ref_cas(git, root, &kept, head, None)?;
+    }
+    Ok(Some(join))
+}
+
 #[cfg(test)]
 mod scheduling_tests {
     use super::*;
     use crate::sync::shared::test_support::{g, gb};
     use std::cell::Cell;
+
+    #[test]
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+    fn only_own_deliveries_that_add_nothing_are_spent() {
+        use crate::sync::shared::test_support::{configure, write};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        g(root, &["init", "-qb", "dev"]);
+        configure(root);
+        let commit = |author: &str, name: &str, text: &str| {
+            write(root, name, text);
+            g(root, &["add", "."]);
+            let author = format!("--author={author}");
+            g(root, &["commit", "-qm", "commit", "--allow-empty", &author]);
+            g(root, &["rev-parse", "HEAD"])
+        };
+        let ours = format!("{SDH_COMMIT_NAME} <{SDH_COMMIT_EMAIL}>");
+        let base = commit("Dev <dev@example.invalid>", "docs/a.md", "one\n");
+        commit(&ours, "docs/a.md", "two\n");
+        let published = commit("Dev <dev@example.invalid>", "code.txt", "new\n");
+        let spent =
+            |head: &str| join_spent_history(&gb(), root, "dev", head, &published, "owner").unwrap();
+        let local = |author: &str, text: &str| {
+            g(root, &["reset", "-q", "--hard", &base]);
+            commit(author, "docs/a.md", text)
+        };
+
+        let head = local("Dev <dev@example.invalid>", "two\n");
+        assert!(spent(&head).is_none(), "somebody's own commit stays");
+        let head = local(&ours, "three\n");
+        assert!(spent(&head).is_none(), "it conflicts");
+        let head = local(&ours, "two\n");
+        let more = commit(&ours, "docs/b.md", "extra\n");
+        assert!(spent(&more).is_none(), "it still has something to deliver");
+
+        g(root, &["reset", "-q", "--hard", &head]);
+        let join = spent(&head).unwrap();
+        let tree = |rev: &str| g(root, &["rev-parse", &format!("{rev}^{{tree}}")]);
+        assert_eq!(tree(&join), tree(&published));
+        let kept = format!("refs/sdh/replaced/dev/{head}");
+        assert_eq!(g(root, &["rev-parse", &kept]), head);
+        assert_eq!(g(root, &["rev-parse", "HEAD"]), head, "nothing moved yet");
+    }
 
     #[test]
     #[ignore = "spawns git: slow on Windows; run with --include-ignored"]

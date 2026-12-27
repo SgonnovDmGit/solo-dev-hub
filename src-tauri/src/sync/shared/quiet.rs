@@ -143,7 +143,10 @@ pub(crate) fn may_skip(db: &AppDb, attempt: &ChronologyAttempt) -> bool {
 /// it: if anything moved meanwhile, the next pass has to look again.
 pub(crate) fn settle(db: &AppDb, attempt: &ChronologyAttempt, before: Option<Key>) {
     let status = maintenance_status(db, attempt.id);
-    let done = matches!(status.state, "verified" | "blocked") || status.phase == "writers";
+    // Waiting for other installations, or for the user to free the checkout:
+    // both show in the key, and trying again meanwhile changes nothing.
+    let done = matches!(status.state, "verified" | "blocked")
+        || matches!(status.phase, "writers" | "checkout");
     let after = key(db, attempt);
     let mut settled = SETTLED.lock().unwrap();
     match before.filter(|key| done && Some(key) == after.as_ref()) {

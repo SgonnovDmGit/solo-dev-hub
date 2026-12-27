@@ -1815,6 +1815,15 @@ fn compact_chronology_waits_for_authoritative_writer_and_retries_atomic_ref_reje
     assert_eq!(old_protocol(), v2);
     fs::write(&hook, original_hook).unwrap();
 
+    // An old delivery of this install sits unpublished in the checkout when the
+    // chronology moves on. It adds nothing, and an ordinary merge would leave
+    // the transition off the owner's line.
+    let ours = format!("--author={SDH_COMMIT_NAME} <{SDH_COMMIT_EMAIL}>");
+    g(
+        a,
+        &["commit", "-q", "--allow-empty", "-m", "old delivery", &ours],
+    );
+    let old_delivery = g(a, &["rev-parse", "HEAD"]);
     owner("1.25.3"); // fresh fetch and atomic retry
     let compact = old_protocol();
     assert_eq!(compact.chronology, 3, "{:?}", status());
@@ -1858,6 +1867,8 @@ fn compact_chronology_waits_for_authoritative_writer_and_retries_atomic_ref_reje
     helper("1.25.3");
     assert_eq!(status().state, "verified", "{:?}", status());
     assert_eq!(g(a, &["rev-parse", "HEAD"]), fx.remote_rev("dev").unwrap());
+    let kept = format!("refs/sdh/replaced/dev/{old_delivery}");
+    assert_eq!(g(a, &["rev-parse", &kept]), old_delivery);
     assert_eq!(
         g(&fx.helper_dir, &["rev-parse", "HEAD"]),
         fx.remote_rev("helper-dev").unwrap()
