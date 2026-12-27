@@ -156,6 +156,13 @@ impl Privacy {
         item.status()
     }
 
+    /// The repository whose publication waits for this answer.
+    pub fn repo_of(&self, request_id: Uuid) -> Option<i64> {
+        let items = self.0.lock().unwrap();
+        let (id, _) = items.iter().find(|(_, i)| i.request_id == request_id)?;
+        Some(*id)
+    }
+
     pub fn clear_repo(&self, repo_id: i64) {
         self.0.lock().unwrap().remove(&repo_id);
     }

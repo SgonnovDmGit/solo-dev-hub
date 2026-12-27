@@ -46,9 +46,14 @@ pub fn submit_topology_evidence(
     request_id: uuid::Uuid,
     evidence: crate::sync::topology::Evidence,
 ) {
+    let repo = db.topology_privacy.repo_of(request_id);
     if crate::sync::topology::accept_evidence(&db, request_id, evidence) {
-        // Chronology dispatch is independent of ordinary autosync.
-        crate::startup::wake_chronology();
+        // Chronology dispatch is independent of ordinary autosync. Evidence for
+        // a remote requirement belongs to no owner pass: those never read it.
+        match repo {
+            Some(id) => crate::startup::wake_repo_chronology(id),
+            None => crate::startup::look_now(),
+        }
     }
 }
 

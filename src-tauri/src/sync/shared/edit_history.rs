@@ -3928,6 +3928,8 @@ pub(super) fn visit_journal_blobs(
         let (batch, rest) = remaining.split_at(blob_read_batch_len(remaining, &sizes));
         let blobs = load_blobs(git, root, batch.to_vec())?;
         for oid in batch {
+            // The merge plan reads the same journals again, one by one.
+            crate::git_memo::keep_blob(&git.0, root, oid, &blobs[*oid]);
             for path in &paths_by_oid[oid] {
                 visit(path, oid, &blobs[*oid])?;
             }

@@ -1755,7 +1755,7 @@ pub(super) fn remember_join_probe(
     }
     ss::write_shared_import(db, id, &import)?;
     #[cfg(not(test))]
-    crate::startup::wake_chronology();
+    crate::startup::wake_repo_chronology(id);
     Ok(())
 }
 

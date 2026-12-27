@@ -19,6 +19,7 @@
 pub(crate) mod github;
 pub(crate) mod transport;
 
+use crate::git_memo;
 use crate::git_ops::{self, GitBinary, RepoState};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -374,7 +375,21 @@ fn run_git<S: AsRef<OsStr>>(
     args: &[S],
     opts: &RunOpts,
 ) -> Result<Output, RunError> {
-    run_git_with_spawn(git, repo, args, opts, None, None)
+    let fixed = (opts.env.is_empty() && opts.stdin.is_none())
+        .then(|| git_memo::key(&git.0, repo, args))
+        .flatten();
+    if let Some(stdout) = fixed.as_deref().and_then(git_memo::recall) {
+        return Ok(Output {
+            status: Default::default(),
+            stdout,
+            stderr: Vec::new(),
+        });
+    }
+    let out = run_git_with_spawn(git, repo, args, opts, None, None)?;
+    if let Some(key) = fixed.filter(|_| out.status.success()) {
+        git_memo::keep(key, &out.stdout);
+    }
+    Ok(out)
 }
 
 pub(crate) type PushSpawn<'a> = dyn FnMut(&mut Command) -> Result<Child, String> + 'a;

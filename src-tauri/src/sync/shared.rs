@@ -48,6 +48,7 @@ pub use inoutbox_ignore::fix_inoutbox_ignore;
 mod shortcuts;
 
 use crate::db::AppDb;
+use crate::git_memo::{self, is_full_oid};
 use crate::git_ops::{
     commit_paths, commit_paths_index_only, current_branch, is_git_repo, list_markers_in_rev,
     spawn_cmd, CommitOutcome, GitBinary,
@@ -300,7 +301,7 @@ fn bump_lifecycle_generation(repo_id: i64, root: &Path) {
         .entry(key)
         .or_insert(0) += 1;
     #[cfg(not(test))]
-    crate::startup::wake_chronology();
+    crate::startup::wake_repo_chronology(repo_id);
 }
 
 /// T-000243 review (eighth pass): the freshness gate every phase-A
@@ -885,10 +886,15 @@ pub(super) fn git_bytes(
     args: &[&str],
     paths: &[String],
 ) -> Result<Vec<u8>, String> {
+    let mut args = args.to_vec();
+    args.push("--");
+    args.extend(paths.iter().map(String::as_str));
+    let fixed = git_memo::key(&git.0, root, &args);
+    if let Some(known) = fixed.as_deref().and_then(git_memo::recall) {
+        return Ok(known);
+    }
     let out = spawn_cmd(&git.0)
-        .args(args)
-        .arg("--")
-        .args(paths)
+        .args(&args)
         .current_dir(root)
         .output()
         .map_err(|e| format!("git {} failed to start: {}", args.first().unwrap_or(&""), e))?;
@@ -898,6 +904,9 @@ pub(super) fn git_bytes(
             args.first().unwrap_or(&""),
             String::from_utf8_lossy(&out.stderr).trim()
         ));
+    }
+    if let Some(key) = fixed {
+        git_memo::keep(key, &out.stdout);
     }
     Ok(out.stdout)
 }
@@ -1201,8 +1210,13 @@ fn reconcile_own_version_dirt(
 }
 
 fn cat_blob(git: &GitBinary, root: &Path, sha: &str) -> Result<Vec<u8>, String> {
+    let args = ["cat-file", "blob", sha];
+    let fixed = git_memo::key(&git.0, root, &args);
+    if let Some(known) = fixed.as_deref().and_then(git_memo::recall) {
+        return Ok(known);
+    }
     let out = spawn_cmd(&git.0)
-        .args(["cat-file", "blob", sha])
+        .args(args)
         .current_dir(root)
         .output()
         .map_err(|e| format!("git cat-file failed to start: {}", e))?;
@@ -1211,6 +1225,9 @@ fn cat_blob(git: &GitBinary, root: &Path, sha: &str) -> Result<Vec<u8>, String> 
             "git cat-file failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ));
+    }
+    if let Some(key) = fixed {
+        git_memo::keep(key, &out.stdout);
     }
     Ok(out.stdout)
 }
@@ -2593,10 +2610,6 @@ fn protocol_blob(git: &GitBinary, root: &Path, rev: &str) -> Result<Option<Strin
 
 type ProtocolBlobs = HashMap<(PathBuf, String), Option<String>>;
 static PROTOCOL_BLOBS: LazyLock<Mutex<ProtocolBlobs>> = LazyLock::new(Default::default);
-
-fn is_full_oid(rev: &str) -> bool {
-    matches!(rev.len(), 40 | 64) && rev.bytes().all(|b| b.is_ascii_hexdigit())
-}
 
 /// Look `protocol_blob` up for many commits in one process (T-000347). Only
 /// plain answers are kept; anything unusual is left to the individual probe.

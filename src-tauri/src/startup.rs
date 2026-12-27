@@ -11,7 +11,12 @@ use tokio::sync::{watch, Notify, Semaphore};
 static CHRONOLOGY_WAKE: Notify = Notify::const_new();
 
 pub(crate) fn wake_chronology() {
-    sync::shared::quiet::forget();
+    sync::shared::quiet::forget_all();
+    look_now();
+}
+
+pub(crate) fn wake_repo_chronology(repo_id: i64) {
+    sync::shared::quiet::forget(repo_id);
     look_now();
 }
 

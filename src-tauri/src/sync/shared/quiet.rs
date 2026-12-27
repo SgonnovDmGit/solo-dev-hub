@@ -21,6 +21,7 @@ pub(crate) struct Key {
     published: Heads,
     checkout: String,
     projects: u64,
+    resets: (u64, u64),
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -32,6 +33,9 @@ pub struct PublishedHeads {
 static PUBLISHED: LazyLock<Mutex<HashMap<String, (Heads, Instant)>>> =
     LazyLock::new(Default::default);
 static SETTLED: LazyLock<Mutex<HashMap<i64, (Key, Instant)>>> = LazyLock::new(Default::default);
+/// How often everything and each repository was told to look again. Part of the
+/// key, so a reset that lands during a pass is not lost when the pass settles.
+static RESETS: LazyLock<Mutex<(u64, HashMap<i64, u64>)>> = LazyLock::new(Default::default);
 
 /// The repositories whose branches are worth asking about.
 pub(crate) fn targets(db: &AppDb) -> Vec<String> {
@@ -58,8 +62,14 @@ pub(crate) fn observe(answers: Vec<PublishedHeads>) -> bool {
 }
 
 /// The user changed something: look at every repository again.
-pub(crate) fn forget() {
-    SETTLED.lock().unwrap().clear();
+pub(crate) fn forget_all() {
+    RESETS.lock().unwrap().0 += 1;
+}
+
+/// Something happened to one repository. The others stay settled: with twenty
+/// of them there is always one, and none would ever rest.
+pub(crate) fn forget(id: i64) {
+    *RESETS.lock().unwrap().1.entry(id).or_insert(0) += 1;
 }
 
 pub(crate) fn key(db: &AppDb, attempt: &ChronologyAttempt) -> Option<Key> {
@@ -74,7 +84,11 @@ pub(crate) fn key(db: &AppDb, attempt: &ChronologyAttempt) -> Option<Key> {
     Some(Key {
         published,
         checkout: checkout(&attempt.root)?,
-        projects: db.background_fingerprint().ok()?,
+        projects: db.background_fingerprint(attempt.id).ok()?,
+        resets: {
+            let resets = RESETS.lock().unwrap();
+            (resets.0, resets.1.get(&attempt.id).copied().unwrap_or(0))
+        },
     })
 }
 
@@ -193,13 +207,41 @@ mod tests {
         settle_now();
         assert!(may_skip(&db, &attempt));
 
-        forget();
+        forget_all();
+        assert!(!may_skip(&db, &attempt), "the user attached a folder");
+        settle_now();
+        forget(repo.id);
         assert!(!may_skip(&db, &attempt), "the user changed shared mode");
+        settle_now();
 
-        let before = key(&db, &attempt);
-        see("ddd");
-        maintenance::fixture_verified(&attempt);
-        settle(&db, &attempt, before);
-        assert!(!may_skip(&db, &attempt), "it moved during the pass");
+        let other = db
+            .upsert_repository("owner/busy-repo", None, None, None, None, None)
+            .unwrap();
+        db.bump_repo_id(other.id);
+        let other = db.list_all_repos().unwrap();
+        let other = other.iter().find(|r| r.id != repo.id).unwrap().id;
+        settle_now();
+        forget(other);
+        db.set_shared_status(other, Some("needs_manual_merge"))
+            .unwrap();
+        db.set_setting("anything", "else").unwrap();
+        assert!(may_skip(&db, &attempt), "another repository is busy");
+        db.assign_repository(other, Some(project.id), Some("client"))
+            .unwrap();
+        assert!(!may_skip(&db, &attempt), "a new neighbour");
+        settle_now();
+        db.set_shared_status(repo.id, Some("needs_manual_merge"))
+            .unwrap();
+        assert!(!may_skip(&db, &attempt), "its own status changed");
+
+        for during in [&(|| _ = see("ddd")) as &dyn Fn(), &|| forget(repo.id)] {
+            let before = key(&db, &attempt);
+            during();
+            maintenance::fixture_verified(&attempt);
+            settle(&db, &attempt, before);
+            assert!(!may_skip(&db, &attempt), "it moved during the pass");
+            settle_now();
+            assert!(may_skip(&db, &attempt));
+        }
     }
 }
