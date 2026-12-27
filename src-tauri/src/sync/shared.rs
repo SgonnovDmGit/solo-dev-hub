@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 mod activation_retry;
 pub(super) mod exchange;
+mod leftovers;
 mod maintenance;
 pub(crate) mod quiet;
 pub(super) use maintenance::verify_bound_origin;
@@ -11319,6 +11320,11 @@ fn phase_b_repo(db: &AppDb, git: &GitBinary, pass: &mut RepoPass, has_ignored_me
                     report_clock_diags(pass, vec![e]);
                 }
                 return;
+            }
+            if origin.compact() {
+                if let Err(e) = leftovers::sweep(git, &root) {
+                    report_clock_diags(pass, vec![e]);
+                }
             }
         }
         let mut diags = Vec::new();

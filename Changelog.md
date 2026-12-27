@@ -20,6 +20,7 @@ Update every installation of a shared project. Chronology that has to start over
 - A working folder accepts published chronology even if the mirror has already put the same files there uncommitted. Files that differ are still left alone (T-000348).
 - A local branch that drifted away from GitHub because of old SDH commits returns to the published one when those commits add nothing to it. The previous tip stays under `refs/sdh/replaced/` (T-000348).
 - Leftover chronology of read receipts no longer blocks the move to the compact format (T-000348).
+- Old edit-clock files left in a working folder after the move to the compact format are removed when Git already has them. They held fresh copies of API documents and made every sync slower (T-000347).
 - A local `dev` that is far behind no longer overwrites newer chronology. While the owner worked on another branch, a sync could return a contributor's branch to an older format (T-000348).
 - Rules and the codex are delivered again in projects where the chronology started over: the first change of such a file used to be held for good (T-000348).
 - A linked Git worktree whose folder was deleted no longer stops the chronology of its repository (T-000348).
