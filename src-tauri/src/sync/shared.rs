@@ -42,7 +42,7 @@ pub(crate) use maintenance::{
     maintenance_candidates, maintenance_status, resume_verified_projects, run_chronology_observed,
     ChronologyAttempt, ChronologyStatus,
 };
-mod edit_history;
+pub(in crate::sync) mod edit_history;
 pub(crate) mod inoutbox;
 mod inoutbox_ignore;
 pub use inoutbox_ignore::fix_inoutbox_ignore;
@@ -7863,6 +7863,33 @@ fn repair_published_history(
             .map(Option::as_ref)
             .map_err(Clone::clone)
     };
+    // The same published tips need the same repair. Without this every sync
+    // had to keep, or read again, the whole history just to learn that there
+    // is nothing to do (T-000352).
+    type Settled = (
+        PathBuf,
+        BTreeMap<String, String>,
+        Vec<String>,
+        BTreeSet<String>,
+        edit_history::ActivationOrigin,
+    );
+    static SETTLED: LazyLock<Mutex<HashSet<Settled>>> = LazyLock::new(Default::default);
+    const MAX_SETTLED: usize = 512;
+    let settled = v2.then(|| {
+        (
+            root.clone(),
+            pinned.clone(),
+            scope.clone(),
+            enrolled.clone(),
+            origin.clone(),
+        )
+    });
+    if settled
+        .as_ref()
+        .is_some_and(|key| SETTLED.lock().unwrap().contains(key))
+    {
+        return Ok(false);
+    }
     let mut holds = BTreeSet::new();
     for (branch, tip) in &pinned {
         origin.check_held_tip(git, root, Some(branch), tip)?;
@@ -7926,10 +7953,17 @@ fn repair_published_history(
         details.join("; ")
     });
     if updates.is_empty() {
-        return match diagnostic {
-            Some(e) => Err(e),
-            None => Ok(false),
-        };
+        if let Some(e) = diagnostic {
+            return Err(e);
+        }
+        if let Some(key) = settled {
+            let mut known = SETTLED.lock().unwrap();
+            if known.len() >= MAX_SETTLED {
+                known.clear();
+            }
+            known.insert(key);
+        }
+        return Ok(false);
     }
     for (branch, tip) in &pinned {
         if git_sync::rev_parse(git, root, &remote_ref(branch))?.as_deref() != Some(tip.as_str()) {

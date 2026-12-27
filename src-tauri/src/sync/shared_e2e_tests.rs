@@ -4193,6 +4193,15 @@ fn a_settled_shared_project_rests_until_a_teammate_pushes() {
     assert!(!ran());
     assert_eq!(w.origin_refs(), before);
 
+    // T-000352: a large portfolio does not keep every history in memory. With
+    // nothing new to repair, neither half of the sync may read one again.
+    let forget = || crate::sync::shared::edit_history::fixture_forget_replays(&fx.main_dir);
+    forget();
+    w.sync_owner();
+    maintain_chronology(&fx.main_db, &git, fx.main_repo);
+    assert_eq!(w.origin_refs(), before);
+    assert_eq!(forget(), 0, "the history was read again");
+
     write(
         &fx.helper_dir,
         "docs/done.md",

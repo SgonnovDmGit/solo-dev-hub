@@ -1266,14 +1266,35 @@ impl ReplayCache {
     }
 }
 
+static REPLAYS: LazyLock<Mutex<ReplayCache>> = LazyLock::new(Default::default);
+
 fn replay_cache(root: &Path, verification: Option<(&str, &[String], bool)>) -> CachedReplay {
-    static CACHE: LazyLock<Mutex<ReplayCache>> = LazyLock::new(Default::default);
     let key = (
         root.to_path_buf(),
         verification.map(|(tip, scope, local_only)| (tip.to_owned(), scope.to_vec(), local_only)),
     );
-    let mut cache = CACHE.lock().unwrap();
+    let mut cache = REPLAYS.lock().unwrap();
     cache.slot(key, Instant::now(), MAX_IDLE_REPLAYS)
+}
+
+/// Drop the histories read for `root`; returns how many there were.
+#[cfg(test)]
+pub(in crate::sync) fn fixture_forget_replays(root: &Path) -> usize {
+    let mut cache = REPLAYS.lock().unwrap();
+    let before = cache.0.len();
+    cache.0.retain(|(known, _), _| known != root);
+    before - cache.0.len()
+}
+
+/// A proved snapshot is never read again. Its replays only pushed out the ones
+/// the next repair continues from, and those histories were read all over
+/// again (T-000352).
+fn forget_verification(root: &Path, tip: &str, scope: &[String]) {
+    let mut cache = REPLAYS.lock().unwrap();
+    for alone in [true, false] {
+        let verification = Some((tip.to_owned(), scope.to_vec(), alone));
+        cache.0.remove(&(root.to_path_buf(), verification));
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -2046,7 +2067,7 @@ pub(super) fn verify_snapshot(
         }
         proved.insert(proof);
     };
-    let mut scope = scope;
+    let mut scope = scope.clone();
     scope.push(crate::sync::edit_clocks::CLOCKS_DIR.into());
     let plan = |tips| {
         recovery_plan(
@@ -2069,6 +2090,7 @@ pub(super) fn verify_snapshot(
     };
     let error = match plan(BTreeSet::from([tip.to_owned()])) {
         Ok(changes) if changes.is_empty() => {
+            forget_verification(root, tip, &scope);
             remember(own);
             return Ok(());
         }
@@ -2088,6 +2110,7 @@ pub(super) fn verify_snapshot(
         )?
         .is_empty()
     {
+        forget_verification(root, tip, &scope);
         remember(with_heads);
         return Ok(());
     }
