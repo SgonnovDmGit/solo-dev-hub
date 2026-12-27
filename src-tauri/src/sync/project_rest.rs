@@ -108,8 +108,14 @@ pub(super) fn project_key(db: &AppDb, project: i64, home: Option<&Path>) -> Opti
     let mut hasher = DefaultHasher::new();
     db.rules_fingerprint().ok()?.hash(&mut hasher);
     if let Some(home) = home {
+        // Only what a sync reads there: other files beside them are rewritten
+        // all the time while Claude Code or its editor extension is running.
         let claude = home.join(".claude");
-        stamp_files(&claude, &["skills"], &mut hasher)?;
+        let rules = std::fs::metadata(claude.join("CLAUDE.md")).ok();
+        rules
+            .map(|m| (m.len(), m.modified().ok()))
+            .hash(&mut hasher);
+        stamp_files(&claude.join("skills"), &["."], &mut hasher)?;
     }
     for repo in repos.values() {
         repo_key(db, repo)?.hash(&mut hasher);

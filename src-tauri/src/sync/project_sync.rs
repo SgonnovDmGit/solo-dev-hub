@@ -3094,6 +3094,25 @@ mod tests {
     }
 
     #[test]
+    fn a_running_claude_code_does_not_keep_projects_awake() {
+        let db = make_db();
+        let project = db.create_project("P", None, "standard").unwrap().id;
+        let home = TempDir::new().unwrap();
+        let claude = home.path().join(".claude");
+        let skill = claude.join("skills/sdh-debugging");
+        fs::create_dir_all(&skill).unwrap();
+        let key = || project_rest::project_key(&db, project, Some(home.path())).unwrap();
+        let quiet = key();
+        fs::write(claude.join("status-cache.json"), "{}").unwrap();
+        assert_eq!(key(), quiet, "somebody else's file");
+        fs::write(claude.join("CLAUDE.md"), "# Rules\n").unwrap();
+        let rules = key();
+        assert_ne!(rules, quiet, "the global rules");
+        fs::write(skill.join("SKILL.md"), "# Debugging\n").unwrap();
+        assert_ne!(key(), rules, "a rule");
+    }
+
+    #[test]
     fn a_repository_with_nothing_to_commit_is_left_alone() {
         let db = make_db();
         let dir = TempDir::new().unwrap();
