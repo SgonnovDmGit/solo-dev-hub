@@ -3101,8 +3101,10 @@ mod tests {
         };
         assert_eq!(commit_synced_files(&db).committed.len(), 1);
         assert!(looked(), "a commit is followed by another look");
-        // Git may refresh its index once more, which reads as a change.
-        let settled = (0..3).any(|_| {
+        // On Linux Git compares times in whole seconds, and rewrites the index
+        // for as long as a file in it is from the same second.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let settled = (0..2).any(|_| {
             assert!(commit_synced_files(&db).committed.is_empty());
             !looked()
         });
