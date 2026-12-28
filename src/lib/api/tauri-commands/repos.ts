@@ -95,20 +95,8 @@ export async function assignRepository(
   });
 }
 
-export async function listReposByProject(projectId?: number | null): Promise<Repository[]> {
-  return invoke<Repository[]>('list_repos_by_project', { projectId: projectId ?? null });
-}
-
 export async function listAllRepos(): Promise<Repository[]> {
   return invoke<Repository[]>('list_all_repos');
-}
-
-export async function getRepository(id: number): Promise<Repository> {
-  return invoke<Repository>('get_repository', { id });
-}
-
-export async function getRepositoryByName(githubName: string): Promise<Repository> {
-  return invoke<Repository>('get_repository_by_name', { githubName });
 }
 
 export async function setRepoLocalPath(id: number, localPath: string | null): Promise<Repository> {
@@ -163,10 +151,6 @@ export async function rebalanceRepoGroup(orderedIds: number[]): Promise<void> {
   return invoke<void>('rebalance_repo_group', { orderedIds });
 }
 
-export async function rebalanceProjects(orderedIds: number[]): Promise<void> {
-  return invoke<void>('rebalance_projects', { orderedIds });
-}
-
 export async function autoSortAll(): Promise<void> {
   return invoke<void>('auto_sort_all');
 }
@@ -183,10 +167,6 @@ export async function removePeerLink(repoAId: number, repoBId: number): Promise<
 
 export async function listPeerLinks(): Promise<PeerLink[]> {
   return invoke<PeerLink[]>('list_peer_links');
-}
-
-export async function listRepoPeers(repoId: number): Promise<Repository[]> {
-  return invoke<Repository[]>('list_repo_peers', { repoId });
 }
 
 // ── Contributor mode (F-000044) ───────────────────────────────────────────────

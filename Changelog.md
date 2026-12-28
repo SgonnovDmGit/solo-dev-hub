@@ -4,6 +4,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 
 ## [Unreleased]
 
+### Changed
+- Announcements are no longer copied to the old folders of shared repositories (`server-announcements`, `microservice-announcements`). Copies already there disappear when their exchange closes (T-000336).
+- The window loads content only from the app itself and connects only to the GitHub API (T-000342).
+
 ### Added
 - If a shared repository becomes public on GitHub, SDH stops sending tasks, bugs, requirements and other documents there until the owner agrees. The status line offers to keep sending; participants wait for the owner's decision. Switching shared mode off meanwhile sends only the removal of `.sdh/`, not local commits (T-000345).
 - The owner's InOutBox links between shared repositories reach the participants by themselves: they no longer have to be repeated on every computer. A participant gets a link only when both repositories are already in their SDH; the names are not published. Links made by hand stay, and a link removed by hand does not come back until the owner links the pair again (T-000351).
@@ -13,6 +17,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 - Edit chronology of a shared repository starts over even if old journals of files deleted long ago are left in it. SDH used to refuse its own update because of them, whatever version the participants ran (T-000355).
 - New editions of the owner's rules reach `dev` again. A participant's SDH published the journals of these rules without the rules themselves, and the owner's delivery was then refused on every sync. The owner's local branch also returns to the published one when only a decision on an outdated rule proposal is left in it (T-000354).
 - A working folder no longer stays behind GitHub for good because of edit-clock files that were never committed. When the documents have no local edits, the published clocks replace the local ones; a copy stays inside `.git` (T-000353).
+- Text with a dollar sign in a project's description is no longer lost in `CLAUDE.md` (T-000342).
+- Writing deploy files reports every file that could not be written instead of only success (T-000342).
+- A project name that leads out of its folder, such as `../..`, is refused: a codex or an API copy could have been written over other files (T-000342).
+- Deleting the local `.git` of a repository no longer freezes the window (T-000342).
 
 ## [1.26.9] — 2026-12-28
 

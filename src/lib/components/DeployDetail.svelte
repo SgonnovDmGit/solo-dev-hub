@@ -270,11 +270,16 @@
     try {
       const result = await writeDeployFiles(env.id, env.repository_id, repo.local_path, toWrite);
       diffFiles = null;
-      workflowStale = false;
-      addToast(
-        $tStore('toast.deployWritten' as any).replace('{0}', String(result.written.length)),
-        'success',
-      );
+      if (result.errors.length === 0) workflowStale = false;
+      if (result.written.length > 0) {
+        addToast(
+          $tStore('toast.deployWritten' as any).replace('{0}', String(result.written.length)),
+          'success',
+        );
+      }
+      for (const { path, error } of result.errors) {
+        addToast($tStore('toast.deployNotWritten').replace('{0}', path).replace('{1}', error), 'error');
+      }
     } catch (err) {
       addToast(String(err), 'error');
     }

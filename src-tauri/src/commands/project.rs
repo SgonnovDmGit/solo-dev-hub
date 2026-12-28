@@ -14,6 +14,11 @@ pub fn create_project(
     if !PROJECT_TYPES.contains(&project_type.as_str()) {
         return Err(format!("Invalid project_type: {}", project_type));
     }
+    if !crate::sync::is_project_folder(&name) {
+        return Err(format!(
+            "a project cannot be named {name:?}: the name is used as a folder"
+        ));
+    }
     db.create_project(&name, description.as_deref(), &project_type)
         .map_err(|e| e.to_string())
 }
@@ -21,16 +26,6 @@ pub fn create_project(
 #[tauri::command(async)]
 pub fn list_projects(db: State<AppDb>) -> Result<Vec<Project>, String> {
     db.list_projects().map_err(|e| e.to_string())
-}
-
-#[tauri::command(async)]
-pub fn list_shared_topology(
-    db: State<AppDb>,
-    project_id: Option<i64>,
-    repo_id: Option<i64>,
-) -> Result<Vec<crate::sync::topology::ProjectionView>, String> {
-    db.list_topology_views(project_id, repo_id)
-        .map_err(|e| e.to_string())
 }
 
 #[tauri::command(async)]
@@ -73,6 +68,11 @@ pub fn update_project(
     name: String,
     description: Option<String>,
 ) -> Result<Project, String> {
+    if !crate::sync::is_project_folder(&name) {
+        return Err(format!(
+            "a project cannot be named {name:?}: the name is used as a folder"
+        ));
+    }
     db.update_project(id, &name, description.as_deref())
         .map_err(|e| e.to_string())
 }

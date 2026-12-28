@@ -36,6 +36,13 @@ pub fn is_safe_subpath(rel: &str) -> bool {
         .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
+/// Project names become folders (`docs/microservice-api/<name>/`,
+/// `docs/codex/<name>/`), and one of them is mirrored with pruning. A name may
+/// arrive from another owner's published structure.
+pub fn is_project_folder(name: &str) -> bool {
+    !name.trim().is_empty() && name != "." && is_safe_subpath(name)
+}
+
 /// Remove `.git` folder inside `repo_root` if it exists. No-op if missing.
 /// Used by B-003 delete-repo flow; leaves other files in the folder untouched.
 pub fn remove_git_dir(repo_root: &Path) -> Result<(), String> {
@@ -345,6 +352,16 @@ mod tests {
     fn test_ensure_root_exists_ok() {
         let tmp = TempDir::new().unwrap();
         assert!(ensure_root_exists(tmp.path()).is_ok());
+    }
+
+    #[test]
+    fn a_project_name_becomes_one_place_below_its_parent() {
+        for good in ["DM LAB", "Swan Practise", "A/B", "v1.0", "Проект"] {
+            assert!(is_project_folder(good), "{good}");
+        }
+        for bad in ["", " ", ".", "..", "../x", "a/../..", "/etc"] {
+            assert!(!is_project_folder(bad), "{bad}");
+        }
     }
 
     #[test]

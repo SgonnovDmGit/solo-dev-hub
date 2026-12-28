@@ -693,18 +693,16 @@ mod tests {
         assert!(tasks.len() + warnings.len() > 0);
     }
 
-    /// B-002 retry#4: repro сериализации ReadDoneResult точь-в-точь как в Tauri IPC.
+    /// B-002 retry#4: сериализация реального done.md, как в Tauri IPC.
     /// Если serde_json упадёт — это корень зависания (panic в command'е Tauri иногда
     /// не пробрасывается в promise reject, а IPC-канал висит).
     #[test]
     fn test_serialize_done_real_file_to_json() {
-        use crate::models::ReadDoneResult;
         let Some(content) = local_doc("done.md") else {
             return;
         };
         let (tasks, warnings) = parse_done_tasks(&content);
-        let result = ReadDoneResult { tasks, warnings };
-        let json = serde_json::to_string(&result).expect("serde must not fail");
+        let json = serde_json::to_string(&(tasks, warnings)).expect("serde must not fail");
         eprintln!("JSON size: {} bytes", json.len());
         assert!(json.len() > 0);
     }

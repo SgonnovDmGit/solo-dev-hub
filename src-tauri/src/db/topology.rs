@@ -2,7 +2,9 @@
 use super::AppDb;
 use crate::models::Repository;
 use crate::sync::shared_structure::{AdminVerified, ADMIN_VERIFIED_SETTING};
-use crate::sync::topology::{Identity, Pointer, ProjectionView, VerifiedAnchor};
+#[cfg(test)]
+use crate::sync::topology::ProjectionView;
+use crate::sync::topology::{Identity, Pointer, VerifiedAnchor};
 use rusqlite::{params, Connection, OptionalExtension, Result, Row};
 use uuid::Uuid;
 
@@ -328,6 +330,7 @@ impl AppDb {
 
     /// The stored snapshot is for display, not evidence that a remote is
     /// available now. Source/role labels are resolved without enrolling clones.
+    #[cfg(test)]
     pub fn list_topology_views(
         &self,
         project_id: Option<i64>,

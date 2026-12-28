@@ -11,11 +11,6 @@ export interface FileBugNote {
   comment: string | null;
 }
 
-export interface ReadBugsResult {
-  bugs: FileBugNote[];
-  warnings: string[];
-}
-
 /// v0.16.0: UI-facing bug view (SQLite SoT). Includes `confirmed_at` which is
 /// not in MD-format `FileBugNote`. All date fields are YYYY-MM-DD (date portion
 /// of the underlying ISO timestamps).

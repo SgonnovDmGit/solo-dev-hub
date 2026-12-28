@@ -1415,11 +1415,6 @@ fn confirm_row(
 // ── Rename log (F-033) ────────────────────────────────────────────────────────
 
 #[tauri::command(async)]
-pub fn list_rename_history(db: State<AppDb>) -> Result<Vec<RepoRename>, String> {
-    db.list_all_renames().map_err(|e| e.to_string())
-}
-
-#[tauri::command(async)]
 pub fn list_renames_for_repo(db: State<AppDb>, repo_id: i64) -> Result<Vec<RepoRename>, String> {
     db.list_renames_for_repo(repo_id).map_err(|e| e.to_string())
 }

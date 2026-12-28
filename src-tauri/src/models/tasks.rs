@@ -18,12 +18,6 @@ pub struct TodoTask {
     pub version: String,    // T-000109: inherited from `## vX.Y.Z` header
 }
 
-#[derive(Debug, Serialize)]
-pub struct ReadTodoResult {
-    pub tasks: Vec<TodoTask>,
-    pub warnings: Vec<String>,
-}
-
 /// F-021: a completed task parsed from `docs/done.md`.
 /// Format (v0.13.9+):
 ///   `## <YYYY-MM-DD>`       ← date section header
@@ -38,12 +32,6 @@ pub struct DoneTask {
     pub description: String,
     pub date: String,
     pub version: String,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ReadDoneResult {
-    pub tasks: Vec<DoneTask>,
-    pub warnings: Vec<String>,
 }
 
 /// v0.20.0: DB row for `tasks` table (mini-SoT for parsed todo.md/done.md).

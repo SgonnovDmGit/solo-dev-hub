@@ -123,6 +123,7 @@ pub struct VerifiedAnchor {
     pub payload: Payload,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Serialize)]
 pub struct ProjectionView {
     pub identity: Identity,

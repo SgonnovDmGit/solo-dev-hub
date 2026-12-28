@@ -183,7 +183,6 @@ pub fn run() {
             // Projects
             commands::project::create_project,
             commands::project::list_projects,
-            commands::project::list_shared_topology,
             commands::project::list_topology_evidence_requests,
             commands::project::submit_topology_evidence,
             commands::project::topology_publication_status,
@@ -208,12 +207,8 @@ pub fn run() {
             commands::repo::reorder_project,
             commands::repo::reorder_repo,
             commands::repo::rebalance_repo_group,
-            commands::repo::rebalance_projects,
             commands::repo::auto_sort_all,
-            commands::repo::list_repos_by_project,
             commands::repo::list_all_repos,
-            commands::repo::get_repository,
-            commands::repo::get_repository_by_name,
             // PAT / Keyring
             commands::misc::store_pat,
             commands::misc::get_pat,
@@ -232,8 +227,6 @@ pub fn run() {
             // Workspace scanner
             commands::repo::scan_workspace_for_repos,
             // File-based bugs
-            commands::bug::read_bugs_from_file,
-            commands::bug::write_bugs_to_file,
             // Bugs (v0.16.0, SQLite SoT)
             commands::bug::ensure_bugs_migrated,
             commands::bug::reconcile_bugs_for_repo,
@@ -258,7 +251,6 @@ pub fn run() {
             commands::repo::add_peer_link,
             commands::repo::remove_peer_link,
             commands::repo::list_peer_links,
-            commands::repo::list_repo_peers,
             // Codex connections
             commands::project::connect_codex,
             commands::project::list_connected_codices,
@@ -290,7 +282,6 @@ pub fn run() {
             commands::sync::list_peer_channels,
             commands::sync::confirm_requirement,
             // Rename log (F-033)
-            commands::sync::list_rename_history,
             commands::sync::list_renames_for_repo,
             // T-000137: per-repo auto-commit branch selector
             commands::sync::get_autocommit_branch,
@@ -359,9 +350,6 @@ pub fn run() {
             commands::deploy::read_repo_file,
             commands::misc::read_repo_files,
             commands::misc::self_update_supported,
-            commands::misc::read_repo_todo,
-            commands::misc::read_repo_done,
-            commands::misc::parse_done_entries_in_period_cmd,
             commands::misc::write_deploy_files,
             commands::sync::sync_tasks_for_repo_cmd,
             commands::sync::read_tasks_from_db,

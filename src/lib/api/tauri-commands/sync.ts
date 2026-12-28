@@ -68,10 +68,6 @@ export async function confirmRequirement(
 
 // ── Rename log (F-033) ────────────────────────────────────────────────────────
 
-export async function listRepoRenames(): Promise<RepoRename[]> {
-  return invoke<RepoRename[]>('list_rename_history');
-}
-
 export async function listRenamesForRepo(repoId: number): Promise<RepoRename[]> {
   return invoke<RepoRename[]>('list_renames_for_repo', { repoId });
 }

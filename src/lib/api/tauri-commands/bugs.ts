@@ -1,18 +1,8 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
-import type { FileBugNote, ReadBugsResult, BugView, MigrationReport, SyncIssue } from '$lib/types';
+import type { BugView, MigrationReport, SyncIssue } from '$lib/types';
 
 
 // ── File-based Bug commands ──────────────────────────────────────────────────
-
-export async function readBugsFromFile(filePath: string): Promise<ReadBugsResult> {
-  return invoke<ReadBugsResult>('read_bugs_from_file', { filePath });
-}
-
-export async function writeBugsToFile(
-  filePath: string, repoRoot: string, bugs: FileBugNote[]
-): Promise<void> {
-  return invoke<void>('write_bugs_to_file', { filePath, repoRoot, bugs });
-}
 
 // ── Bug commands (v0.16.0, SQLite SoT) ────────────────────────────────────────
 

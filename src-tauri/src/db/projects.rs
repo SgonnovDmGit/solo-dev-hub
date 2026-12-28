@@ -402,35 +402,6 @@ impl AppDb {
         Ok(())
     }
 
-    /// Re-number a list of project ids to 10, 20, 30, ... (always-rebalance for projects).
-    pub fn rebalance_projects(&self, ordered_ids: &[i64]) -> SqlResult<()> {
-        if ordered_ids.is_empty() {
-            return Ok(());
-        }
-        let mut sql = String::from("UPDATE projects SET sort_order = CASE id");
-        let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-        for (i, id) in ordered_ids.iter().enumerate() {
-            sql.push_str(&format!(" WHEN ?{} THEN ?{}", i * 2 + 1, i * 2 + 2));
-            params.push(Box::new(*id));
-            params.push(Box::new(((i as i64) + 1) * 10));
-        }
-        sql.push_str(" END WHERE id IN (");
-        for (i, _) in ordered_ids.iter().enumerate() {
-            if i > 0 {
-                sql.push_str(", ");
-            }
-            sql.push_str(&format!("?{}", ordered_ids.len() * 2 + i + 1));
-        }
-        sql.push(')');
-        for id in ordered_ids {
-            params.push(Box::new(*id));
-        }
-        let conn = self.conn.lock().unwrap();
-        let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
-        conn.execute(&sql, refs.as_slice())?;
-        Ok(())
-    }
-
     /// Reset all sort_order values to alphabetical ordering.
     /// - Projects: by `name COLLATE NOCASE ASC`, spaced 10 apart.
     /// - Repositories: grouped by role-priority (server → admin_client → client → …),

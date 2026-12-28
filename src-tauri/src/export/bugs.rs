@@ -41,8 +41,7 @@ pub fn generate_bug_reports(bugs: &[FileBugNote]) -> String {
 
 /// Parse bug-reports.md v2 (8 pipe-separated fields). Legacy v1 (10 fields with screen +
 /// reproduction) removed in v0.13.9 after user-side migration — all files were re-saved
-/// via BugNotes "⬇ v2" button. See `parse_markdown_legacy` for the much older "# Bug List:"
-/// pre-pipe format (import-only, unrelated).
+/// via BugNotes "⬇ v2" button.
 pub fn parse_bug_reports(content: &str) -> (Vec<FileBugNote>, Vec<String>) {
     let mut bugs = Vec::new();
     let mut warnings = Vec::new();

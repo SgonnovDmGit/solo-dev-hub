@@ -1673,6 +1673,9 @@ pub fn apply_structure_locally(
         .find(|p| p.name.eq_ignore_ascii_case(&s.project.name))
     {
         Some(p) => p.clone(),
+        None if !crate::sync::is_project_folder(&s.project.name) => {
+            return Err(format!("unusable project name {:?}", s.project.name));
+        }
         None => db
             .create_project(&s.project.name, None, &s.project.project_type)
             .map_err(|e| e.to_string())?,

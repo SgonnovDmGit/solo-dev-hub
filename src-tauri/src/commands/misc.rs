@@ -1,6 +1,6 @@
 use crate::db::AppDb;
 use crate::models::*;
-use crate::{export, keyring_store, sync};
+use crate::{keyring_store, sync};
 use chrono;
 use tauri::State;
 
@@ -83,68 +83,6 @@ pub fn set_setting(
 }
 
 // ── F-021 Docs viewer commands ───────────────────────────────────────────────
-
-#[tauri::command(async)]
-pub fn read_repo_todo(db: State<AppDb>, repo_id: i64) -> Result<ReadTodoResult, String> {
-    let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
-    let Some(local_path) = repo.local_path else {
-        return Ok(ReadTodoResult {
-            tasks: Vec::new(),
-            warnings: Vec::new(),
-        });
-    };
-    let full = std::path::Path::new(&local_path).join("docs/todo.md");
-    if !full.exists() {
-        return Ok(ReadTodoResult {
-            tasks: Vec::new(),
-            warnings: Vec::new(),
-        });
-    }
-    let content = export::read_to_string_lossy(&full).map_err(|e| e.to_string())?;
-    let (tasks, warnings) = export::parse_todo_tasks(&content);
-    Ok(ReadTodoResult { tasks, warnings })
-}
-
-#[tauri::command(async)]
-pub fn read_repo_done(db: State<AppDb>, repo_id: i64) -> Result<ReadDoneResult, String> {
-    let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
-    let Some(local_path) = repo.local_path else {
-        return Ok(ReadDoneResult {
-            tasks: Vec::new(),
-            warnings: Vec::new(),
-        });
-    };
-    let full = std::path::Path::new(&local_path).join("docs/done.md");
-    if !full.exists() {
-        return Ok(ReadDoneResult {
-            tasks: Vec::new(),
-            warnings: Vec::new(),
-        });
-    }
-    let content = export::read_to_string_lossy(&full).map_err(|e| e.to_string())?;
-    let (tasks, warnings) = export::parse_done_tasks(&content);
-    Ok(ReadDoneResult { tasks, warnings })
-}
-
-/// Debug/testing command: parse done.md for a single repo in a period.
-/// Mainly for diagnostics; Dashboard aggregates this internally via read_dashboard.
-#[tauri::command]
-pub fn parse_done_entries_in_period_cmd(
-    db: State<AppDb>,
-    repo_id: i64,
-    start: String,
-    end: String,
-) -> Result<Vec<(String, i64)>, String> {
-    let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
-    match repo.local_path {
-        None => Ok(vec![]),
-        Some(lp) => {
-            let path = std::path::PathBuf::from(lp).join("docs").join("done.md");
-            crate::export::parse_done_entries_in_period(&path, &start, &end)
-                .map_err(|e| e.to_string())
-        }
-    }
-}
 
 #[tauri::command(async)]
 pub fn read_repo_files(
