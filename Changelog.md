@@ -2,6 +2,11 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Changelog.ru.md](Changelog.ru.md).
 
+## [Unreleased]
+
+### Fixed
+- A new link between peer repositories appears in the project at once. The list used to wait for a check of all published branches, and background events kept discarding the result (T-000350).
+
 ## [1.26.9] — 2026-12-28
 
 Update every installation of a shared project. Chronology that has to start over waits until the owner and all contributors run 1.26.9.
