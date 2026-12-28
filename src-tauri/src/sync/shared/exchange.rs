@@ -310,7 +310,7 @@ impl Exchange {
         self.applied.contains(&(a.min(b), a.max(b)))
     }
 
-    pub(in crate::sync) fn project_announcements(
+    pub(in crate::sync) fn retire_announcements(
         &self,
         db: &AppDb,
         git: &GitBinary,
@@ -319,7 +319,7 @@ impl Exchange {
         legacy: &Path,
         out: &mut PeerChannelOutcome,
     ) {
-        if !self.applied(sender.id, recipient.id) || !crate::sync::ANNOUNCE_LEGACY_DUAL_WRITE {
+        if !self.applied(sender.id, recipient.id) {
             return;
         }
         let Some(view) = self.source(recipient.id) else {
@@ -344,52 +344,6 @@ impl Exchange {
         }
         let prefix = format!("docs/InOutBox/inbox/{}/", sender.canonical_folder_name());
         let inbox = root.join(&prefix);
-        let pinned = |rel: &str| -> Result<bool, String> {
-            let mut args = vec!["log", "-1", "--format=%H"];
-            args.extend(view.tips.values().map(String::as_str));
-            args.extend(["--", rel]);
-            Ok(!git_sync::run_ok(git, &root, &args)?.stdout.is_empty())
-        };
-        for name in crate::sync::announce_bodies(&inbox) {
-            let path = format!("{prefix}{name}");
-            let dest = format!("{dir}/{name}");
-            if !component(&name)
-                || view.held.contains(&path)
-                || view.deleted.contains(&path)
-                || legacy.join(&name).exists()
-                || !matches!(pinned(&dest), Ok(false))
-            {
-                continue;
-            }
-            let Ok(Some(bytes)) =
-                edit_clocks::read_worktree_file(&root, &path, Some(edit_clocks::MAX_BYTES))
-            else {
-                continue;
-            };
-            let observed = view.files.get(&path) == Some(&bytes)
-                || db
-                    .peer_delivery_sha(sender.id, recipient.id, &name)
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    == Some(&edit_clocks::value_hash(&bytes));
-            if !observed {
-                continue;
-            }
-            let write = || -> std::io::Result<()> {
-                std::fs::create_dir_all(legacy)?;
-                let mut tmp = tempfile::NamedTempFile::new_in(legacy)?;
-                tmp.write_all(&bytes)?;
-                tmp.persist_noclobber(legacy.join(&name))?;
-                Ok(())
-            };
-            match write() {
-                Ok(()) => out.copied += 1,
-                Err(e) => out
-                    .errors
-                    .push(SyncIssue::new(Code::MigrationFailed, name).detail(e)),
-            }
-        }
         // Legacy files never bootstrap a shared body. Retire only the
         // byte-identical projection of an observed, completed delivery.
         for name in crate::sync::announce_bodies(legacy) {

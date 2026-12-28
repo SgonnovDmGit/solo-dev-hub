@@ -14065,10 +14065,9 @@ pub fn approve_join_request_for(
     if !state.shared_mode {
         return Err("only the owner of a shared repo can approve join requests".into());
     }
-    let gh = repo
-        .github_name
-        .clone()
-        .ok_or("the repository has no GitHub name")?;
+    if repo.github_name.is_none() {
+        return Err("the repository has no GitHub name".into());
+    }
     let me = db
         .github_login()
         .ok_or_else(|| "the GitHub login of this install is unknown".to_string())?;
@@ -14094,17 +14093,35 @@ pub fn approve_join_request_for(
     if !state.shared_mode {
         return Err("only the owner of a shared repo can approve join requests".into());
     }
-    if !cfg!(test) {
-        return maintenance::queue_approval(db, git, &repo, &root, &me, login, expected_branch);
+    #[cfg(not(test))]
+    return maintenance::queue_approval(db, git, &repo, &root, &me, login, expected_branch);
+    #[cfg(test)]
+    {
+        let _ = expected_branch;
+        fixture_approve(db, git, &repo, &root, &me, login)
     }
-    let existing = ss::read_structure_file(&root, &gh, &ss::AdminVerified::load(db))?;
-    let base = ss::build_structure(db, repo_id, &me, existing.as_ref())?;
-    let req = all_join_requests(db, git, &root, &repo, Some(&base.main.dev_branch))
+}
+
+/// The fixtures join in one step. The app queues the decision instead and lets
+/// maintenance publish it.
+#[cfg(test)]
+fn fixture_approve(
+    db: &AppDb,
+    git: Option<&GitBinary>,
+    repo: &Repository,
+    root: &Path,
+    me: &str,
+    login: &str,
+) -> Result<ApproveJoinResult, String> {
+    let gh = repo.github_name.as_deref().unwrap_or_default();
+    let existing = ss::read_structure_file(root, gh, &ss::AdminVerified::load(db))?;
+    let base = ss::build_structure(db, repo.id, me, existing.as_ref())?;
+    let req = all_join_requests(db, git, root, repo, Some(&base.main.dev_branch))
         .into_iter()
         .find(|r| ss::logins_equal(&r.login, login))
         .ok_or_else(|| format!("no join request from {}", login))?;
     let next = ss::approve_request(&base, &req)?;
-    ss::write_structure_if_changed(&root, &next)?;
+    ss::write_structure_if_changed(root, &next)?;
     if let Ok(entries) = std::fs::read_dir(root.join(REQUESTS_REL_DIR)) {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
@@ -14119,15 +14136,15 @@ pub fn approve_join_request_for(
     let (published, note) = publish_approval(
         db,
         git,
-        &repo,
-        &root,
+        repo,
+        root,
         &base.main.dev_branch,
         &next,
         &req.login,
-        &me,
+        me,
     );
     if !published {
-        let _ = db.set_shared_status(repo_id, Some(SharedStatus::PushFailed.as_str()));
+        let _ = db.set_shared_status(repo.id, Some(SharedStatus::PushFailed.as_str()));
     }
     Ok(ApproveJoinResult {
         structure: next,
@@ -14164,6 +14181,7 @@ pub fn queued_join_approvals(db: &AppDb, repo_id: i64) -> Vec<String> {
 /// canonical bytes plus a deletion per request file the approved login has
 /// tracked on dev. Returns `(published, note)` — every refusal keeps the
 /// work-tree state, so the next sync finishes the job exactly as before.
+#[cfg(test)]
 fn publish_approval(
     db: &AppDb,
     git: Option<&GitBinary>,

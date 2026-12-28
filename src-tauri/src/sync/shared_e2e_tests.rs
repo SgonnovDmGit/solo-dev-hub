@@ -6814,18 +6814,22 @@ fn a_shared_announcement_waits_for_every_participants_marker() {
     )
     .unwrap();
 
-    w.sync_owner(); // delivers to the shared inbox + the legacy projection
+    w.sync_owner(); // delivers to the shared inbox
     w.sync_helper(); // dev → the helper's tree
     assert!(
         w.helper_file("docs/InOutBox/inbox/ms/ANNOUNCE-001_break.md")
             .contains("ANNOUNCE-001"),
         "the body must reach every participant through dev"
     );
-    assert!(
-        w.helper_file("docs/microservice-announcements/Ms/ANNOUNCE-001_break.md")
-            .contains("ANNOUNCE-001"),
-        "the transition dual-write projects onto the legacy path"
-    );
+    // T-000336: no second copy at the legacy path. The owner still has one an
+    // older version wrote.
+    const LEGACY: &str = "docs/microservice-announcements/Ms/ANNOUNCE-001_break.md";
+    assert_eq!(w.helper_file(LEGACY), "");
+    let delivered = w.owner_file("docs/InOutBox/inbox/ms/ANNOUNCE-001_break.md");
+    write(&w.fx.main_dir, LEGACY, &delivered);
+    w.sync_owner(); // published long ago, as the older version did
+    w.sync_helper();
+    assert_eq!(w.helper_file(LEGACY), delivered);
 
     // The helper's agent acknowledges — an empty marker named by its login.
     drop_marker(&announce_ack_dir(&w.fx.helper_dir, "ms"), "helper");
@@ -6861,10 +6865,10 @@ fn a_shared_announcement_waits_for_every_participants_marker() {
         .helper_file("docs/InOutBox/inbox/ms/ANNOUNCE-001_break.md")
         .is_empty());
     assert!(!announce_ack_dir(&w.fx.helper_dir, "ms").exists());
-    assert!(
-        w.helper_file("docs/microservice-announcements/Ms/ANNOUNCE-001_break.md")
-            .is_empty(),
-        "the legacy projection retires with the pair"
+    assert_eq!(
+        w.owner_file(LEGACY),
+        "",
+        "the old copy retires with the pair"
     );
 
     // Idempotent: a repeated sync resurrects neither the body nor a marker.
