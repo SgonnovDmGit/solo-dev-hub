@@ -41,6 +41,10 @@
   const appVersion = (row: ParticipantRow): string | null =>
     activity.get(row.login.trim().toLowerCase())?.app_version ?? null;
 
+  // T-000348: a long history is checked in portions; anything else in `detail`
+  // is the reason the check stopped.
+  const progress = $derived(/checked (\d+) of (\d+) commits/.exec(chronology?.detail ?? ''));
+
   function roleKey(kind: ParticipantRow['kind']): string {
     return kind === 'owner' ? 'shared.roleOwner' : kind === 'participant' ? 'shared.roleParticipant' : 'shared.roleRequest';
   }
@@ -53,6 +57,13 @@
         {$tStore(`shared.chrono.${chronology.state}`)}
         {#if chronology.state !== 'verified'} — {$tStore(`shared.chrono.phase.${chronology.phase}`)}{/if}
       </div>
+      {#if chronology.state !== 'verified' && progress}
+        <div class="chrono-detail">
+          {$tStore('shared.chrono.progress').replace('{0}', progress[1]).replace('{1}', progress[2])}
+        </div>
+      {:else if chronology.state !== 'verified' && chronology.detail}
+        <div class="chrono-detail">{$tStore('shared.chrono.reason')}: {chronology.detail}</div>
+      {/if}
     </div>
   {/if}
   {#if rows.length === 0 && loading}
@@ -247,6 +258,14 @@
 
   .chrono-active .chrono-line {
     color: var(--accent);
+  }
+
+  .chrono-detail {
+    margin-top: 6px;
+    font-size: 12px;
+    color: var(--text-muted);
+    overflow-wrap: anywhere;
+    user-select: text;
   }
 
   .chrono-line {

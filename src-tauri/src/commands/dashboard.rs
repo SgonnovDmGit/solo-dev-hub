@@ -9,7 +9,7 @@ use tauri::State;
 // (kept from v0.16.0 stats-table→VIEW migration) were removed in v0.30.0
 // (T-000093) along with their unused TS wrappers.
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_repo_stats_summary(
     db: State<AppDb>,
     repository_id: i64,
@@ -18,7 +18,7 @@ pub fn get_repo_stats_summary(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_project_stats_summary(
     db: State<AppDb>,
     project_id: i64,
@@ -27,7 +27,7 @@ pub fn get_project_stats_summary(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_project_graph(db: State<AppDb>, project_id: i64) -> Result<ProjectGraph, String> {
     db.get_project_graph(project_id).map_err(|e| e.to_string())
 }
@@ -251,7 +251,7 @@ fn tasks_daily_flow(
 
 // ── Activity feed (v0.19.0) ──────────────────────────────────────────────────
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn read_recent_activity(
     db: State<AppDb>,
     limit: u32,

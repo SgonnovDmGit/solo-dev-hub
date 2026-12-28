@@ -72,6 +72,7 @@ export const ru = {
   'deploy.yamlUnsafeWarning': 'Значения могут сломать YAML — проверьте перед генерацией',
   'deploy.missingRequired': 'Обязательные поля пустые — заполните перед генерацией',
   'deploy.githubRequired': 'Требуется GitHub токен и привязка репо к GitHub',
+  'deploy.overrideNotRemoved': 'Секрет «{0}» не удалён из окружения на GitHub, настройка не изменена: {1}',
   'deploy.githubTokenRequiredForSecrets': 'Задайте GitHub токен в Настройках для работы со списком секретов этого деплоя.',
   // T-000103 Task 4: shared (repo-wide) image config section above the env list.
   'deploy.sharedImageConfig': 'Общие настройки образа',
@@ -186,6 +187,7 @@ export const en: Record<keyof typeof ru, string> = {
   'deploy.yamlUnsafeWarning': 'Values may break YAML — review before generating',
   'deploy.missingRequired': 'Required fields are empty — fill them before generating',
   'deploy.githubRequired': 'GitHub token + linked GitHub repo required',
+  'deploy.overrideNotRemoved': 'Secret "{0}" was not removed from the GitHub environment, nothing changed: {1}',
   'deploy.githubTokenRequiredForSecrets': 'Set a GitHub token in Settings to load this deployment\'s secrets list.',
   // T-000103 Task 4: shared (repo-wide) image config section above the env list.
   'deploy.sharedImageConfig': 'Shared image config',

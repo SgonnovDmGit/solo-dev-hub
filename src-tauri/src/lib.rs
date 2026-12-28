@@ -1,6 +1,7 @@
 mod crypto;
 mod db;
 mod export;
+mod git_memo;
 mod git_ops;
 mod git_sync;
 mod keyring_store;
@@ -79,10 +80,58 @@ fn apply_linux_webkit_env() {
     }
 }
 
+fn context() -> tauri::Context {
+    tauri::generate_context!()
+}
+
+/// T-000338: say what happened instead of closing without a window. Nothing of
+/// the app is loaded: its commands need the database.
+fn show_database_error(path: &std::path::Path, error: &str) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+    eprintln!("Database {}: {error}", path.display());
+    let folder = path.parent().unwrap_or(path).display().to_string();
+    let text = format!(
+        "Не удалось открыть или обновить базу Solo Dev Hub. Данные не удалены.\n\n\
+         Причина: {error}\n\n\
+         База и её копии (data.before-schema-*.db) лежат в папке:\n{folder}\n\n\
+         The Solo Dev Hub database could not be opened or upgraded. Nothing was deleted; \
+         the database and its copies are in the folder above."
+    );
+    let mut context = context();
+    context.config_mut().app.windows.clear();
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            app.dialog()
+                .message(text)
+                .title("Solo Dev Hub")
+                .kind(MessageDialogKind::Error)
+                .show(move |_| handle.exit(1));
+            Ok(())
+        })
+        .build(context);
+    match app {
+        // Without a window the runtime would leave before the message is read.
+        Ok(app) => app.run(|_, event| {
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                if code.is_none() {
+                    api.prevent_exit();
+                }
+            }
+        }),
+        Err(error) => eprintln!("Could not show the message: {error}"),
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     apply_linux_webkit_env();
-    let db = AppDb::new(get_db_path()).expect("Failed to initialize database");
+    let path = get_db_path();
+    let db = match AppDb::new(path.clone()) {
+        Ok(db) => db,
+        Err(error) => return show_database_error(&path, &error.to_string()),
+    };
     if let Err(error) = db.mark_topology_stale_at_startup() {
         eprintln!("Could not mark cached shared topology for verification: {error}");
     }
@@ -232,6 +281,7 @@ pub fn run() {
             // Requirements sync
             commands::sync::sync_global_claude_md,
             commands::sync::sync_project,
+            commands::sync::finish_automatic_sync,
             commands::sync::probe_shared_repos,
             commands::sync::wait_for_repos,
             commands::sync::init_docs_for_repo,
@@ -256,6 +306,8 @@ pub fn run() {
             commands::shared::disable_shared_mode,
             commands::shared::approve_join_request,
             commands::shared::shared_chronology_status,
+            commands::shared::list_shared_head_targets,
+            commands::shared::submit_shared_heads,
             commands::shared::accept_new_main_branch,
             commands::shared::merge_shared_upstream,
             commands::shared::list_join_requests,
@@ -324,7 +376,7 @@ pub fn run() {
             commands::deploy::delete_bundle_item,
             commands::deploy::get_bundle_decrypted,
         ]))
-        .run(tauri::generate_context!())
+        .run(context())
         .expect("error while running tauri application");
 }
 

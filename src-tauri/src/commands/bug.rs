@@ -6,7 +6,7 @@ use tauri::{AppHandle, Manager, State};
 
 // ── File-based bug read/write ─────────────────────────────────────────────────
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn read_bugs_from_file(file_path: String) -> Result<ReadBugsResult, String> {
     let path = std::path::Path::new(&file_path);
     if !path.exists() {
@@ -216,7 +216,7 @@ fn reconcile_portfolio(
 /// List bugs for a repo as frontend DTOs. `include_confirmed=false` excludes
 /// archived bugs (default for BugNotes list view). `=true` includes them
 /// (used when user toggles "Показать закрытые").
-#[tauri::command]
+#[tauri::command(async)]
 pub fn read_bugs_from_db(
     db: State<AppDb>,
     repo_id: i64,
@@ -229,7 +229,7 @@ pub fn read_bugs_from_db(
 }
 
 /// Count of `status='confirmed'` bugs for the "Показать закрытые (N)" label.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn count_confirmed_bugs(db: State<AppDb>, repo_id: i64) -> Result<i64, String> {
     db.count_confirmed_bugs(repo_id).map_err(|e| e.to_string())
 }

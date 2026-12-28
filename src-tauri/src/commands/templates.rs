@@ -20,7 +20,7 @@ pub fn remove_unknown_skill_marker(
     sync::skills::remove_unknown_skill_marker(&db, repo_id, &file_name)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_template_languages(db: State<AppDb>) -> Result<Vec<TemplateLanguage>, String> {
     let keys = db.list_template_languages().map_err(|e| e.to_string())?;
     let mut result: Vec<TemplateLanguage> = Vec::with_capacity(keys.len());
@@ -46,7 +46,7 @@ pub fn list_template_languages(db: State<AppDb>) -> Result<Vec<TemplateLanguage>
     Ok(result)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_template_files(
     db: State<AppDb>,
     language_key: String,
@@ -55,7 +55,7 @@ pub fn list_template_files(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_template_file(
     db: State<AppDb>,
     language_key: String,
@@ -316,7 +316,7 @@ fn list_rules_in(db: &AppDb) -> Result<RulesOverview, String> {
 }
 
 /// A rule's history, newest first.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_rule_events(db: State<AppDb>, rule: String) -> Result<Vec<RuleEvent>, String> {
     db.list_rule_events(&rule).map_err(|e| e.to_string())
 }

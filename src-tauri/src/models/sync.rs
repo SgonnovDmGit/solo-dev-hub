@@ -278,6 +278,10 @@ pub struct SyncResult {
     /// (`wait_for_repos`) and repeats the sync. Always empty for an automatic one.
     #[serde(default)]
     pub busy: Vec<BusyRepo>,
+    /// T-000347: no repo was skipped as busy or put off until its chronology is
+    /// ready. An automatic sync decides by it whether the project may rest.
+    #[serde(skip)]
+    pub complete: bool,
 }
 
 /// T-000334: one repo a manual sync had to skip.

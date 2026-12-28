@@ -27,10 +27,11 @@ case "${1:-}" in
       xdg-utils desktop-file-utils libgtk-3-bin
     # GitHub answered 503 to Tauri's own downloader in four v1.26.7 builds, each
     # time after the full suite. Tauri skips a download already in its cache.
+    # Such an outage can outlast half a minute: eight retries wait about four.
     tools="${XDG_CACHE_HOME:-$HOME/.cache}/tauri"
     mkdir -p "$tools"
     while read -r sum name url; do
-      curl -fsSL --retry 5 --retry-all-errors "https://$url" -o "$tools/$name"
+      curl -fsSL --retry 8 --retry-all-errors "https://$url" -o "$tools/$name"
       echo "$sum  $tools/$name" | sha256sum -c -
       chmod +x "$tools/$name"
     done <<'TOOLS'

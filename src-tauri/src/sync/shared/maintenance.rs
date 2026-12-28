@@ -33,7 +33,7 @@ impl ChronologyStatus {
 pub(crate) struct ChronologyAttempt {
     pub id: i64,
     pub known: bool,
-    root: PathBuf,
+    pub(super) root: PathBuf,
     generation: u64,
 }
 
@@ -64,7 +64,40 @@ struct VerifiedInput {
 }
 
 type Observation = (ChronologyAttempt, ChronologyStatus, Option<VerifiedInput>);
+
+/// How long an unchanged repository keeps a refusal that took a full history
+/// check. The check is a function of the pinned inputs, so repeating it every
+/// half minute only burns Git processes (T-000347); the limit covers whatever
+/// the key does not name, such as a push the remote refused.
+const REFUSAL_TTL: Duration = Duration::from_secs(600);
+static REFUSED: LazyLock<Mutex<HashMap<i64, (VerifiedInput, ChronologyStatus, Instant)>>> =
+    LazyLock::new(Default::default);
 static STATUS: LazyLock<Mutex<HashMap<i64, Observation>>> = LazyLock::new(Default::default);
+static OUTCOMES: LazyLock<Mutex<HashMap<i64, Outcome>>> = LazyLock::new(Default::default);
+
+/// How the last finished check of a repository ended. Unlike the status, it does
+/// not flicker while the next check is running.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct Outcome {
+    state: &'static str,
+    phase: &'static str,
+    /// A long history is read in portions; this one is not finished yet.
+    pub(super) reading: bool,
+}
+
+pub(super) fn last_outcome(id: i64) -> Option<Outcome> {
+    OUTCOMES.lock().unwrap().get(&id).cloned()
+}
+
+fn record_outcome(id: i64, status: &ChronologyStatus) {
+    let detail = status.detail.as_deref().unwrap_or_default();
+    let outcome = Outcome {
+        state: status.state,
+        phase: status.phase,
+        reading: detail.contains(edit_history::REPLAY_PENDING),
+    };
+    OUTCOMES.lock().unwrap().insert(id, outcome);
+}
 
 // Continue only a requested project pass, never every project discovered by
 // the background timer. Different parent projects may share this checkout.
@@ -106,6 +139,22 @@ pub(super) fn defer_neighbor(repo: &Repository, root: &Path, login: &str, projec
             assignment: repo.project_id,
         },
     );
+}
+
+/// A requested project sync waits for this repository.
+pub(super) fn has_deferred(id: i64) -> bool {
+    DEFERRED.lock().unwrap().keys().any(|(repo, _)| *repo == id)
+}
+
+#[cfg(test)]
+pub(super) fn fixture_verified(attempt: &ChronologyAttempt) {
+    let status = ChronologyStatus {
+        state: "verified",
+        phase: "checkout",
+        detail: None,
+    };
+    let observation = (attempt.clone(), status, None);
+    STATUS.lock().unwrap().insert(attempt.id, observation);
 }
 
 pub(super) fn forget_project(repo: i64, project: i64) {
@@ -413,19 +462,57 @@ fn attempt_with_fetch(
         fetch_heads,
         &progress,
     );
-    match result {
-        Ok(proof) => put(
-            generation,
-            ChronologyStatus {
+    let (status, proof) = match result {
+        Ok(proof) => {
+            let verified = ChronologyStatus {
                 state: "verified",
                 phase: "checkout",
                 detail: None,
-            },
-            Some(proof),
-        ),
-        Err(status) => put(generation, status, None),
-    }
+            };
+            (verified, Some(proof))
+        }
+        Err(status) => (status, None),
+    };
+    record_outcome(id, &status);
+    put(generation, status, proof);
     lifecycle_is_current(id, root, generation) && ss::read_shared_import(db, id).blobs != before
+}
+
+/// The proof succeeded and the remote did not take it: worth another try.
+const NOT_PUBLISHED: &str = "publication failed: ";
+
+/// Progress or a delivery problem, not a verdict on the pinned history.
+fn is_passing(error: &str) -> bool {
+    [
+        edit_history::REPLAY_PENDING,
+        NOT_PUBLISHED,
+        "retry after fetch",
+        "Network: ",
+        "Timeout: ",
+        "Auth: ",
+    ]
+    .iter()
+    .any(|kind| error.contains(kind))
+}
+
+/// Everything a history check reads. `None` when the checkout cannot be named:
+/// such a pass is never remembered.
+fn refusal_input(
+    git: &GitBinary,
+    root: &Path,
+    login: &str,
+    structure: &ProjectStructure,
+    share_specs: bool,
+    import: &ss::SharedImport,
+) -> Option<VerifiedInput> {
+    Some(VerifiedInput {
+        login: login.to_owned(),
+        pinned: pin_enrolled(git, root, structure).ok()?,
+        branch: current_branch(git, root).ok()??,
+        head: git_sync::rev_parse(git, root, "HEAD").ok()??,
+        share_specs,
+        imported: import.blobs.clone(),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -719,6 +806,24 @@ fn run(
         }
     }
     pass.share_specs = effective_share_specs(db, repo, Some(&structure)).map_err(authority)?;
+    let input = refusal_input(git, root, login, &structure, pass.share_specs, &import);
+    if let Some(input) = &input {
+        let refused = REFUSED.lock().unwrap();
+        if let Some((_, status, _)) = refused
+            .get(&id)
+            .filter(|(key, _, at)| key == input && at.elapsed() < REFUSAL_TTL)
+        {
+            return Err(status.clone());
+        }
+    }
+    let refuse = |status: ChronologyStatus| {
+        let passing = status.detail.as_deref().is_some_and(is_passing);
+        if let Some(input) = input.clone().filter(|_| !passing) {
+            let refusal = (input, status.clone(), Instant::now());
+            REFUSED.lock().unwrap().insert(id, refusal);
+        }
+        status
+    };
     if let Some(previous) = previous.filter(|p| {
         p.login == login
             && p.share_specs == pass.share_specs
@@ -811,8 +916,9 @@ fn run(
                 "origin/{dev}:{PROTOCOL_PATH}: previously published marker is missing"
             )));
         }
-        let published =
-            publish_initial(db, git, &pass, &structure, &pinned, &tip).map_err(proof)?;
+        let published = publish_initial(db, git, &pass, &structure, &pinned, &tip)
+            .map_err(proof)
+            .map_err(&refuse)?;
         if let Some(residue) = residue {
             if !residue
                 .with_room(git, || {
@@ -845,7 +951,7 @@ fn run(
                 && (e.contains("no proven owner activation")
                     || e.contains("no proven owner transition")) =>
         {
-            check_writers(git, root, &structure, &pinned, COMPACT_MIN_VERSION)
+            check_writers(git, root, &structure, &pinned, RESTART_MIN_VERSION)
                 .map_err(|reason| ChronologyStatus::retry("writers", format!("{e}; {reason}")))?;
             let old = marker.as_deref().expect("published old marker");
             match publish_compact(
@@ -854,7 +960,7 @@ fn run(
             .map_err(proof)?
             {
                 CompactPublication::Deferred(reason) => {
-                    return Err(proof(format!("{e}; {reason}")))
+                    return Err(refuse(proof(format!("{e}; {reason}"))))
                 }
                 CompactPublication::Published => {}
             }
@@ -966,8 +1072,14 @@ fn run(
                 return Err(proof(reason));
             }
             let old_tree = origin.compact() && !compact_at(git, root, &head).map_err(checkout)?;
+            let mut spent = None;
             let install = if forward {
                 target.clone()
+            } else if let Some(join) =
+                join_spent_history(git, root, &branch, &head, target, login).map_err(checkout)?
+            {
+                spent = Some(join.clone());
+                join
             } else if published_parent.is_some()
                 && git_bytes(
                     git,
@@ -1025,7 +1137,24 @@ fn run(
                     "{branch}: checkout cannot fast-forward without disturbing local work"
                 )));
             }
-            install
+            if spent.is_some() {
+                // The join has the published tree, so neither the index nor a
+                // file changes here. A commit made meanwhile keeps the join.
+                let moved = git_sync::update_ref_cas(
+                    git,
+                    root,
+                    &local_ref(&branch),
+                    target,
+                    spent.as_deref(),
+                )
+                .map_err(checkout)?;
+                if !moved {
+                    return Err(checkout(format!("{branch}: checkout changed; retrying")));
+                }
+                target.clone()
+            } else {
+                install
+            }
         };
         let binding = format!("{} {dev}", structure.main.login);
         // Pending local document edits do not substitute for the Git snapshot.
@@ -1041,9 +1170,13 @@ fn run(
         }
         register_merge_driver(git, root).map_err(checkout)?;
         require_current_v2_pins(&pinned)?;
-        import_incoming_verified(db, git, id, root, Some(&checkout_tip)).map_err(proof)?;
+        if let Err(e) = import_incoming_verified(db, git, id, root, Some(&checkout_tip)) {
+            // What the import misses may be the very repair that is not
+            // published yet: name that instead of "run SDH sync".
+            return Err(proof(independent_hold.unwrap_or(e)));
+        }
         if let Some(reason) = independent_hold {
-            return Err(proof(reason));
+            return Err(refuse(proof(reason)));
         }
         if pin_enrolled(git, root, &structure).map_err(network)? != pinned {
             return Err(network("enrolled refs moved during verification".into()));
@@ -1068,9 +1201,71 @@ fn run(
             Some(detail) => format!("{reason}; {detail}"),
             None => reason,
         });
-        return Err(status);
+        return Err(refuse(status));
     }
     result
+}
+
+/// Old deliveries of this install can leave the checked out branch beside the
+/// published one for good: an ordinary pull would put the published chronology
+/// on a side line, and nobody but the app made those commits. When all of them
+/// are its own and joining them adds nothing to the published tree, the
+/// checkout can simply continue from there (T-000348). Returns a commit with
+/// the published tree above both histories; the replaced tip keeps a ref.
+fn join_spent_history(
+    git: &GitBinary,
+    root: &Path,
+    branch: &str,
+    head: &str,
+    published: &str,
+    login: &str,
+) -> Result<Option<String>, String> {
+    let authors = git_sync::run_ok(
+        git,
+        root,
+        &[
+            "--no-replace-objects",
+            "log",
+            "--no-merges",
+            "--format=%an <%ae>",
+            &format!("{published}..{head}"),
+        ],
+    )?;
+    let ours = format!("{SDH_COMMIT_NAME} <{SDH_COMMIT_EMAIL}>");
+    if String::from_utf8_lossy(&authors.stdout)
+        .lines()
+        .any(|author| author != ours)
+    {
+        return Ok(None);
+    }
+    let message = format!("{TRANSPORT_MERGE_SUBJECT}\n\nSDH-Participant: {login}");
+    let merged = git_sync::transport::merge_candidate(
+        git,
+        root,
+        branch,
+        head,
+        published,
+        &message,
+        SDH_COMMIT_NAME,
+        SDH_COMMIT_EMAIL,
+        &[],
+        &BTreeSet::new(),
+    );
+    let Ok(git_sync::transport::Candidate::Merged(join)) = merged else {
+        return Ok(None);
+    };
+    let tree = |rev: &str| {
+        let out = git_sync::run_ok(git, root, &["rev-parse", &format!("{rev}^{{tree}}")])?;
+        Ok::<_, String>(out.stdout)
+    };
+    if tree(&join)? != tree(published)? {
+        return Ok(None);
+    }
+    let kept = format!("refs/sdh/replaced/{branch}/{head}");
+    if git_sync::rev_parse(git, root, &kept)?.is_none() {
+        git_sync::update_ref_cas(git, root, &kept, head, None)?;
+    }
+    Ok(Some(join))
 }
 
 #[cfg(test)]
@@ -1078,6 +1273,49 @@ mod scheduling_tests {
     use super::*;
     use crate::sync::shared::test_support::{g, gb};
     use std::cell::Cell;
+
+    #[test]
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+    fn only_own_deliveries_that_add_nothing_are_spent() {
+        use crate::sync::shared::test_support::{configure, write};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        g(root, &["init", "-qb", "dev"]);
+        configure(root);
+        let commit = |author: &str, name: &str, text: &str| {
+            write(root, name, text);
+            g(root, &["add", "."]);
+            let author = format!("--author={author}");
+            g(root, &["commit", "-qm", "commit", "--allow-empty", &author]);
+            g(root, &["rev-parse", "HEAD"])
+        };
+        let ours = format!("{SDH_COMMIT_NAME} <{SDH_COMMIT_EMAIL}>");
+        let base = commit("Dev <dev@example.invalid>", "docs/a.md", "one\n");
+        commit(&ours, "docs/a.md", "two\n");
+        let published = commit("Dev <dev@example.invalid>", "code.txt", "new\n");
+        let spent =
+            |head: &str| join_spent_history(&gb(), root, "dev", head, &published, "owner").unwrap();
+        let local = |author: &str, text: &str| {
+            g(root, &["reset", "-q", "--hard", &base]);
+            commit(author, "docs/a.md", text)
+        };
+
+        let head = local("Dev <dev@example.invalid>", "two\n");
+        assert!(spent(&head).is_none(), "somebody's own commit stays");
+        let head = local(&ours, "three\n");
+        assert!(spent(&head).is_none(), "it conflicts");
+        let head = local(&ours, "two\n");
+        let more = commit(&ours, "docs/b.md", "extra\n");
+        assert!(spent(&more).is_none(), "it still has something to deliver");
+
+        g(root, &["reset", "-q", "--hard", &head]);
+        let join = spent(&head).unwrap();
+        let tree = |rev: &str| g(root, &["rev-parse", &format!("{rev}^{{tree}}")]);
+        assert_eq!(tree(&join), tree(&published));
+        let kept = format!("refs/sdh/replaced/dev/{head}");
+        assert_eq!(g(root, &["rev-parse", &kept]), head);
+        assert_eq!(g(root, &["rev-parse", "HEAD"]), head, "nothing moved yet");
+    }
 
     #[test]
     #[ignore = "spawns git: slow on Windows; run with --include-ignored"]
@@ -1675,7 +1913,7 @@ pub(super) fn remember_join_probe(
     }
     ss::write_shared_import(db, id, &import)?;
     #[cfg(not(test))]
-    crate::startup::wake_chronology();
+    crate::startup::wake_repo_chronology(id);
     Ok(())
 }
 
@@ -1811,6 +2049,7 @@ fn publish_initial(
             now,
             None,
             false,
+            Some(canonical),
             None,
         )?
         .into_initial(pinned)?;
@@ -1877,12 +2116,13 @@ fn publish_initial(
         .iter()
         .map(|(next, branch, tip)| (next.as_str(), branch.as_str(), Some(tip.as_str())))
         .collect();
-    let results =
-        git_sync::push_refs_checked_atomic(git, root, REMOTE, &refs).map_err(|e| e.to_string())?;
-    check_push_results(refs.len(), &results)?;
+    git_sync::push_refs_checked_atomic(git, root, REMOTE, &refs)
+        .map_err(|e| e.to_string())
+        .and_then(|results| check_push_results(refs.len(), &results))
+        .map_err(|e| format!("{NOT_PUBLISHED}{e}"))?;
     // A successful push response is not yet a verified checkout. The event
     // is recorded only after the canonical result is re-observed below.
-    git_sync::fetch_shared_heads(git, root).map_err(|e| e.to_string())?;
+    git_sync::fetch_shared_heads(git, root).map_err(|e| format!("{NOT_PUBLISHED}{e}"))?;
     let observed = pin_enrolled(git, root, structure)?;
     if updates
         .iter()
@@ -1946,6 +2186,7 @@ fn publish_compact(
                 .map_err(|e| e.to_string())
                 .and_then(|result| check_push_results(refs.len(), &result))
                 .err()
+                .map(|e| format!("{NOT_PUBLISHED}{e}"))
         }
         Err(e) => Some(e.clone()),
     };
@@ -2025,6 +2266,7 @@ fn prepare_compact<'a>(
             scope.clone(),
             enrolled.clone(),
             origin,
+            origin.is_none().then_some(canonical),
         )?;
         let existing = git_sync::show_file(git, root, tip, ".gitattributes")?;
         let existing = existing

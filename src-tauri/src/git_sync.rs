@@ -19,6 +19,7 @@
 pub(crate) mod github;
 pub(crate) mod transport;
 
+use crate::git_memo;
 use crate::git_ops::{self, GitBinary, RepoState};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -374,7 +375,21 @@ fn run_git<S: AsRef<OsStr>>(
     args: &[S],
     opts: &RunOpts,
 ) -> Result<Output, RunError> {
-    run_git_with_spawn(git, repo, args, opts, None, None)
+    let fixed = (opts.env.is_empty() && opts.stdin.is_none())
+        .then(|| git_memo::key(&git.0, repo, args))
+        .flatten();
+    if let Some(stdout) = fixed.as_deref().and_then(git_memo::recall) {
+        return Ok(Output {
+            status: Default::default(),
+            stdout,
+            stderr: Vec::new(),
+        });
+    }
+    let out = run_git_with_spawn(git, repo, args, opts, None, None)?;
+    if let Some(key) = fixed.filter(|_| out.status.success()) {
+        git_memo::keep(key, &out.stdout);
+    }
+    Ok(out)
 }
 
 pub(crate) type PushSpawn<'a> = dyn FnMut(&mut Command) -> Result<Child, String> + 'a;
@@ -439,10 +454,40 @@ fn run_git_with_spawn<S: AsRef<OsStr>>(
             // `si` dropped here -> EOF for the child.
         });
     }
+    let deadline = deadline.unwrap_or_else(|| Instant::now() + opts.timeout);
+    wait_until(child, &label, deadline, opts.timeout)
+}
+
+/// Run a prepared local command that can start hooks or a signing prompt. It
+/// gets no stdin, and is stopped with everything it spawned when `timeout` ends.
+pub(crate) fn output_within(
+    mut cmd: Command,
+    label: &str,
+    timeout: Duration,
+) -> Result<Output, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("git {label} failed to start: {e}"))?;
+    wait_until(child, label, Instant::now() + timeout, timeout).map_err(|e| e.to_string())
+}
+
+fn wait_until(
+    mut child: Child,
+    label: &str,
+    deadline: Instant,
+    timeout: Duration,
+) -> Result<Output, RunError> {
+    let label = label.to_owned();
     let out_rx = drain(child.stdout.take());
     let err_rx = drain(child.stderr.take());
-
-    let deadline = deadline.unwrap_or_else(|| Instant::now() + opts.timeout);
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
@@ -456,7 +501,7 @@ fn run_git_with_spawn<S: AsRef<OsStr>>(
             kill_process_tree(&mut child);
             return Err(RunError::Timeout {
                 cmd: label,
-                after: opts.timeout,
+                after: timeout,
             });
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -1900,39 +1945,29 @@ fn tree_with_changes(
     // starting index or block the lock; start clean.
     let _ = std::fs::remove_file(&index.0);
     run_ok_with(git, repo, &["read-tree", base], &idx_opts)?;
+    // One process for the whole list: a chronology start rewrites thousands of
+    // journals (T-000347). Mode 0 removes the path.
+    let mut entries = String::new();
     for (change, path) in changes.iter().zip(&paths) {
-        match &change.content {
-            Some(FileContent::Bytes(bytes)) => {
-                let sha = hash_object_write(git, repo, &change.rel_path, bytes)?;
-                let cacheinfo = format!("100644,{},{}", sha, path);
-                run_ok_with(
-                    git,
-                    repo,
-                    &["update-index", "--add", "--cacheinfo", cacheinfo.as_str()],
-                    &idx_opts,
-                )?;
-            }
+        let (mode, sha) = match &change.content {
+            Some(FileContent::Bytes(bytes)) => (
+                "100644",
+                hash_object_write(git, repo, &change.rel_path, bytes)?,
+            ),
             // An existing blob rides through untouched — no clean filters on
             // bytes that are already clean, and the source mode rides with
             // it: `100755`/`120000` entries stay executable/symlink (T-000257).
-            Some(FileContent::Blob { sha, mode }) => {
-                let cacheinfo = format!("{},{},{}", mode, sha, path);
-                run_ok_with(
-                    git,
-                    repo,
-                    &["update-index", "--add", "--cacheinfo", cacheinfo.as_str()],
-                    &idx_opts,
-                )?;
-            }
-            None => {
-                run_ok_with(
-                    git,
-                    repo,
-                    &["update-index", "--force-remove", "--", path.as_str()],
-                    &idx_opts,
-                )?;
-            }
-        }
+            Some(FileContent::Blob { sha, mode }) => (mode.as_str(), sha.clone()),
+            None => ("0", "0".repeat(40)),
+        };
+        entries.push_str(&format!("{mode} {sha}\t{path}\0"));
+    }
+    if !entries.is_empty() {
+        let update = RunOpts {
+            stdin: Some(entries.as_bytes()),
+            ..idx_opts
+        };
+        run_ok_with(git, repo, &["update-index", "-z", "--index-info"], &update)?;
     }
     Ok(stdout_text(&run_ok_with(
         git,
@@ -4996,6 +5031,23 @@ mod tests {
         assert!(e.contains("middle of a merge"), "{e}");
         let e = merge_ff_only(&gb(), &wt, "shared").unwrap_err();
         assert!(e.contains("middle of a merge"), "{e}");
+    }
+
+    #[test]
+    fn a_deleted_worktree_does_not_hide_the_other_checkouts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("main");
+        std::fs::create_dir(&root).unwrap();
+        let git = |args: &[&str]| run_ok(&gb(), &root, args).map(|_| ()).unwrap();
+        git(&["init", "-qb", "dev"]);
+        let user = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
+        git(&[&user[..], &["commit", "-qm", "init", "--allow-empty"]].concat());
+        let gone = tmp.path().join("gone");
+        git(&["worktree", "add", "-q", "--detach", gone.to_str().unwrap()]);
+        std::fs::remove_dir_all(&gone).unwrap();
+        let checkout = |branch| transport::checkout(&gb(), &root, branch).unwrap();
+        assert!(checkout("dev").is_some());
+        assert!(checkout("feature").is_none());
     }
 
     #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]

@@ -58,11 +58,11 @@ fn write_claude_section(claude_md_path: &Path, rendered: &str) -> Result<(), Str
             let re =
                 Regex::new(r"(?s)<!--\s*manager:begin\s*-->.*?<!--\s*manager:end\s*-->").unwrap();
             let updated = re.replace(&content, section.as_str()).to_string();
-            fs::write(claude_md_path, updated).map_err(|e| e.to_string())?;
+            super::fs::write_if_changed(claude_md_path, &updated)?;
         }
         (false, false) => {
             let updated = format!("{}\n\n{}\n", content.trim_end(), section);
-            fs::write(claude_md_path, updated).map_err(|e| e.to_string())?;
+            super::fs::write_if_changed(claude_md_path, &updated)?;
         }
         (true, false) => {
             return Err("Orphan <!-- manager:begin --> marker without matching end — fix CLAUDE.md manually".to_string());

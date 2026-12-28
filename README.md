@@ -157,6 +157,7 @@ Start with [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — the layer map, the l
 
 **Shipped**
 
+- **v1.26.9** *(2026-12-28)* — background sync rests when nothing has changed: no Git processes for quiet projects. Edit chronology no longer stops for good on old history, and environment secrets turn off only after GitHub removes them.
 - **v1.26.8** *(2026-12-26)* — a missing folder or an unreadable document no longer costs tasks or bug edits. Contributor mode works with the Git that ships with macOS, and GitHub access uses only the token saved in SDH.
 - **v1.26.6** *(2026-12-25)* — InOutBox delivers published requests and replies without switching the sender's branch. Sync identifies Git rules that hide new documents and asks before removing them.
 - **v1.26.5** *(2026-12-24)* — enrolled contributors recover their project and role without reapplying. Builds run on Gitea Actions; updates still come from GitHub Releases.

@@ -19,12 +19,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod activation_retry;
 pub(super) mod exchange;
+mod leftovers;
 mod maintenance;
+pub(crate) mod quiet;
 pub(super) use maintenance::verify_bound_origin;
 pub(super) mod req_lanes;
 #[cfg(test)]
@@ -40,13 +42,14 @@ pub(crate) use maintenance::{
     maintenance_candidates, maintenance_status, resume_verified_projects, run_chronology_observed,
     ChronologyAttempt, ChronologyStatus,
 };
-mod edit_history;
+pub(in crate::sync) mod edit_history;
 pub(crate) mod inoutbox;
 mod inoutbox_ignore;
 pub use inoutbox_ignore::fix_inoutbox_ignore;
 mod shortcuts;
 
 use crate::db::AppDb;
+use crate::git_memo::{self, is_full_oid};
 use crate::git_ops::{
     commit_paths, commit_paths_index_only, current_branch, is_git_repo, list_markers_in_rev,
     spawn_cmd, CommitOutcome, GitBinary,
@@ -299,7 +302,7 @@ fn bump_lifecycle_generation(repo_id: i64, root: &Path) {
         .entry(key)
         .or_insert(0) += 1;
     #[cfg(not(test))]
-    crate::startup::wake_chronology();
+    crate::startup::wake_repo_chronology(repo_id);
 }
 
 /// T-000243 review (eighth pass): the freshness gate every phase-A
@@ -884,10 +887,15 @@ pub(super) fn git_bytes(
     args: &[&str],
     paths: &[String],
 ) -> Result<Vec<u8>, String> {
+    let mut args = args.to_vec();
+    args.push("--");
+    args.extend(paths.iter().map(String::as_str));
+    let fixed = git_memo::key(&git.0, root, &args);
+    if let Some(known) = fixed.as_deref().and_then(git_memo::recall) {
+        return Ok(known);
+    }
     let out = spawn_cmd(&git.0)
-        .args(args)
-        .arg("--")
-        .args(paths)
+        .args(&args)
         .current_dir(root)
         .output()
         .map_err(|e| format!("git {} failed to start: {}", args.first().unwrap_or(&""), e))?;
@@ -897,6 +905,9 @@ pub(super) fn git_bytes(
             args.first().unwrap_or(&""),
             String::from_utf8_lossy(&out.stderr).trim()
         ));
+    }
+    if let Some(key) = fixed {
+        git_memo::keep(key, &out.stdout);
     }
     Ok(out.stdout)
 }
@@ -1200,8 +1211,13 @@ fn reconcile_own_version_dirt(
 }
 
 fn cat_blob(git: &GitBinary, root: &Path, sha: &str) -> Result<Vec<u8>, String> {
+    let args = ["cat-file", "blob", sha];
+    let fixed = git_memo::key(&git.0, root, &args);
+    if let Some(known) = fixed.as_deref().and_then(git_memo::recall) {
+        return Ok(known);
+    }
     let out = spawn_cmd(&git.0)
-        .args(["cat-file", "blob", sha])
+        .args(args)
         .current_dir(root)
         .output()
         .map_err(|e| format!("git cat-file failed to start: {}", e))?;
@@ -1210,6 +1226,9 @@ fn cat_blob(git: &GitBinary, root: &Path, sha: &str) -> Result<Vec<u8>, String> 
             "git cat-file failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ));
+    }
+    if let Some(key) = fixed {
+        git_memo::keep(key, &out.stdout);
     }
     Ok(out.stdout)
 }
@@ -1692,6 +1711,9 @@ fn stamp_worktree_with_layout(
                 {
                     return Ok(());
                 }
+                if needs_no_clock(&rel) && wt_clock.is_none() {
+                    return Ok(());
+                }
                 return Err(format!("missing edit clocks on HEAD for {rel}"));
             }
             let read = |path: &str| {
@@ -1955,6 +1977,15 @@ fn is_subsequence(sub: &[String], full: &[String]) -> bool {
 /// Files only the owner writes: the owner's copy always wins.
 fn sole_writer(path: &str) -> bool {
     path == STRUCTURE_REL_PATH || path == PROTOCOL_PATH || path.starts_with("docs/sdh_skills/")
+}
+
+/// Rules and the codex mirror: only the owner publishes them, so there is never
+/// a dispute for a clock to settle. The independent start of a chronology and
+/// its recovery leave them out, and a missing journal is not a gap (T-000348).
+fn needs_no_clock(path: &str) -> bool {
+    [SKILLS_DIR, CODEX_DIR]
+        .iter()
+        .any(|dir| path.strip_prefix(dir).is_some_and(|p| p.starts_with('/')))
 }
 
 /// `.sdh/requests/<login>.json` of a login that is a participant by now.
@@ -2577,8 +2608,83 @@ fn require_compact_addresses(git: &GitBinary, root: &Path, rev: &str) -> Result<
 
 /// Probe a real tree, not `rev:path` (where a bad rev also looks absent).
 /// The return value is a verified, immutable blob suitable for transport.
+/// What a commit carries never changes, so the answer is kept.
 fn protocol_blob(git: &GitBinary, root: &Path, rev: &str) -> Result<Option<String>, String> {
-    Ok(protocol_at(git, root, rev)?.map(|(oid, _)| oid))
+    let key = (root.to_path_buf(), rev.to_owned());
+    if let Some(known) = PROTOCOL_BLOBS.lock().unwrap().get(&key) {
+        return Ok(known.clone());
+    }
+    let blob = protocol_at(git, root, rev)?.map(|(oid, _)| oid);
+    if is_full_oid(rev) {
+        PROTOCOL_BLOBS.lock().unwrap().insert(key, blob.clone());
+    }
+    Ok(blob)
+}
+
+type ProtocolBlobs = HashMap<(PathBuf, String), Option<String>>;
+static PROTOCOL_BLOBS: LazyLock<Mutex<ProtocolBlobs>> = LazyLock::new(Default::default);
+
+/// Look `protocol_blob` up for many commits in one process (T-000347). Only
+/// plain answers are kept; anything unusual is left to the individual probe.
+fn prime_protocol_blobs(git: &GitBinary, root: &Path, revs: &[&str]) -> Result<(), String> {
+    let wanted: BTreeSet<&str> = {
+        let known = PROTOCOL_BLOBS.lock().unwrap();
+        revs.iter()
+            .copied()
+            .filter(|rev| is_full_oid(rev))
+            .filter(|rev| !known.contains_key(&(root.to_path_buf(), rev.to_string())))
+            .collect()
+    };
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let input: String = wanted
+        .iter()
+        .map(|rev| format!("{rev}\n{rev}:{PROTOCOL_PATH}\n"))
+        .collect();
+    let out = run_with_stdin(
+        git,
+        root,
+        &["cat-file", "--batch-check"],
+        input.into_bytes(),
+    )?;
+    let report = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<_> = report.lines().collect();
+    if !out.status.success() || lines.len() != 2 * wanted.len() {
+        return Ok(());
+    }
+    let mut verified: HashMap<&str, bool> = HashMap::new();
+    for (rev, pair) in wanted.into_iter().zip(lines.chunks(2)) {
+        // An absent path and an unreadable commit look alike without this.
+        if !pair[0].starts_with(&format!("{rev} commit ")) {
+            continue;
+        }
+        let blob = if pair[1].ends_with(" missing") {
+            None
+        } else {
+            let Some((sha, _)) = pair[1].split_once(" blob ") else {
+                continue;
+            };
+            let valid = match verified.get(sha) {
+                Some(valid) => *valid,
+                None => {
+                    let valid =
+                        protocol_blob(git, root, rev).ok().flatten().as_deref() == Some(sha);
+                    verified.insert(sha, valid);
+                    valid
+                }
+            };
+            if !valid {
+                continue;
+            }
+            Some(sha.to_owned())
+        };
+        PROTOCOL_BLOBS
+            .lock()
+            .unwrap()
+            .insert((root.to_path_buf(), rev.to_owned()), blob);
+    }
+    Ok(())
 }
 
 fn protocol_at(
@@ -3680,9 +3786,12 @@ fn planned_clock(
         )),
         l => Ok(l),
     };
-    let ours_required = active.0
+    let clocked = !artifact.is_some_and(needs_no_clock);
+    let ours_required = clocked
+        && active.0
         && artifact.is_some_and(|rel| ctx.ours.sha(rel).is_some() || ctx.base.contains_key(rel));
-    let theirs_required = active.1
+    let theirs_required = clocked
+        && active.1
         && artifact.is_some_and(|rel| ctx.theirs.contains_key(rel) || ctx.base.contains_key(rel));
     let parse = |bytes: Option<&[u8]>, location: &str| {
         bytes
@@ -7695,6 +7804,7 @@ fn repair_published_history(
             Some(&origin),
             false,
             None,
+            None,
         )?;
         blockers.is_empty()
             && (compact_ready
@@ -7753,6 +7863,33 @@ fn repair_published_history(
             .map(Option::as_ref)
             .map_err(Clone::clone)
     };
+    // The same published tips need the same repair. Without this every sync
+    // had to keep, or read again, the whole history just to learn that there
+    // is nothing to do (T-000352).
+    type Settled = (
+        PathBuf,
+        BTreeMap<String, String>,
+        Vec<String>,
+        BTreeSet<String>,
+        edit_history::ActivationOrigin,
+    );
+    static SETTLED: LazyLock<Mutex<HashSet<Settled>>> = LazyLock::new(Default::default);
+    const MAX_SETTLED: usize = 512;
+    let settled = v2.then(|| {
+        (
+            root.clone(),
+            pinned.clone(),
+            scope.clone(),
+            enrolled.clone(),
+            origin.clone(),
+        )
+    });
+    if settled
+        .as_ref()
+        .is_some_and(|key| SETTLED.lock().unwrap().contains(key))
+    {
+        return Ok(false);
+    }
     let mut holds = BTreeSet::new();
     for (branch, tip) in &pinned {
         origin.check_held_tip(git, root, Some(branch), tip)?;
@@ -7776,6 +7913,7 @@ fn repair_published_history(
             now,
             Some(&origin),
             v2 || upgrade,
+            upgrade.then_some(dev.as_str()),
             Some(&local_writer),
         )?;
         let blocked = !planned.holds.is_empty();
@@ -7815,10 +7953,17 @@ fn repair_published_history(
         details.join("; ")
     });
     if updates.is_empty() {
-        return match diagnostic {
-            Some(e) => Err(e),
-            None => Ok(false),
-        };
+        if let Some(e) = diagnostic {
+            return Err(e);
+        }
+        if let Some(key) = settled {
+            let mut known = SETTLED.lock().unwrap();
+            if known.len() >= MAX_SETTLED {
+                known.clear();
+            }
+            known.insert(key);
+        }
+        return Ok(false);
     }
     for (branch, tip) in &pinned {
         if git_sync::rev_parse(git, root, &remote_ref(branch))?.as_deref() != Some(tip.as_str()) {
@@ -8230,6 +8375,53 @@ fn settle_recipient(
     result.map(|_| ())
 }
 
+/// Unpublished deliveries on a branch nobody has checked out are copies of this
+/// install's own files. When they cannot join the published branch, nobody can
+/// resolve them by hand either: start again from the published tip, and phase B
+/// delivers whatever is still missing (T-000348). Rule proposals and decisions
+/// exist only in their commits, so a branch carrying those stays.
+fn retire_transport(
+    git: &GitBinary,
+    pass: &RepoPass,
+    branch: &str,
+    local: &str,
+    remote: &str,
+    base: Option<&str>,
+) -> Result<bool, String> {
+    let root = &pass.root;
+    let Some(base) = base.filter(|_| pass.fetched) else {
+        return Ok(false);
+    };
+    if git_sync::transport::checkout(git, root, branch)?.is_some()
+        || !commits_are_ours(
+            git,
+            root,
+            local,
+            Some(remote),
+            true,
+            pass.role == Some(Role::Main),
+        )?
+    {
+        return Ok(false);
+    }
+    let rules = [
+        rp::RULE_PROPOSALS_REL_DIR.to_owned(),
+        rp::RULE_DECISIONS_REL_DIR.to_owned(),
+    ];
+    let carried = git_bytes(
+        git,
+        root,
+        &["diff", "--no-renames", "--name-only", "-z", base, local],
+        &rules,
+    )?;
+    if !carried.is_empty()
+        || git_sync::rev_parse(git, root, &remote_ref(branch))?.as_deref() != Some(remote)
+    {
+        return Ok(false);
+    }
+    git_sync::transport::advance(git, root, branch, Some(local), remote)
+}
+
 fn settle_recipient_inner(
     git: &GitBinary,
     pass: &mut RepoPass,
@@ -8249,6 +8441,14 @@ fn settle_recipient_inner(
         };
         if base.as_deref() != Some(remote) {
             if let Some(local) = local.as_deref() {
+                // A new chronology epoch refuses inputs of the old one.
+                if base.as_deref() != Some(local)
+                    && recovered_marker(git, root, remote)?.is_some()
+                    && protocol_blob(git, root, local)? != protocol_blob(git, root, remote)?
+                    && retire_transport(git, pass, branch, local, remote, base.as_deref())?
+                {
+                    return Ok(());
+                }
                 let shortcuts = shortcuts::plan(git, root, local, remote, base.as_deref(), paths)?;
                 if !shortcuts.stale.is_empty() {
                     pass.stale_refused.insert(branch.to_ascii_lowercase());
@@ -8288,6 +8488,10 @@ fn settle_recipient_inner(
                     )? {
                         git_sync::transport::Candidate::Merged(sha) => sha,
                         git_sync::transport::Candidate::Conflict { files, worktree } => {
+                            if retire_transport(git, pass, branch, local, remote, base.as_deref())?
+                            {
+                                return Ok(());
+                            }
                             pass.blocked.insert(branch.to_ascii_lowercase());
                             pass.note_conflict(branch, &files, false, worktree.as_deref());
                             return Ok(());
@@ -11151,6 +11355,11 @@ fn phase_b_repo(db: &AppDb, git: &GitBinary, pass: &mut RepoPass, has_ignored_me
                 }
                 return;
             }
+            if origin.compact() {
+                if let Err(e) = leftovers::sweep(git, &root) {
+                    report_clock_diags(pass, vec![e]);
+                }
+            }
         }
         let mut diags = Vec::new();
         let protected = (|| {
@@ -11643,7 +11852,11 @@ fn push_recipients(
     };
     let mut onto_remote: Vec<(String, String)> = Vec::new();
     let mut fetched_tips = HashMap::new();
-    let authority = if pass.role == Some(Role::Main) && pass.owner_protocol.is_some() {
+    let mut owner_protocol = pass.owner_protocol.clone();
+    let authority = if let Some((_, marker)) = owner_protocol
+        .as_ref()
+        .filter(|_| pass.role == Some(Role::Main))
+    {
         let verify = || -> Result<_, String> {
             let local = pass
                 .structure
@@ -11655,10 +11868,19 @@ fn push_recipients(
             if trusted.main != local.main || !ss::logins_equal(&trusted.main.login, &pass.login) {
                 return Err("the owner identity or branch changed before publication".into());
             }
-            Ok((dev, trusted))
+            let published = protocol_blob(git, &root, &dev)?;
+            Ok((dev, trusted, published.is_some_and(|sha| sha != *marker)))
         };
         match verify() {
-            Ok(binding) => Some(binding),
+            // The local owner branch can be far behind while another branch is
+            // checked out. Its marker activates a repository, but never
+            // replaces a published one: that rolled a participant from
+            // chronology 3 back to 1.
+            Ok((_, _, true)) => {
+                owner_protocol = None;
+                None
+            }
+            Ok((dev, trusted, false)) => Some((dev, trusted)),
             Err(e) => {
                 pass.issue(
                     repo_issue(Code::SharedClockDegraded, &pass.repo)
@@ -11695,7 +11917,7 @@ fn push_recipients(
         }
         fetched_tips.insert(b.clone(), remote.clone());
         if remote.as_deref() == Some(local.as_str()) {
-            if pass.owner_protocol.is_some() || req_fences.paths().next().is_some() {
+            if owner_protocol.is_some() || req_fences.paths().next().is_some() {
                 onto_remote.push((b, local));
             }
             continue;
@@ -11724,9 +11946,7 @@ fn push_recipients(
                     false,
                 ) {
                     Ok(Some(sha)) => onto_remote.push((b.clone(), sha)),
-                    Ok(None)
-                        if pass.owner_protocol.is_some() || req_fences.paths().next().is_some() =>
-                    {
+                    Ok(None) if owner_protocol.is_some() || req_fences.paths().next().is_some() => {
                         onto_remote.push((b.clone(), remote.to_owned()))
                     }
                     Ok(None) => {}
@@ -11836,9 +12056,7 @@ fn push_recipients(
                             .is_some_and(|own| same_branch(own, &b)),
                 ) {
                     Ok(Some(sha)) => onto_remote.push((b.clone(), sha)),
-                    Ok(None)
-                        if pass.owner_protocol.is_some() || req_fences.paths().next().is_some() =>
-                    {
+                    Ok(None) if owner_protocol.is_some() || req_fences.paths().next().is_some() => {
                         onto_remote.push((b.clone(), remote.to_owned()))
                     }
                     Ok(None) => {}
@@ -11853,7 +12071,7 @@ fn push_recipients(
         }
         onto_remote.push((b, local));
     }
-    if let Some((dev_tip, marker)) = pass.owner_protocol.clone() {
+    if let Some((dev_tip, marker)) = owner_protocol {
         onto_remote = onto_remote
             .into_iter()
             .filter_map(|(branch, tip)| {
@@ -14107,6 +14325,8 @@ const CHRONOLOGY_MIN_VERSION: &str = "1.25.0";
 const CLOCK_PATH_MIN_VERSION: &str = "1.25.1";
 const HISTORY_REPAIR_MIN_VERSION: &str = "1.25.2";
 const COMPACT_MIN_VERSION: &str = "1.25.3";
+/// Reads the baseline that an independent restart carries (T-000348).
+const RESTART_MIN_VERSION: &str = "1.26.9";
 
 fn clock_migration_allowed(
     git: &GitBinary,
@@ -15655,6 +15875,82 @@ mod tests {
             .status
             .success());
         assert_eq!(g(&wt, &["rev-parse", "HEAD"]), private);
+    }
+
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
+    #[test]
+    fn an_unpublished_delivery_that_conflicts_restarts_from_the_published_branch() {
+        let fx = two_installs();
+        let root = &fx.main_dir;
+        let branch = "Helper/dev";
+        let path = "docs/server-api/api.md";
+        let spec = vec!["docs/server-api".to_owned()];
+        let git = gb();
+        g(root, &["branch", branch]);
+        write(root, path, "owner copy\n");
+        let deliver = || {
+            assert!(matches!(
+                plumb_into_branch(&git, root, branch, &spec, "owner", &[], &None, &mut vec![])
+                    .unwrap(),
+                BranchCommit::Committed { .. }
+            ));
+            g(root, &["rev-parse", branch])
+        };
+        let parked = deliver();
+        write(&fx.helper_dir, path, "published copy\n");
+        g(&fx.helper_dir, &["add", path]);
+        g(&fx.helper_dir, &["commit", "-qm", "newer API"]);
+        g(
+            &fx.helper_dir,
+            &["push", "-q", "origin", "HEAD:refs/heads/Helper/dev"],
+        );
+        g(root, &["fetch", "-q", "origin"]);
+        let remote = fx.remote_rev(branch).unwrap();
+        let repo = fx.main_db.get_repository(fx.main_repo).unwrap();
+        let settle = || {
+            let mut pass = new_pass(&repo, root, "Owner");
+            pass.driver_ready = true;
+            pass.fetched = true;
+            settle_recipient(&git, &mut pass, branch, Some(&remote), &spec).unwrap();
+            (pass.blocked.is_empty(), g(root, &["rev-parse", branch]))
+        };
+
+        // Somebody has the branch open: the conflict is theirs to resolve.
+        let wt = fx._tmp.path().join("open");
+        let w = wt.to_str().unwrap();
+        g(root, &["worktree", "add", "-q", w, branch]);
+        assert_eq!(settle(), (false, parked.clone()));
+        g(root, &["worktree", "remove", w]);
+
+        // A rule proposal lives nowhere but in its commit.
+        let rules = vec![rp::RULE_PROPOSALS_REL_DIR.to_owned()];
+        let proposal = format!("{}/debugging.helper.json", rp::RULE_PROPOSALS_REL_DIR);
+        write(root, &proposal, "{}\n");
+        let message = commit_message("Owner");
+        let with_rule = git_sync::commit_files_onto_rev(
+            &git,
+            root,
+            &parked,
+            &[FileChange {
+                rel_path: proposal.clone().into(),
+                content: Some(FileContent::Bytes(b"{}\n".to_vec())),
+            }],
+            &format!("{}\n\n{}", message.0, message.1),
+            SDH_COMMIT_NAME,
+            SDH_COMMIT_EMAIL,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            !git_bytes(&git, root, &["ls-tree", "-r", &with_rule], &rules)
+                .unwrap()
+                .is_empty()
+        );
+        g(root, &["update-ref", &local_ref(branch), &with_rule]);
+        assert_eq!(settle(), (false, with_rule));
+
+        g(root, &["update-ref", &local_ref(branch), &parked]);
+        assert_eq!(settle(), (true, remote.clone()));
     }
 
     fn org_db(login: &str) -> (AppDb, Repository) {

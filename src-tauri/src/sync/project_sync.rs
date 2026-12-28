@@ -20,6 +20,7 @@ use crate::models::{
     lookup, AdminCheck, BusyRepo, Repository, SyncIssue, SyncIssueCode as Code, SyncResult,
 };
 use crate::sync;
+use crate::sync::project_rest;
 
 /// Mutable accumulator for one `run_project_sync` pass. `copied` counts REQ /
 /// api / handlers copies into a recipient, `responses` counts `.response.md`
@@ -93,6 +94,7 @@ impl SyncCounters {
             committed: self.committed,
             admin_checks: self.admin_checks,
             busy: Vec::new(),
+            complete: false,
         }
     }
 }
@@ -1832,6 +1834,15 @@ pub enum ProjectSyncObservation {
     OwnerFetched(i64),
 }
 
+/// The last step of a run of automatic passes: commit what they synced.
+pub fn commit_synced_files(db: &AppDb) -> SyncResult {
+    let mut c = SyncCounters::new();
+    if let Some(git) = crate::git_ops::check_git_available() {
+        autocommit_portfolio_repos(db, &git, &Default::default(), true, &mut c);
+    }
+    c.into_result()
+}
+
 pub fn run_project_sync_observed(
     db: &AppDb,
     project_id: i64,
@@ -1839,15 +1850,32 @@ pub fn run_project_sync_observed(
     automatic: bool,
     observe: &dyn Fn(ProjectSyncObservation),
 ) -> Result<SyncResult, String> {
-    project_pass(
-        db,
-        project_id,
-        dirs::home_dir(),
-        true,
-        focus_repo,
-        !automatic,
-        observe,
-    )
+    let home = dirs::home_dir();
+    if automatic && focus_repo.is_none() {
+        return automatic_pass(db, project_id, home, observe);
+    }
+    project_pass(db, project_id, home, true, focus_repo, !automatic, observe)
+}
+
+/// T-000347: a project where nothing has moved since a complete pass rests.
+pub(super) fn automatic_pass(
+    db: &AppDb,
+    project_id: i64,
+    home: Option<PathBuf>,
+    observe: &dyn Fn(ProjectSyncObservation),
+) -> Result<SyncResult, String> {
+    if project_rest::waits_for_history(db, project_id) {
+        return Ok(SyncCounters::new().into_result());
+    }
+    let key = || project_rest::project_key(db, project_id, home.as_deref());
+    let before = key();
+    if project_rest::project_rests(db, project_id, before) {
+        return Ok(SyncCounters::new().into_result());
+    }
+    let result = project_pass(db, project_id, home.clone(), true, None, false, observe);
+    let after = key().filter(|_| result.as_ref().is_ok_and(|r| r.complete));
+    project_rest::settle_project(db, project_id, before, after);
+    result
 }
 
 /// The body of `run_project_sync`, with the home directory injected.
@@ -2108,8 +2136,12 @@ fn project_pass(
         for detail in sync::topology::remote_req::run_project(db, &git, project_id) {
             c.push(sync::topology::remote_req::issue(detail));
         }
-        phase(ProjectSyncStage::OtherRepos);
-        autocommit_portfolio_repos(db, &git, &handled, &mut c);
+        // The timer walks the projects one by one and commits the portfolio
+        // once, after the last of them (T-000347).
+        if explicit {
+            phase(ProjectSyncStage::OtherRepos);
+            autocommit_portfolio_repos(db, &git, &handled, false, &mut c);
+        }
     }
     // v0.20.0: record sync event. SyncResult fields per models.rs — copied + responses + migrated
     let total_changes = (c.copied + c.responses + c.migrated) as i64;
@@ -2131,6 +2163,8 @@ fn finish_pass(db: &AppDb, project_id: i64, explicit: bool, mut c: SyncCounters)
     let mut busy = std::mem::take(&mut c.busy);
     busy.append(&mut c.exchange.busy);
     let mut result = c.into_result();
+    let deferred = |issue: &SyncIssue| issue.code == Code::SharedChronologyDeferred;
+    result.complete = busy.is_empty() && !result.errors.iter().any(deferred);
     if !explicit || busy.is_empty() {
         return result;
     }
@@ -2178,6 +2212,8 @@ fn autocommit_portfolio_repos(
     db: &AppDb,
     git: &crate::git_ops::GitBinary,
     handled: &std::collections::HashSet<i64>,
+    // T-000347: leave alone a repo where nothing has moved since the last look.
+    automatic: bool,
     c: &mut SyncCounters,
 ) {
     match db.list_autocommit_repos() {
@@ -2205,9 +2241,22 @@ fn autocommit_portfolio_repos(
                 if !crate::git_ops::is_git_repo(path) {
                     continue;
                 }
+                let key = automatic
+                    .then(|| project_rest::repo_key(db, &fresh))
+                    .flatten();
+                if project_rest::commit_rests(db, repo.id, key) {
+                    continue;
+                }
                 #[cfg(test)]
                 autocommit_policy_probe(repo.id, path);
-                match crate::sync::autocommit_bound_repo(db, &fresh, git, path, &branch) {
+                let outcome = crate::sync::autocommit_bound_repo(db, &fresh, git, path, &branch);
+                let idle = matches!(
+                    outcome,
+                    Ok(crate::git_ops::CommitOutcome::NothingToCommit
+                        | crate::git_ops::CommitOutcome::WrongBranch { .. })
+                );
+                project_rest::settle_commit(db, repo.id, key.filter(|_| idle));
+                match outcome {
                     Ok(crate::git_ops::CommitOutcome::Committed { .. }) => {
                         c.committed.push(repo.display_name());
                     }
@@ -2937,7 +2986,7 @@ mod tests {
             );
             let git = crate::git_ops::check_git_available().expect("git available");
             let mut autocommit = SyncCounters::new();
-            autocommit_portfolio_repos(&db, &git, &Default::default(), &mut autocommit);
+            autocommit_portfolio_repos(&db, &git, &Default::default(), false, &mut autocommit);
             tx.send((skeletons.busy, autocommit.busy)).unwrap();
         });
         let skipped = rx.recv_timeout(std::time::Duration::from_secs(30));
@@ -2945,6 +2994,148 @@ mod tests {
         job.join().unwrap();
         let only = BTreeSet::from([id]);
         assert_eq!(skipped.unwrap(), (only.clone(), only));
+    }
+
+    /// T-000347: the timer syncs project after project; what they left in the
+    /// portfolio is committed once, by the step that closes the run.
+    #[test]
+    #[ignore = "spawns git: slow on Windows, run with --include-ignored (CI does)"]
+    fn automatic_passes_leave_the_commit_to_the_end_of_the_run() {
+        let db = make_db();
+        let dir = TempDir::new().unwrap();
+        let id = autocommit_fixture(&db, dir.path(), false);
+        let project = db.get_repository(id).unwrap().project_id.unwrap();
+        let committed = || {
+            let files = ["ls-tree", "-r", "--name-only", "HEAD", "docs/server-api"];
+            autocommit_git(dir.path(), &files)
+        };
+        project_pass(&db, project, None, false, None, false, &|_| {}).unwrap();
+        assert_eq!(committed(), "");
+        let closed = commit_synced_files(&db);
+        assert!(closed.errors.is_empty(), "{:?}", closed.errors);
+        assert_eq!(closed.committed.len(), 1);
+        assert_eq!(committed(), "docs/server-api/api.md");
+    }
+
+    #[test]
+    fn an_unchanged_project_rests_until_something_it_reads_moves() {
+        let db = make_db();
+        crate::template_seeder::seed_bundled_templates(&db).unwrap();
+        let dir = TempDir::new().unwrap();
+        let id = autocommit_fixture(&db, dir.path(), false);
+        let project = db.get_repository(id).unwrap().project_id.unwrap();
+        let far = db.create_project("Far", None, "standard").unwrap().id;
+        let add = |name: &str| {
+            let dir = TempDir::new().unwrap();
+            let id = first_repo(&db, dir.path(), name, far, "tool");
+            (id, dir)
+        };
+        let (peer, peer_dir) = add("peer");
+        let (_, stranger_dir) = add("stranger");
+        db.add_peer_link(id, peer).unwrap();
+        let ran = || {
+            let ran = std::cell::Cell::new(false);
+            let result = automatic_pass(&db, project, None, &|_| ran.set(true)).unwrap();
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            ran.get()
+        };
+        // The first pass writes the skeletons, so another one checks its result.
+        let settled = || (0..3).any(|_| !ran());
+        assert!(ran());
+        assert!(settled());
+
+        let note = dir.path().join("docs/note.md");
+        let changes: [(&str, &dyn Fn()); 6] = [
+            ("a document", &|| fs::write(&note, "one\n").unwrap()),
+            ("the same document", &|| {
+                fs::write(&note, "three\n").unwrap()
+            }),
+            ("a commit", &|| {
+                autocommit_git(dir.path(), &["add", "docs/note.md"]);
+                let user = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
+                let commit = ["commit", "-qm", "note"];
+                autocommit_git(dir.path(), &[&user[..], &commit[..]].concat());
+            }),
+            ("a neighbour's file", &|| {
+                fs::create_dir_all(peer_dir.path().join("docs")).unwrap();
+                fs::write(peer_dir.path().join("docs/api.md"), "# api\n").unwrap();
+            }),
+            ("the name of the project", &|| {
+                let conn = db.conn.lock().unwrap();
+                conn.execute("UPDATE projects SET name = 'Q' WHERE id = ?1", [project])
+                    .unwrap();
+            }),
+            ("a rule", &|| {
+                let conn = db.conn.lock().unwrap();
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES ('rule_fork_canon', '{}')",
+                    [],
+                )
+                .unwrap();
+            }),
+        ];
+        for (what, change) in changes {
+            change();
+            assert!(ran(), "{what} has to be noticed");
+            assert!(settled(), "{what}");
+        }
+        fs::write(stranger_dir.path().join("README.md"), "not linked\n").unwrap();
+        assert!(!ran(), "an unrelated repository");
+
+        // A pass that skipped a busy repository is not the last word.
+        fs::write(&note, "four\n").unwrap();
+        let guard = sync::shared::specs_policy_guard(id);
+        let hold = guard.lock().unwrap();
+        let skipped = automatic_pass(&db, project, None, &|_| {}).unwrap();
+        assert!(!skipped.complete);
+        drop(hold);
+        assert!(ran());
+        assert!(settled());
+    }
+
+    #[test]
+    fn a_running_claude_code_does_not_keep_projects_awake() {
+        let db = make_db();
+        let project = db.create_project("P", None, "standard").unwrap().id;
+        let home = TempDir::new().unwrap();
+        let claude = home.path().join(".claude");
+        let skill = claude.join("skills/sdh-debugging");
+        fs::create_dir_all(&skill).unwrap();
+        let key = || project_rest::project_key(&db, project, Some(home.path())).unwrap();
+        let quiet = key();
+        fs::write(claude.join("status-cache.json"), "{}").unwrap();
+        assert_eq!(key(), quiet, "somebody else's file");
+        fs::write(claude.join("CLAUDE.md"), "# Rules\n").unwrap();
+        let rules = key();
+        assert_ne!(rules, quiet, "the global rules");
+        fs::write(skill.join("SKILL.md"), "# Debugging\n").unwrap();
+        assert_ne!(key(), rules, "a rule");
+    }
+
+    #[test]
+    fn a_repository_with_nothing_to_commit_is_left_alone() {
+        let db = make_db();
+        let dir = TempDir::new().unwrap();
+        let id = autocommit_fixture(&db, dir.path(), false);
+        let looked = || {
+            let key = project_rest::repo_key(&db, &db.get_repository(id).unwrap());
+            assert!(key.is_some());
+            !project_rest::commit_rests(&db, id, key)
+        };
+        assert_eq!(commit_synced_files(&db).committed.len(), 1);
+        assert!(looked(), "a commit is followed by another look");
+        // On Linux Git compares times in whole seconds, and rewrites the index
+        // for as long as a file in it is from the same second.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let settled = (0..2).any(|_| {
+            assert!(commit_synced_files(&db).committed.is_empty());
+            !looked()
+        });
+        assert!(settled);
+        let api = dir.path().join("docs/server-api/api.md");
+        fs::write(api, "# api, second edition\n").unwrap();
+        assert!(looked());
+        assert_eq!(commit_synced_files(&db).committed.len(), 1);
     }
 
     /// T-000243 review (thirteenth pass): the portfolio autocommit loop
@@ -2959,7 +3150,7 @@ mod tests {
         autocommit_fixture(&db, dir.path(), true);
         let git = crate::git_ops::check_git_available().expect("git available");
         let mut c = SyncCounters::new();
-        autocommit_portfolio_repos(&db, &git, &std::collections::HashSet::new(), &mut c);
+        autocommit_portfolio_repos(&db, &git, &std::collections::HashSet::new(), false, &mut c);
         assert!(c.committed.is_empty(), "{:?}", c.committed);
         assert_eq!(
             autocommit_git(dir.path(), &["ls-files", "--", "docs/server-api/api.md"]),
@@ -2985,7 +3176,13 @@ mod tests {
         let c = std::thread::scope(|s| {
             let worker = s.spawn(|| {
                 let mut c = SyncCounters::new();
-                autocommit_portfolio_repos(&db, &git, &std::collections::HashSet::new(), &mut c);
+                autocommit_portfolio_repos(
+                    &db,
+                    &git,
+                    &std::collections::HashSet::new(),
+                    false,
+                    &mut c,
+                );
                 c
             });
             // Record first, release and join, THEN assert — a panic inside

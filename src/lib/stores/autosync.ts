@@ -7,6 +7,7 @@ import { get } from 'svelte/store';
 import { autoSyncEnabled, autoSyncIntervalMin, autoSyncLastAt, saveAutoSyncLastAt } from './settings';
 import { projects } from './projects';
 import { syncProjectCore } from '$lib/sync-core';
+import { finishAutomaticSync } from '$lib/api/tauri-commands';
 import { toastRulesFindings } from '$lib/utils/rules-report';
 import { refreshAfterSync } from './shared';
 
@@ -31,8 +32,7 @@ async function tick(): Promise<void> {
   if (running) return;
   if (!get(autoSyncEnabled)) return;
   const intervalMs = get(autoSyncIntervalMin) * 60_000;
-  const now = Date.now();
-  if (now - lastRunMs < intervalMs) return;
+  if (Date.now() - lastRunMs < intervalMs) return;
   const enabled = get(projects).filter((p) => p.auto_sync_enabled);
   if (enabled.length === 0) return;
   running = true;
@@ -48,7 +48,15 @@ async function tick(): Promise<void> {
         console.warn('Automatic sync:', err);
       }
     }
-    lastRunMs = now;
+    try {
+      const { errors } = await finishAutomaticSync();
+      if (errors.length) console.debug('Automatic sync diagnostics:', errors);
+    } catch (err) {
+      console.warn('Automatic sync:', err);
+    }
+    // From the end of the run: on a large portfolio it outlasts the interval,
+    // and counting from the start left no pause at all (T-000347).
+    lastRunMs = Date.now();
     await saveAutoSyncLastAt(new Date().toISOString());
     // F-000044: statuses of shared repos are settled by the sync, and it may
     // have linked a contributor's repo to a project.

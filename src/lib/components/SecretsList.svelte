@@ -32,7 +32,9 @@
 
   // B-000009: cache the repo's public key once and reuse for per-row autosaves.
   // Without caching, each onblur would re-fetch the key (1 extra API roundtrip).
-  let repoPublicKey = $state<{ key: string; key_id: string } | null>(null);
+  // T-000340: bound to its repo, or a value typed after a quick switch would be
+  // encrypted for the previous one.
+  let repoPublicKey: { repo: string; key: string; key_id: string } | null = null;
 
   // Confirm dialogs
   let showDeleteConfirm = $state(false);
@@ -41,6 +43,11 @@
 
   // Load existing secrets when the repo/pat is available.
   $effect(() => {
+    // Nothing of the previous repo may be ticked, typed or deleted in this one.
+    existingSecrets = [];
+    selectedSecrets = new Set();
+    secretValues = {};
+    showDeleteConfirm = false;
     if (repoFullName && $pat) {
       loadSecrets();
     }
@@ -48,23 +55,27 @@
 
   async function loadSecrets(): Promise<RepoSecret[]> {
     if (!repoFullName || !$pat) return [];
+    const target = repoFullName;
     loading = true;
     try {
-      const { owner, repo } = splitRepoFullName(repoFullName);
-      existingSecrets = await listRepoSecrets($pat, owner, repo);
+      const { owner, repo } = splitRepoFullName(target);
+      const fresh = await listRepoSecrets($pat, owner, repo);
+      if (target !== repoFullName) return fresh;
+      existingSecrets = fresh;
       selectedSecrets = new Set();
       secretValues = {};
       // Invalidate cached key on reload (repo could have changed).
       repoPublicKey = null;
-      return existingSecrets;
+      return fresh;
     } catch (err: any) {
+      if (target !== repoFullName) return [];
       if (err?.status === 403 || err?.status === 401) {
         addToast($tStore('secrets.permissionError' as any), 'error');
       }
       existingSecrets = [];
       return [];
     } finally {
-      loading = false;
+      if (target === repoFullName) loading = false;
     }
   }
 
@@ -83,24 +94,29 @@
     const value = (secretValues[name] ?? '').trim();
     if (!value) return;
     if (savingSecret === name) return;
+    const target = repoFullName;
+    const token = $pat;
     savingSecret = name;
     try {
-      const { owner, repo } = splitRepoFullName(repoFullName);
-      if (!repoPublicKey) {
-        repoPublicKey = await getRepoPublicKey($pat, owner, repo);
-      }
-      const encrypted = await encryptSecret(repoPublicKey.key, value);
-      await createOrUpdateRepoSecret($pat, owner, repo, name, encrypted, repoPublicKey.key_id);
-      const repoIdForEvent = $allRepos.find((r) => r.github_name === repoFullName)?.id;
+      const { owner, repo } = splitRepoFullName(target);
+      const key = repoPublicKey?.repo === target
+        ? repoPublicKey
+        : { repo: target, ...(await getRepoPublicKey(token, owner, repo)) };
+      repoPublicKey = key;
+      const encrypted = await encryptSecret(key.key, value);
+      await createOrUpdateRepoSecret(token, owner, repo, name, encrypted, key.key_id);
+      const repoIdForEvent = $allRepos.find((r) => r.github_name === target)?.id;
       if (repoIdForEvent !== undefined) {
         await recordSecretEvent(repoIdForEvent, 'set', name).catch((e) => console.warn('record_secret_event failed:', e));
       }
       // Optimistic update — bump updated_at locally, no full reload.
-      const nowIso = new Date().toISOString();
-      existingSecrets = existingSecrets.map((s) =>
-        s.name === name ? { ...s, updated_at: nowIso } : s,
-      );
-      secretValues[name] = '';
+      if (target === repoFullName) {
+        const nowIso = new Date().toISOString();
+        existingSecrets = existingSecrets.map((s) =>
+          s.name === name ? { ...s, updated_at: nowIso } : s,
+        );
+        secretValues[name] = '';
+      }
       addToast($tStore('secrets.savedOne' as any).replace('{0}', name), 'success');
     } catch (err: any) {
       if (err?.status === 403 || err?.status === 401) {
@@ -130,12 +146,14 @@
 
   async function handleDeleteSelected() {
     if (!repoFullName || !$pat) return;
+    const target = repoFullName;
+    const token = $pat;
     showDeleteConfirm = false;
     deleting = true;
     const names = [...selectedSecrets];
     const succeeded: string[] = [];
     let failures = 0;
-    const repoIdForCleanup = $allRepos.find(r => r.github_name === repoFullName)?.id;
+    const repoIdForCleanup = $allRepos.find(r => r.github_name === target)?.id;
     let envIdsForCleanup: number[] = [];
     if (repoIdForCleanup !== undefined) {
       try {
@@ -143,10 +161,10 @@
         envIdsForCleanup = envs.map(e => e.id);
       } catch {}
     }
-    const { owner, repo } = splitRepoFullName(repoFullName);
+    const { owner, repo } = splitRepoFullName(target);
     for (const name of names) {
       try {
-        await deleteRepoSecret($pat, owner, repo, name);
+        await deleteRepoSecret(token, owner, repo, name);
         succeeded.push(name);
         // v0.18.0: also remove from all deploy_secrets rows (DB-level cleanup)
         for (const envId of envIdsForCleanup) {
@@ -166,12 +184,14 @@
     // them out of any refetch result so the UI stays consistent without
     // depending on GH propagation.
     const deletedSet = new Set(succeeded);
-    existingSecrets = existingSecrets.filter((s) => !deletedSet.has(s.name));
-    selectedSecrets = new Set();
-    secretValues = {};
+    if (target === repoFullName) {
+      existingSecrets = existingSecrets.filter((s) => !deletedSet.has(s.name));
+      selectedSecrets = new Set();
+      secretValues = {};
+    }
     try {
-      const fresh = await listRepoSecrets($pat, owner, repo);
-      existingSecrets = fresh.filter((s) => !deletedSet.has(s.name));
+      const fresh = await listRepoSecrets(token, owner, repo);
+      if (target === repoFullName) existingSecrets = fresh.filter((s) => !deletedSet.has(s.name));
     } catch {
       // Optimistic local state already applied; reconcile happens on next refresh.
     }

@@ -116,6 +116,15 @@ pub fn remove_file_if_exists(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Write a rendered file only when its text differs: a new modification time
+/// alone makes Git and the background checks look at it again (T-000347).
+pub(crate) fn write_if_changed(path: &Path, text: &str) -> Result<(), String> {
+    if fs::read(path).is_ok_and(|old| old == text.as_bytes()) {
+        return Ok(());
+    }
+    fs::write(path, text).map_err(|e| e.to_string())
+}
+
 /// Copy file, overwriting only if content changed
 pub fn copy_file_if_changed(source: &Path, target: &Path) -> Result<bool, String> {
     if !source.exists() {

@@ -2,7 +2,38 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Changelog.ru.md](Changelog.ru.md).
 
-## [Unreleased]
+## [1.26.9] — 2026-12-28
+
+Update every installation of a shared project. Chronology that has to start over waits until the owner and all contributors run 1.26.9.
+
+### Changed
+- With many shared repositories, long histories are no longer read again on every sync. A finished check now releases its memory (T-000352).
+- Background checks of shared repositories no longer run Git when nothing has changed. SDH asks GitHub about all repositories in one request, runs at most three checks at a time and gives way to a manual sync. The first check of a long history starts far fewer Git processes (T-000347).
+- Auto-sync waits the configured interval after a run ends. On a large portfolio a run took longer than the interval, so the next one started at once and Git never rested. Files synced by the run are committed together at its end (T-000347).
+- Auto-sync skips projects where nothing has changed since the last complete run: no files, commits, pushes, links or rules. A full check still happens every four hours, and a manual sync always runs in full. `CLAUDE.md` and `docs/project.md` are no longer rewritten when their text is the same (T-000347).
+- After a start, auto-sync waits for the first reading of long histories instead of going over the same projects several times (T-000347).
+- Before a database upgrade SDH saves a copy next to it and applies each step completely or not at all. If the upgrade fails, a window explains what happened instead of the app closing silently (T-000338).
+- Screens read the database without blocking the window (T-000341).
+
+### Fixed
+- Edit chronology no longer stops for good on old history. It starts from the published files: where the branches disagree and history gives no answer, the owner's version is kept, and tasks and bugs only a contributor has are preserved. Unchanged refusals are not recalculated every time, and the Participants tab shows the reason and progress (T-000348).
+- On a large portfolio the first check of a long history no longer starts over again and again because other repositories pushed its progress out of memory. SDH also uses less memory (T-000348).
+- A working folder accepts published chronology even if the mirror has already put the same files there uncommitted. Files that differ are still left alone (T-000348).
+- A local branch that drifted away from GitHub because of old SDH commits returns to the published one when those commits add nothing to it. The previous tip stays under `refs/sdh/replaced/` (T-000348).
+- Leftover chronology of read receipts no longer blocks the move to the compact format (T-000348).
+- Old edit-clock files left in a working folder after the move to the compact format are removed when Git already has them. They held fresh copies of API documents and made every sync slower (T-000347).
+- A local `dev` that is far behind no longer overwrites newer chronology. While the owner worked on another branch, a sync could return a contributor's branch to an older format (T-000348).
+- Rules and the codex are delivered again in projects where the chronology started over: the first change of such a file used to be held for good (T-000348).
+- A linked Git worktree whose folder was deleted no longer stops the chronology of its repository (T-000348).
+- An ordinary `git pull` or a release merged with `--no-ff` no longer stops the edit chronology of a shared repository (T-000349).
+- One document that an older SDH published without its journal no longer stops the chronology of the whole repository while every branch holds the same version (T-000348).
+- While a long history is still being read, the Participants tab shows the progress instead of asking for a sync that would not help (T-000348).
+- An old unsent SDH copy of a participant's branch no longer blocks delivery with a merge conflict nobody can resolve (T-000348).
+- The Sync screen no longer stays on "Syncing..." while repositories are being checked (T-000347).
+- Turning off an environment override or excluding a secret takes effect only after GitHub has removed the environment secret. Previously SDH showed it as off while deploys kept using the old value (T-000337).
+- Switching repositories quickly on the Secrets tab no longer shows or sends secrets to the wrong repository (T-000340).
+- An automatic commit stops after two minutes if a Git hook or signing prompt never returns. Previously sync could hang until a restart (T-000339).
+- A Windows build started from a path with a lower-case drive letter no longer opens a blank window. The interface build checks its own result and fails instead of packing a broken one (T-000347).
 
 ## [1.26.8] — 2026-12-26
 

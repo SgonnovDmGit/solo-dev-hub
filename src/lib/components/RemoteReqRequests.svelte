@@ -4,28 +4,29 @@
   import { confirmRemoteReq, listRemoteReq, publishPublicRemoteReq,
     type RemoteReqRoute, type RemoteReqRequest } from '$lib/api/tauri-commands/remote-req';
   import { runProjectSync } from '$lib/sync-run';
+  import { singleLoad, type SingleLoad } from '$lib/utils/single-load';
   import { sharedErrorText } from '$lib/utils/sync-issues';
 
   let { projectId }: { projectId: number } = $props();
   let routes = $state<RemoteReqRoute[]>([]);
   let busy = $state(false);
-  let sequence = 0;
+  let loader: SingleLoad | null = null;
 
-  async function load(id: number) {
-    const attempt = ++sequence;
+  const loaderFor = (id: number) => singleLoad(async () => {
     try {
       const data = await listRemoteReq(id);
-      if (projectId === id && attempt === sequence) routes = data;
+      if (projectId === id) routes = data;
     } catch (e) {
-      if (projectId === id && attempt === sequence) addToast(String(e), 'error');
+      if (projectId === id) addToast(String(e), 'error');
     }
-  }
+  });
 
   $effect(() => {
     const id = projectId;
     routes = [];
-    void load(id);
-    const timer = setInterval(() => void load(id), 5000);
+    const current = loader = loaderFor(id);
+    void current.load();
+    const timer = setInterval(() => void current.poll(), 5000);
     return () => clearInterval(timer);
   });
 
@@ -44,7 +45,7 @@
       if (publish) await publishPublicRemoteReq(id, route.id, req.filename, req.sender, revision, req.public_review);
       else await confirmRemoteReq(id, route.id, req.filename, revision);
       await runProjectSync(id);
-      await load(id);
+      await loader?.load();
     } catch (e) {
       addToast(sharedErrorText(e), 'error');
     } finally {

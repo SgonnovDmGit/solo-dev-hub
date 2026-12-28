@@ -18,7 +18,7 @@ pub fn set_deploy_target(
 
 // T-000103 Task 1: repo-wide deploy config (placeholder values shared across
 // envs — e.g. GO_VERSION baked into the single Dockerfile).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_repo_deploy_config(
     db: State<AppDb>,
     repo_id: i64,
@@ -38,7 +38,7 @@ pub fn set_repo_deploy_config(
 }
 
 // ── Secret bundles (v1.3.0) ───────────────────────────────────────────────────
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_secret_bundles(db: State<AppDb>) -> Result<Vec<SecretBundle>, String> {
     db.list_secret_bundles().map_err(|e| e.to_string())
 }
@@ -85,7 +85,7 @@ pub fn delete_bundle_item(db: State<AppDb>, item_id: i64) -> Result<(), String> 
     db.delete_bundle_item(item_id).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_bundle_decrypted(
     db: State<AppDb>,
     bundle_id: i64,
@@ -264,7 +264,7 @@ pub fn render_deploy_files_for_env(
     render_files_for_deploy_env(&db, deploy_env_id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_deploy_environments(
     db: State<AppDb>,
     repo_id: i64,
@@ -273,7 +273,7 @@ pub fn list_deploy_environments(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_deploy_report(db: State<AppDb>) -> Result<Vec<DeployReportRow>, String> {
     db.list_deploy_report().map_err(|e| e.to_string())
 }
@@ -291,7 +291,7 @@ pub fn export_deploy_report_csv(
     std::fs::write(&file_path, csv).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_deploy_environment(
     db: State<AppDb>,
     id: i64,
@@ -344,7 +344,7 @@ pub fn reorder_deploy_environments(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_deploy_secrets(
     db: State<AppDb>,
     deploy_env_id: i64,
@@ -438,7 +438,7 @@ pub fn delete_deploy_secret_value(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_deploy_secret_values(
     db: State<AppDb>,
     deploy_env_id: i64,
@@ -486,7 +486,7 @@ fn parse_meta_secret_hints(db: &AppDb, target: &str) -> Result<Vec<MetaSecretHin
 /// Returns `Ok(None)` if the repo has no `local_path`, the file doesn't exist,
 /// or the contents aren't valid UTF-8. Returns `Err` only for DB errors.
 /// Used by DeployScreen's `auto_detect` to pre-fill placeholders (e.g. GO_VERSION from go.mod).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn read_repo_file(
     db: State<AppDb>,
     repo_id: i64,

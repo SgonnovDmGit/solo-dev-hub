@@ -18,12 +18,12 @@ pub fn create_project(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_projects(db: State<AppDb>) -> Result<Vec<Project>, String> {
     db.list_projects().map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_shared_topology(
     db: State<AppDb>,
     project_id: Option<i64>,
@@ -33,7 +33,7 @@ pub fn list_shared_topology(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_topology_evidence_requests(
     db: State<AppDb>,
 ) -> Vec<crate::sync::topology::EvidenceRequest> {
@@ -46,13 +46,18 @@ pub fn submit_topology_evidence(
     request_id: uuid::Uuid,
     evidence: crate::sync::topology::Evidence,
 ) {
+    let repo = db.topology_privacy.repo_of(request_id);
     if crate::sync::topology::accept_evidence(&db, request_id, evidence) {
-        // Chronology dispatch is independent of ordinary autosync.
-        crate::startup::wake_chronology();
+        // Chronology dispatch is independent of ordinary autosync. Evidence for
+        // a remote requirement belongs to no owner pass: those never read it.
+        match repo {
+            Some(id) => crate::startup::wake_repo_chronology(id),
+            None => crate::startup::look_now(),
+        }
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn topology_publication_status(
     db: State<AppDb>,
     repo_id: Option<i64>,
@@ -109,13 +114,13 @@ pub fn disconnect_microservice(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_project_microservices(db: State<AppDb>, project_id: i64) -> Result<Vec<i64>, String> {
     db.list_project_microservices(project_id)
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_microservice_projects(db: State<AppDb>) -> Result<Vec<Project>, String> {
     db.list_microservice_projects().map_err(|e| e.to_string())
 }
@@ -131,18 +136,18 @@ pub fn connect_codex(
     db.connect_codex(project_id, codex_project_id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_connected_codices(db: State<AppDb>, project_id: i64) -> Result<Vec<i64>, String> {
     db.list_connected_codices(project_id)
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_codex_projects(db: State<AppDb>) -> Result<Vec<Project>, String> {
     db.list_codex_projects().map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_parents_of_microservice(
     db: State<AppDb>,
     ms_project_id: i64,

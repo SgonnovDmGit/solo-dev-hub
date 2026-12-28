@@ -1,12 +1,12 @@
 {
   "name": "solo-dev-hub",
-  "version": "1.26.8",
+  "version": "1.26.9",
   "description": "",
   "type": "module",
   "scripts": {
     "predev": "node scripts/free-port.mjs 1420",
     "dev": "vite dev",
-    "build": "vite build",
+    "build": "node scripts/build-ui.mjs",
     "preview": "vite preview",
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
     "check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",

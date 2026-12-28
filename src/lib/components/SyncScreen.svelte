@@ -8,6 +8,7 @@
   import { tStore } from '$lib/i18n';
   import { listProjectRequirements, confirmRequirement, listCodexEdges, listPeerChannels } from '$lib/api/tauri-commands';
   import { runProjectSync } from '$lib/sync-run';
+  import { singleLoad, type SingleLoad } from '$lib/utils/single-load';
   import RemoteReqRequests from './RemoteReqRequests.svelte';
   import type { RequirementInfo, CodexEdgeInfo, PeerChannelInfo } from '$lib/types';
 
@@ -25,26 +26,28 @@
     $projects.find((p) => p.id === projectId)?.name ?? ''
   );
 
-  let request = 0;
   let scope = 0;
-  async function loadRequirements() {
-    const id = projectId;
-    const ticket = ++request;
-    if (!id) return;
-    const current = () => ticket === request && id === projectId;
-    try {
-      // T-000173/193: load REQ pairs + codex broadcast edges + peer channels.
-      const result = await Promise.all([
-        listProjectRequirements(id),
-        listCodexEdges(id),
-        listPeerChannels(id),
-      ]);
-      if (current()) [requirements, codexEdges, peerChannels] = result;
-    } catch (e) {
-      if (current()) addToast(String(e), 'error');
-    } finally {
-      if (current()) loading = false;
-    }
+  // T-000347: a slow load always delivers its answer; background events during
+  // it are merged into one repeat.
+  let loader: SingleLoad | null = null;
+  const loadRequirements = () => loader?.load();
+
+  function loaderFor(id: number): SingleLoad {
+    return singleLoad(async () => {
+      try {
+        // T-000173/193: load REQ pairs + codex broadcast edges + peer channels.
+        const result = await Promise.all([
+          listProjectRequirements(id),
+          listCodexEdges(id),
+          listPeerChannels(id),
+        ]);
+        if (id === projectId) [requirements, codexEdges, peerChannels] = result;
+      } catch (e) {
+        if (id === projectId) addToast(String(e), 'error');
+      } finally {
+        if (id === projectId) loading = false;
+      }
+    });
   }
 
   $effect(() => {
@@ -53,13 +56,15 @@
     codexEdges = [];
     peerChannels = [];
     loading = !!projectId;
-    return () => { request++; scope++; };
+    loader = projectId ? loaderFor(projectId) : null;
+    return () => { loader = null; scope++; };
   });
 
   // refreshAfterSync publishes a new map for manual and automatic actions.
   // Background continuations also notify when the changed endpoint is a neighbour.
   $effect(() => {
     void $sharedStates;
+    void projectId;
     void loadRequirements();
   });
   onMount(() => {
@@ -218,7 +223,7 @@
 
   {#if projectId}<RemoteReqRequests {projectId} />{/if}
   {#if loading}
-    <div class="loading">{$tStore('sync.syncing')}</div>
+    <div class="loading">{$tStore('sync.loadingStatuses')}</div>
   {:else if requirements.length === 0 && codexEdges.length === 0 && peerChannels.length === 0}
     <div class="empty">
       <div class="empty-title">{$tStore('sync.noRequirements')}</div>
