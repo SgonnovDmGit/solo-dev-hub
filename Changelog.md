@@ -11,6 +11,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 - A new link between peer repositories appears in the project at once. The list used to wait for a check of all published branches, and background events kept discarding the result (T-000350).
 - Edit chronology of a shared repository starts over even if old journals of files deleted long ago are left in it. SDH used to refuse its own update because of them, whatever version the participants ran (T-000355).
 - New editions of the owner's rules reach `dev` again. A participant's SDH published the journals of these rules without the rules themselves, and the owner's delivery was then refused on every sync. The owner's local branch also returns to the published one when only a decision on an outdated rule proposal is left in it (T-000354).
+- A working folder no longer stays behind GitHub for good because of edit-clock files that were never committed. When the documents have no local edits, the published clocks replace the local ones; a copy stays inside `.git` (T-000353).
 
 ## [1.26.9] — 2026-12-28
 
