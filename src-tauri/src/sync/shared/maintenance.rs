@@ -1221,6 +1221,8 @@ fn run(
 ///
 /// A rule decision the publisher gave up on (`given_up` returns its bytes) adds
 /// nothing either: it used to keep such a branch ahead forever (T-000354).
+/// Neither does a journal that records the same edit under another marker
+/// (T-000356).
 fn join_spent_history(
     git: &GitBinary,
     root: &Path,
@@ -1282,6 +1284,9 @@ fn join_spent_history(
         let [status, path] = change else {
             return Err("invalid Git diff entry".into());
         };
+        if status == "M" && same_edit(git, root, published, &join, path)? {
+            continue;
+        }
         let Some(receipt) = given_up(path).filter(|_| status == "A") else {
             return Ok(None);
         };
@@ -1307,6 +1312,34 @@ fn join_spent_history(
         git_sync::update_ref_cas(git, root, &kept, head, None)?;
     }
     Ok(Some(join))
+}
+
+/// Two journals of one edit: the same values at the same time, only the random
+/// marker of the installation that wrote them differs.
+fn same_edit(
+    git: &GitBinary,
+    root: &Path,
+    left: &str,
+    right: &str,
+    path: &str,
+) -> Result<bool, String> {
+    if !edit_clocks::is_compact_address(path) {
+        return Ok(false);
+    }
+    let unmarked = |rev: &str| -> Result<_, String> {
+        let Some(text) = git_sync::show_file(git, root, rev, path)? else {
+            return Ok(None);
+        };
+        let Ok(mut ledger) = edit_clocks::ClockLedger::parse_at(&text, path) else {
+            return Ok(None);
+        };
+        for entry in ledger.entries.values_mut() {
+            entry.src.clear();
+        }
+        Ok(Some((ledger.file, ledger.entries)))
+    };
+    let left = unmarked(left)?;
+    Ok(left.is_some() && left == unmarked(right)?)
 }
 
 /// A decision on a rule text that has been replaced since: never published, and
@@ -1385,6 +1418,53 @@ mod scheduling_tests {
         let kept = format!("refs/sdh/replaced/dev/{head}");
         assert_eq!(g(root, &["rev-parse", &kept]), head);
         assert_eq!(g(root, &["rev-parse", "HEAD"]), head, "nothing moved yet");
+    }
+
+    #[test]
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+    fn a_journal_of_the_same_edit_adds_nothing() {
+        use crate::sync::shared::test_support::{configure, write};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        g(root, &["init", "-qb", "dev"]);
+        configure(root);
+        const RULE: &str = "docs/sdh_skills/rule.md";
+        let journal = edit_clocks::compact_ledger_path(RULE).unwrap();
+        let author = format!("--author={SDH_COMMIT_NAME} <{SDH_COMMIT_EMAIL}>");
+        let commit = |t: i64, src: &str| {
+            let mut ledger = edit_clocks::ClockLedger::new(RULE);
+            ledger.format = edit_clocks::COMPACT_FORMAT_VERSION;
+            ledger.stamp(
+                edit_clocks::FILE_KEY,
+                edit_clocks::ClockEntry {
+                    h: crate::sync::rule_proposals::sha256_hex(b"text\n"),
+                    t,
+                    src: src.into(),
+                    del: false,
+                },
+            );
+            write(root, RULE, "text\n");
+            write(root, &journal, &ledger.serialize().unwrap());
+            g(root, &["add", "."]);
+            g(root, &["commit", "-qm", "commit", &author]);
+            g(root, &["rev-parse", "HEAD"])
+        };
+        let base = commit(200, "w2:2222222222222222");
+        write(root, "code.txt", "new\n");
+        g(root, &["add", "."]);
+        g(root, &["commit", "-qm", "work"]);
+        let published = g(root, &["rev-parse", "HEAD"]);
+        let spent = |t: i64| {
+            g(root, &["reset", "-q", "--hard", &base]);
+            let head = commit(t, "w2:eeeeeeeeeeeeeeee");
+            join_spent_history(&gb(), root, "dev", &head, &published, "owner", &|_| None).unwrap()
+        };
+        let tree = |rev: &str| g(root, &["rev-parse", &format!("{rev}^{{tree}}")]);
+        assert_eq!(tree(&spent(200).unwrap()), tree(&published));
+        assert!(
+            spent(300).is_none(),
+            "a later edit still has to be delivered"
+        );
     }
 
     #[test]

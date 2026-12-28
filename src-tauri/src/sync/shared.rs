@@ -9798,12 +9798,20 @@ fn remote_re_adds(
 ) -> Result<Vec<FileChange>, String> {
     let mut active = None;
     let mut restores = Vec::new();
+    // One listing: asking per path started a Git process for every shared file.
+    // `-t` because an existing tree or gitlink also owns a path, not only a blob.
+    let listing = git_bytes(
+        git,
+        root,
+        &["ls-tree", "-r", "-t", "-z", "--name-only", merged],
+        &[],
+    )?;
+    let present: BTreeSet<String> = split_nul(&listing).into_iter().collect();
     for (path, (mode, sha)) in ls_tree_with_modes(git, root, remote, pathspec)?
         .into_iter()
         .filter(|(p, _)| !is_excluded_file(p) && !keep_absent.contains(p))
     {
-        // An existing tree or gitlink also owns this path, not only a blob.
-        if git_sync::blob_sha_at(git, root, merged, &path)?.is_some() {
+        if present.contains(&path) {
             continue;
         }
         let clocked = if uses_whole_file_clock(&path) {
