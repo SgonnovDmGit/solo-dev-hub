@@ -2271,6 +2271,7 @@ fn prepare_compact<'a>(
             origin,
             origin.is_none().then_some(canonical),
         )?;
+        changes.extend(retired_tombstones(git, root, tip, &tips, &changes)?);
         let existing = git_sync::show_file(git, root, tip, ".gitattributes")?;
         let existing = existing
             .as_deref()
@@ -2322,6 +2323,43 @@ fn prepare_compact<'a>(
         return Err("enrolled refs moved while preparing compact chronology".into());
     }
     Ok(updates)
+}
+
+/// T-000355: an old journal that outlived its file, which no enrolled branch
+/// has any more. The files decide the new start, so there is no path left whose
+/// conversion would carry the journal away, and the candidate refused itself
+/// for it. While a branch still has the file, the journal stays and refuses.
+fn retired_tombstones(
+    git: &GitBinary,
+    root: &Path,
+    tip: &str,
+    tips: &BTreeSet<String>,
+    changes: &[FileChange],
+) -> Result<Vec<FileChange>, String> {
+    use crate::sync::edit_clocks::{is_compact_address, ClockLedger};
+    let handled: HashSet<_> = changes.iter().map(|c| c.rel_path.as_path()).collect();
+    let mut files = BTreeMap::new();
+    for (path, (_, oid)) in clock_inventory(git, root, tip)? {
+        if is_compact_address(&path) || handled.contains(Path::new(&path)) {
+            continue;
+        }
+        if let Ok(ledger) = ClockLedger::parse_at(&cat_blob(git, root, &oid)?, &path) {
+            files.insert(path, ledger.file);
+        }
+    }
+    let wanted: Vec<String> = files.values().cloned().collect();
+    let mut present = BTreeSet::new();
+    for tip in tips {
+        present.extend(ls_tree(git, root, tip, &wanted)?.into_keys());
+    }
+    Ok(files
+        .into_iter()
+        .filter(|(_, file)| !present.contains(file))
+        .map(|(journal, _)| FileChange {
+            rel_path: journal.into(),
+            content: None,
+        })
+        .collect())
 }
 
 fn verify_compact_attributes(git: &GitBinary, root: &Path, rev: &str) -> Result<(), String> {

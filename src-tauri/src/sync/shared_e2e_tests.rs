@@ -2207,6 +2207,18 @@ fn compact_chronology_restarts_from_published_files_without_an_origin() {
                 del: false,
             },
         );
+        // T-000355: the journal of a file deleted long before the restart.
+        const GONE: &str = "docs/InOutBox/inbox/peer/ANNOUNCE-001_gone.md";
+        let mut tombstone = ClockLedger::new(GONE);
+        tombstone.stamp(
+            FILE_KEY,
+            ClockEntry {
+                h: String::new(),
+                t: 41,
+                src: "w:gone".into(),
+                del: true,
+            },
+        );
         let patch = |rel: &str, content: Vec<u8>| FileChange {
             rel_path: rel.into(),
             content: Some(FileContent::Bytes(content)),
@@ -2218,6 +2230,7 @@ fn compact_chronology_restarts_from_published_files_without_an_origin() {
                     "chronology": 2, "activated_at": "2026-12-01T00:00:00Z", "baseline_commit": old,
                 })).unwrap()),
                 patch(&ledger_path(PATH), journal.serialize().unwrap().into_bytes()),
+                patch(&ledger_path(GONE), tombstone.serialize().unwrap().into_bytes()),
                 patch(".sdh/app-versions/owner.json", version.as_bytes().to_vec()),
                 patch(ss::STRUCTURE_REL_PATH, structure),
             ], "unproved old marker", "Fixture", "fixture@example.invalid",
@@ -2233,6 +2246,7 @@ fn compact_chronology_restarts_from_published_files_without_an_origin() {
             parse_protocol(fx.remote_file("dev", PROTOCOL_PATH).unwrap().as_bytes()).unwrap();
         assert_eq!(protocol.chronology, 3, "{:?}", status());
         assert_eq!(protocol.baseline_commit, orphan);
+        assert_eq!(fx.remote_file("dev", &ledger_path(GONE)), None);
         let new = compact_ledger_path(PATH).unwrap();
         let text = fx.remote_file("dev", &new).unwrap();
         let entry = ClockLedger::parse_at(text.as_bytes(), &new)

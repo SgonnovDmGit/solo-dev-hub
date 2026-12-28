@@ -9,6 +9,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 
 ### Fixed
 - A new link between peer repositories appears in the project at once. The list used to wait for a check of all published branches, and background events kept discarding the result (T-000350).
+- Edit chronology of a shared repository starts over even if old journals of files deleted long ago are left in it. SDH used to refuse its own update because of them, whatever version the participants ran (T-000355).
 
 ## [1.26.9] — 2026-12-28
 
