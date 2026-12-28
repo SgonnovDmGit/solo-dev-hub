@@ -155,12 +155,33 @@ pub fn list_shared_head_targets(db: State<AppDb>) -> Vec<String> {
     shared::quiet::targets(&db)
 }
 
-/// Its answer. Only a hint where to look: nothing is published on its strength.
-#[tauri::command]
-pub fn submit_shared_heads(answers: Vec<shared::quiet::PublishedHeads>) {
-    if shared::quiet::observe(answers) {
+/// Its answer. Branches only hint where to look: nothing is published on their
+/// strength. A repository that became public stops being published (T-000345).
+#[tauri::command(async)]
+pub fn submit_shared_heads(db: State<AppDb>, answers: Vec<shared::quiet::PublishedHeads>) -> bool {
+    let seen = shared::quiet::observe(&db, answers);
+    if seen.moved || seen.visibility {
         crate::startup::look_now();
     }
+    seen.visibility
+}
+
+/// T-000345: the owner agrees to publish SDH documents in a public repository.
+#[tauri::command(async)]
+pub fn allow_public_sharing(db: State<AppDb>, repo_id: i64) -> Result<(), String> {
+    let repo = db.get_repository(repo_id).map_err(|e| e.to_string())?;
+    let github = repo.github_name.ok_or("the repository is not on GitHub")?;
+    let login = db.github_login().ok_or("the GitHub login is unknown")?;
+    let admins = crate::sync::shared_structure::AdminVerified::load(&db);
+    if !crate::sync::shared_structure::can_enable_shared(&github, &login, &admins) {
+        return Err(crate::sync::shared_structure::refusal_not_owner_or_admin(
+            &login, &github,
+        ));
+    }
+    shared::public_hold::allow(&db, &github)?;
+    shared::quiet::forget_named(&db, &github);
+    crate::startup::look_now();
+    Ok(())
 }
 
 #[tauri::command(async)]

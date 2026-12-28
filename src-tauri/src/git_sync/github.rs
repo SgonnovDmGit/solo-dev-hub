@@ -16,6 +16,8 @@ pub(crate) struct Authority {
     conn: Arc<Mutex<Connection>>,
     account: Option<(String, String)>,
     binding: Option<(i64, String)>,
+    /// Only deletes `.sdh/`: allowed even while the repository is held.
+    removal: bool,
 }
 
 pub(crate) fn for_repo(git: &GitBinary, db: &AppDb, repo: &Repository, login: &str) -> GitBinary {
@@ -37,8 +39,45 @@ pub(crate) fn with_account(git: &GitBinary, db: &AppDb, login: &str) -> GitBinar
         conn: db.conn.clone(),
         account,
         binding: None,
+        removal: false,
     });
     git
+}
+
+/// For the one push a held repository still allows (T-000345).
+pub(crate) fn for_removal(git: &GitBinary) -> GitBinary {
+    let mut git = git.clone();
+    if let Some(authority) = &mut git.1 {
+        authority.removal = true;
+    }
+    git
+}
+
+/// T-000345: every push of a bound repository passes here. A structural push
+/// goes to a store of its own and has proved its audience already.
+pub(super) fn may_publish(git: &GitBinary) -> Result<(), NetError> {
+    use crate::sync::shared::public_hold;
+    let Some(authority) = git.1.as_ref().filter(|authority| !authority.removal) else {
+        return Ok(());
+    };
+    let Some((_, github_name)) = &authority.binding else {
+        return Ok(());
+    };
+    public_hold::await_first_answer(github_name);
+    let conn = authority
+        .conn
+        .lock()
+        .map_err(|_| invalid("cannot check the repository visibility"))?;
+    match public_hold::held_on(&conn, github_name) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(invalid(format!(
+            "{}SDH stopped publishing until the owner agrees",
+            public_hold::HELD
+        ))),
+        Err(e) => Err(invalid(format!(
+            "cannot check the repository visibility: {e}"
+        ))),
+    }
 }
 
 fn invalid(message: impl Into<String>) -> NetError {
@@ -826,6 +865,7 @@ mod tests {
                 conn: Arc::new(Mutex::new(Connection::open_in_memory().unwrap())),
                 account: Some(("owner".into(), String::new())),
                 binding: None,
+                removal: false,
             },
             root,
             None,

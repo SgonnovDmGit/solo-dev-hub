@@ -37,6 +37,18 @@ function state(over: Partial<RepoSharedState> = {}): RepoSharedState {
   };
 }
 
+describe('public repository (T-000345)', () => {
+  it('asks the owner, tells a participant, and outranks other statuses', () => {
+    const held = { public_hold: true, shared_status: 'needs_manual_merge' };
+    expect(describeSharedStatus(state({ ...held, shared_mode: true, shared_role: 'main' })))
+      .toMatchObject({ code: 'public_hold', action: 'allow_public' });
+    const helper = state({ ...held, shared_role: 'contributor' });
+    expect(describeSharedStatus(helper)).toMatchObject({ code: 'public_hold', action: null });
+    expect(sidebarBadge(helper)).toEqual({ glyph: '⚠', problem: true });
+    expect(describeSharedStatus(state({ shared_mode: true, shared_role: 'main' }))).toBeNull();
+  });
+});
+
 function structure(over: Partial<ProjectStructure> = {}): ProjectStructure {
   return {
     format: 1,

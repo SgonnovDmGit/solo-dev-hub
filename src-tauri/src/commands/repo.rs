@@ -22,13 +22,27 @@ pub fn create_local_repository(
 /// T-000216: contributor-mode state of one repo.
 #[tauri::command(async)]
 pub fn get_repo_shared_state(db: State<AppDb>, repo_id: i64) -> Result<RepoSharedState, String> {
-    db.get_shared_state(repo_id).map_err(|e| e.to_string())
+    let state = db.get_shared_state(repo_id).map_err(|e| e.to_string())?;
+    Ok(with_public_hold(&db, state))
+}
+
+fn with_public_hold(db: &AppDb, mut state: RepoSharedState) -> RepoSharedState {
+    let shared = crate::sync::shared::is_shared_state(&state);
+    state.public_hold = shared
+        && db.get_repository(state.repo_id).is_ok_and(|repo| {
+            crate::sync::shared::public_hold::held(db, repo.github_name.as_deref())
+        });
+    state
 }
 
 /// T-000216: contributor-mode state of every repo that takes part in shared mode.
 #[tauri::command(async)]
 pub fn list_repo_shared_states(db: State<AppDb>) -> Result<Vec<RepoSharedState>, String> {
-    db.list_shared_states().map_err(|e| e.to_string())
+    let states = db.list_shared_states().map_err(|e| e.to_string())?;
+    Ok(states
+        .into_iter()
+        .map(|state| with_public_hold(&db, state))
+        .collect())
 }
 
 #[tauri::command]

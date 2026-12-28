@@ -26,6 +26,7 @@ mod activation_retry;
 pub(super) mod exchange;
 mod leftovers;
 mod maintenance;
+pub(crate) mod public_hold;
 pub(crate) mod quiet;
 pub(super) use maintenance::verify_bound_origin;
 pub(super) mod req_lanes;
@@ -6177,6 +6178,15 @@ fn run_phase_a_with(
         let Ok(state) = db.get_shared_state(repo.id) else {
             continue;
         };
+        // T-000345: nothing may be published, so nothing is prepared either.
+        if is_shared_state(&state)
+            && in_scope
+            && old_git.is_none()
+            && public_hold::still_held(db, git, &repo, &root)
+        {
+            sync.handled.insert(repo.id);
+            continue;
+        }
         if state.shared_mode {
             if !in_scope {
                 continue;
@@ -7211,6 +7221,18 @@ fn retry_disabling(
     let mut branches: Vec<String> = vec![dev.clone()];
     branches.extend(imp_now.disabling_branches.iter().cloned());
     let branches = clean_recipients(branches);
+    if public_hold::held(db, repo.github_name.as_deref()) {
+        return match public_hold::publish_removal(git, root, &branches, &login) {
+            Ok(()) => {
+                let _ = clear_disabling_locked(db, repo.id, root);
+                None
+            }
+            Err(e) => {
+                pass.note(SharedStatus::PushFailed, e);
+                Some(pass)
+            }
+        };
+    }
     let sdh = sdh_tracked_paths();
     let mut to_push: Vec<String> = Vec::new();
     let mut failures: Vec<String> = Vec::new();
@@ -13783,7 +13805,11 @@ pub fn disable_shared_mode(
     // reported and left to the contributor's own clean-up.
     let mut extra: Vec<String> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
-    if !tracked.is_empty() {
+    let held = public_hold::held(db, repo.github_name.as_deref());
+    if held {
+        extra = clean_recipients(participant_branches);
+        extra.retain(|b| dev.as_deref().is_none_or(|d| !same_branch(d, b)));
+    } else if !tracked.is_empty() {
         for b in clean_recipients(participant_branches) {
             if dev.as_deref().is_some_and(|d| same_branch(d, &b)) {
                 continue;
@@ -13802,7 +13828,7 @@ pub fn disable_shared_mode(
         )
     });
 
-    let dev = dev.filter(|_| committed);
+    let dev = dev.filter(|_| committed || held);
     let mut to_push: Vec<String> = dev.iter().cloned().collect();
     to_push.extend(extra.iter().cloned());
     let Some(marker) = to_push.first().cloned() else {
@@ -13815,7 +13841,22 @@ pub fn disable_shared_mode(
         });
     };
     let refs: Vec<&str> = to_push.iter().map(String::as_str).collect();
-    let failure = match git_sync::push_branches(git, &root, REMOTE, &refs) {
+    let sent = if held {
+        // T-000345: the local branches carry commits the owner did not agree to
+        // publish; only the deletion of what GitHub already has may travel.
+        match public_hold::publish_removal(git, &root, &to_push, &login) {
+            Ok(()) => {
+                return Ok(SharedDisableResult {
+                    pushed: true,
+                    note: None,
+                })
+            }
+            Err(e) => Err(e),
+        }
+    } else {
+        git_sync::push_branches(git, &root, REMOTE, &refs).map_err(|e| e.to_string())
+    };
+    let failure = match sent {
         Ok(results)
             if results
                 .iter()
@@ -17828,6 +17869,7 @@ mod tests {
             }],
             microservices: vec![],
             topology: None,
+            public_ok: false,
             participants: vec![],
         }
     }
@@ -18294,6 +18336,7 @@ mod tests {
             shared_status_detail: None,
             share_specs: true,
             rule_proposals_mode: "auto".to_string(),
+            public_hold: false,
         };
         assert!(!is_shared_state(&st(false, None)));
         assert!(is_shared_state(&st(true, None)));
@@ -21506,6 +21549,7 @@ mod tests {
             repos: vec![],
             microservices: vec![],
             topology: None,
+            public_ok: false,
             participants: vec![
                 ss::Participant {
                     login: "helper".into(),

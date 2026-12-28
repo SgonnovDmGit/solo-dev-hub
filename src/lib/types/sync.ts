@@ -281,7 +281,10 @@ export interface ApproveJoinResult {
 /** Branch tips of one repo as GitHub reports them: branch name to commit id. */
 export interface PublishedHeads {
   repo: string;
-  heads: Record<string, string>;
+  /** null: the list was not complete. */
+  heads: Record<string, string> | null;
+  /** null: GitHub did not say. */
+  public: boolean | null;
 }
 
 export interface ChronologyStatus {

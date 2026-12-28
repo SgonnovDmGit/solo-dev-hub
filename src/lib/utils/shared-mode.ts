@@ -138,7 +138,7 @@ export function parseDevBranchChanged(detail: string | null | undefined): { pin:
   return { pin: rest.slice(0, at), next: rest.slice(at + 1) };
 }
 
-export type StatusAction = 'merge' | 'accept_branch';
+export type StatusAction = 'merge' | 'accept_branch' | 'allow_public';
 export type StatusSeverity = 'warn' | 'error' | 'info';
 
 export interface StatusLine {
@@ -156,9 +156,15 @@ export interface StatusLine {
  * is the owner's login for the pending-approval line (from the structure).
  */
 export function describeSharedStatus(
-  state: Pick<RepoSharedState, 'shared_status' | 'shared_status_detail' | 'shared_role'> | null | undefined,
+  state: Pick<RepoSharedState, 'shared_status' | 'shared_status_detail' | 'shared_role' | 'public_hold'> | null | undefined,
   ownerLogin: string | null | undefined = null,
 ): StatusLine | null {
+  if (state?.public_hold) {
+    // T-000345: outranks every other status, none of them can move meanwhile.
+    return state.shared_role === 'main'
+      ? line('public_hold', 'error', '⚠', 'shared.status.publicHoldOwner', [], 'allow_public')
+      : line('public_hold', 'error', '⚠', 'shared.status.publicHoldParticipant', [], null);
+  }
   const code = state?.shared_status ?? null;
   if (!code || code === 'fetch_failed' || code === 'push_failed') {
     return state?.shared_role === 'pending'
@@ -248,6 +254,7 @@ export interface SidebarBadge {
  */
 export function sidebarBadge(state: RepoSharedState | null | undefined): SidebarBadge | null {
   if (!isSharedRepo(state)) return null;
+  if (state!.public_hold) return { glyph: '⚠', problem: true };
   const status = state!.shared_status;
   if (status && !['pending_approval', 'fetch_failed', 'push_failed', 'remote_file_stale'].includes(status)) {
     return { glyph: '⚠', problem: true };

@@ -4174,7 +4174,14 @@ fn a_settled_shared_project_rests_until_a_teammate_pushes() {
             .map(|branch| (branch.to_owned(), fx.remote_rev(branch).unwrap()))
             .into();
         let repo = name.clone();
-        quiet::observe(vec![quiet::PublishedHeads { repo, heads }]);
+        quiet::observe(
+            &fx.main_db,
+            vec![quiet::PublishedHeads {
+                repo,
+                heads: Some(heads),
+                public: None,
+            }],
+        );
     };
     let ran = || {
         let ran = std::cell::Cell::new(false);

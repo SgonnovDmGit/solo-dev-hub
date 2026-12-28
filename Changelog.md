@@ -4,6 +4,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 
 ## [Unreleased]
 
+### Added
+- If a shared repository becomes public on GitHub, SDH stops sending tasks, bugs, requirements and other documents there until the owner agrees. The status line offers to keep sending; participants wait for the owner's decision. Switching shared mode off meanwhile sends only the removal of `.sdh/`, not local commits (T-000345).
+
 ### Fixed
 - A new link between peer repositories appears in the project at once. The list used to wait for a check of all published branches, and background events kept discarding the result (T-000350).
 

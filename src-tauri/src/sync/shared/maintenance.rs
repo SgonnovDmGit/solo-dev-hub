@@ -411,6 +411,9 @@ fn attempt_with_fetch(
     if !known && !probe_interval_elapsed(&import, now) {
         return false;
     }
+    if public_hold::still_held(db, git, &repo, root) {
+        return false;
+    }
     if !net_slot(NetKind::Fetch, id, root, min_net_interval())
         || !known && !take_probe_slot(db, id, now)
     {

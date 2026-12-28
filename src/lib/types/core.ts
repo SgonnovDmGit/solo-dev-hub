@@ -56,6 +56,8 @@ export interface RepoSharedState {
    *  owner's click). Column default is 'auto'; the string is raw because
    *  the CHECK constraint is the DB's business. */
   rule_proposals_mode: string;
+  /** T-000345: public on GitHub, the owner has not agreed: nothing is published. */
+  public_hold?: boolean;
 }
 
 export type RuleProposalHold = 'no_canon' | 'no_provable_base' | 'competing_proposals' | 'canon_diverged';

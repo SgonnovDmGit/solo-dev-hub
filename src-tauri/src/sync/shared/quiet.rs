@@ -27,7 +27,10 @@ pub(crate) struct Key {
 #[derive(Debug, serde::Deserialize)]
 pub struct PublishedHeads {
     pub repo: String,
-    pub heads: Heads,
+    /// `None` when the list was not complete.
+    pub heads: Option<Heads>,
+    /// `None` when GitHub did not say.
+    pub public: Option<bool>,
 }
 
 static PUBLISHED: LazyLock<Mutex<HashMap<String, (Heads, Instant)>>> =
@@ -39,26 +42,57 @@ static RESETS: LazyLock<Mutex<(u64, HashMap<i64, u64>)>> = LazyLock::new(Default
 
 /// The repositories whose branches are worth asking about.
 pub(crate) fn targets(db: &AppDb) -> Vec<String> {
-    db.list_all_repos()
+    let repos: Vec<String> = db
+        .list_all_repos()
         .unwrap_or_default()
         .into_iter()
         .filter(|repo| repo.local_path.is_some() && is_shared_repo(db, repo.id))
         .filter_map(|repo| repo.github_name)
-        .collect()
+        .collect();
+    public_hold::asked(&repos);
+    repos
 }
 
-/// Returns whether a known repository moved, so the caller can start a pass now.
-pub(crate) fn observe(answers: Vec<PublishedHeads>) -> bool {
-    let mut published = PUBLISHED.lock().unwrap();
-    let mut moved = false;
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Seen {
+    /// A known repository moved: worth starting a pass now.
+    pub moved: bool,
+    /// One became public or private: the interface shows it.
+    pub visibility: bool,
+}
+
+pub(crate) fn observe(db: &AppDb, answers: Vec<PublishedHeads>) -> Seen {
+    let mut seen = Seen::default();
     for answer in answers {
-        let old = published.insert(
+        if let Some(public) = answer.public {
+            let changed = public_hold::observe(db, &answer.repo, public).unwrap_or(false);
+            public_hold::answered(&answer.repo);
+            if changed {
+                forget_named(db, &answer.repo);
+                seen.visibility = true;
+            }
+        }
+        let Some(heads) = answer.heads else { continue };
+        let old = PUBLISHED.lock().unwrap().insert(
             answer.repo.to_ascii_lowercase(),
-            (answer.heads.clone(), Instant::now()),
+            (heads.clone(), Instant::now()),
         );
-        moved |= old.is_some_and(|(heads, _)| heads != answer.heads);
+        seen.moved |= old.is_some_and(|(old, _)| old != heads);
     }
-    moved
+    seen
+}
+
+/// The same for every checkout of one GitHub repository.
+pub(crate) fn forget_named(db: &AppDb, github_name: &str) {
+    for repo in db.list_all_repos().unwrap_or_default() {
+        if repo
+            .github_name
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(github_name))
+        {
+            forget(repo.id);
+        }
+    }
 }
 
 /// The user changed something: look at every repository again.
@@ -206,10 +240,15 @@ mod tests {
         db.set_shared_mode(repo.id, true).unwrap();
         let attempt = maintenance_candidates(&db).remove(0);
         let see = |oid: &str| {
-            observe(vec![PublishedHeads {
-                repo: "Owner/Quiet-Repo".into(),
-                heads: Heads::from([("dev".into(), oid.into())]),
-            }])
+            observe(
+                &db,
+                vec![PublishedHeads {
+                    repo: "Owner/Quiet-Repo".into(),
+                    heads: Some(Heads::from([("dev".into(), oid.into())])),
+                    public: None,
+                }],
+            )
+            .moved
         };
         let settle_now = || {
             maintenance::fixture_verified(&attempt);
