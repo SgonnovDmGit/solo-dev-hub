@@ -1079,7 +1079,10 @@ fn run(
             let install = if forward {
                 target.clone()
             } else if let Some(join) =
-                join_spent_history(git, root, &branch, &head, target, login).map_err(checkout)?
+                join_spent_history(git, root, &branch, &head, target, login, &|path| {
+                    overtaken_receipt(db, repo.id, path)
+                })
+                .map_err(checkout)?
             {
                 spent = Some(join.clone());
                 join
@@ -1215,6 +1218,9 @@ fn run(
 /// are its own and joining them adds nothing to the published tree, the
 /// checkout can simply continue from there (T-000348). Returns a commit with
 /// the published tree above both histories; the replaced tip keeps a ref.
+///
+/// A rule decision the publisher gave up on (`given_up` returns its bytes) adds
+/// nothing either: it used to keep such a branch ahead forever (T-000354).
 fn join_spent_history(
     git: &GitBinary,
     root: &Path,
@@ -1222,6 +1228,7 @@ fn join_spent_history(
     head: &str,
     published: &str,
     login: &str,
+    given_up: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Option<String>, String> {
     let authors = git_sync::run_ok(
         git,
@@ -1257,18 +1264,66 @@ fn join_spent_history(
     let Ok(git_sync::transport::Candidate::Merged(join)) = merged else {
         return Ok(None);
     };
-    let tree = |rev: &str| {
-        let out = git_sync::run_ok(git, root, &["rev-parse", &format!("{rev}^{{tree}}")])?;
-        Ok::<_, String>(out.stdout)
-    };
-    if tree(&join)? != tree(published)? {
-        return Ok(None);
+    let left = git_sync::run_ok(
+        git,
+        root,
+        &[
+            "diff-tree",
+            "-r",
+            "-z",
+            "--no-renames",
+            "--name-status",
+            published,
+            &join,
+        ],
+    )?;
+    let left = split_nul(&left.stdout);
+    for change in left.chunks(2) {
+        let [status, path] = change else {
+            return Err("invalid Git diff entry".into());
+        };
+        let Some(receipt) = given_up(path).filter(|_| status == "A") else {
+            return Ok(None);
+        };
+        if git_sync::show_file(git, root, &join, path)?.as_deref() != Some(receipt.as_bytes()) {
+            return Ok(None);
+        }
     }
+    let join = if left.is_empty() {
+        join
+    } else {
+        git_sync::transport::join_published_tree(
+            git,
+            root,
+            head,
+            published,
+            &message,
+            SDH_COMMIT_NAME,
+            SDH_COMMIT_EMAIL,
+        )?
+    };
     let kept = format!("refs/sdh/replaced/{branch}/{head}");
     if git_sync::rev_parse(git, root, &kept)?.is_none() {
         git_sync::update_ref_cas(git, root, &kept, head, None)?;
     }
     Ok(Some(join))
+}
+
+/// A decision on a rule text that has been replaced since: never published, and
+/// the database keeps it.
+fn overtaken_receipt(db: &AppDb, repo_id: i64, path: &str) -> Option<String> {
+    use crate::sync::rule_proposals::{decision_file_name, RULE_DECISIONS_REL_DIR};
+    let name = path
+        .strip_prefix(RULE_DECISIONS_REL_DIR)?
+        .strip_prefix('/')?;
+    db.list_rule_acceptances(repo_id)
+        .ok()?
+        .into_iter()
+        .find(|a| {
+            a.pub_state == crate::models::acceptance_pub_state::OVERTAKEN
+                && decision_file_name(&a.rule, &a.proposer_login, &a.decided_rev) == name
+        })
+        .map(|a| a.receipt_json)
 }
 
 #[cfg(test)]
@@ -1296,8 +1351,10 @@ mod scheduling_tests {
         let base = commit("Dev <dev@example.invalid>", "docs/a.md", "one\n");
         commit(&ours, "docs/a.md", "two\n");
         let published = commit("Dev <dev@example.invalid>", "code.txt", "new\n");
-        let spent =
-            |head: &str| join_spent_history(&gb(), root, "dev", head, &published, "owner").unwrap();
+        let spent = |head: &str| {
+            let given_up = |path: &str| (path == "docs/old.json").then(|| "old".to_string());
+            join_spent_history(&gb(), root, "dev", head, &published, "owner", &given_up).unwrap()
+        };
         let local = |author: &str, text: &str| {
             g(root, &["reset", "-q", "--hard", &base]);
             commit(author, "docs/a.md", text)
@@ -1310,6 +1367,16 @@ mod scheduling_tests {
         let head = local(&ours, "two\n");
         let more = commit(&ours, "docs/b.md", "extra\n");
         assert!(spent(&more).is_none(), "it still has something to deliver");
+        g(root, &["reset", "-q", "--hard", &head]);
+        let other = commit(&ours, "docs/old.json", "another");
+        assert!(spent(&other).is_none(), "not the bytes given up on");
+        g(root, &["reset", "-q", "--hard", &head]);
+        let old = commit(&ours, "docs/old.json", "old");
+        let join = spent(&old).unwrap();
+        assert_eq!(
+            g(root, &["rev-parse", &format!("{join}^{{tree}}")]),
+            g(root, &["rev-parse", &format!("{published}^{{tree}}")])
+        );
 
         g(root, &["reset", "-q", "--hard", &head]);
         let join = spent(&head).unwrap();

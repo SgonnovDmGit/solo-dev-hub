@@ -4294,6 +4294,72 @@ fn a_rule_without_a_journal_still_reaches_the_participant() {
     assert_eq!(w.helper_file(RULE), text);
 }
 
+/// T-000354: a participant whose checkout already has the owner's next rule
+/// delivers to dev. The rule is not theirs to publish, and its journal without
+/// it would describe content dev does not have.
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn a_rule_journal_travels_only_with_the_rule() {
+    use crate::sync::edit_clocks::{
+        compact_ledger_path, value_hash, ClockEntry, ClockLedger, FILE_KEY,
+    };
+
+    const RULE: &str = "docs/sdh_skills/sdh-debugging.md";
+    let w = World::new();
+    w.join();
+    let fx = &w.fx;
+    let root = &fx.helper_dir;
+    let journal = compact_ledger_path(RULE).unwrap();
+    let text = "# The owner's new debugging rule\n";
+    let mut ledger = ClockLedger::parse_at(w.helper_file(&journal).as_bytes(), &journal).unwrap();
+    ledger.stamp(
+        FILE_KEY,
+        ClockEntry {
+            h: value_hash(text.as_bytes()),
+            t: chrono::Utc::now().timestamp() + 60,
+            src: "w:owner".into(),
+            del: false,
+        },
+    );
+    write(root, RULE, text);
+    write(root, &journal, &ledger.serialize().unwrap());
+    write(
+        root,
+        ".sdh/app-versions/helper.json",
+        "{\"app_version\":\"9.9.9\"}\n",
+    );
+    g(root, &["fetch", "-q", "origin"]);
+    let dev = g(root, &["rev-parse", "origin/dev"]);
+    for (role, login, publishes) in [
+        (ss::Role::Contributor, "helper", false),
+        (ss::Role::Main, "Owner", true),
+    ] {
+        let mut diags = Vec::new();
+        let sent = worktree_commit_on_tip(
+            &gb(),
+            root,
+            &dev,
+            &plumb_pathspec(role, login, true),
+            login,
+            &[],
+            &Some(Default::default()),
+            &Default::default(),
+            false,
+            &mut diags,
+        )
+        .unwrap()
+        .expect("something to deliver");
+        assert!(diags.is_empty(), "{diags:?}");
+        let changed = g(root, &["diff", "--name-only", &dev, &sent]);
+        let has = |path: &str| changed.lines().any(|line| line == path);
+        assert_eq!(
+            (has(RULE), has(&journal)),
+            (publishes, publishes),
+            "{login}: {changed}"
+        );
+    }
+}
+
 /// An older SDH published a note without its journal. Every branch holds the same
 /// bytes, so one such file must not stop the chronology of the repository.
 #[test]

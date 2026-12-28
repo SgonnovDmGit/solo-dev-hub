@@ -2537,9 +2537,21 @@ struct SharedPlan<'a> {
     held_skills: &'a Option<BTreeSet<String>>,
     held_clocks: &'a BTreeSet<String>,
     migrate_clocks: bool,
+    /// What this pass may publish.
+    pathspec: &'a [String],
 }
 
 impl SharedPlan<'_> {
+    /// T-000354: the journal directory is shared as a whole, the files are not.
+    /// A participant used to publish the journals of the owner's rules without
+    /// the rules, and dev then described content it did not have.
+    fn carries(&self, path: &str) -> bool {
+        self.pathspec.iter().any(|allowed| {
+            path.strip_prefix(allowed.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+    }
+
     /// Is this path held back by a pending rule proposal of the target
     /// branch's owner? The hold sits BEFORE the ordinary matrix — it covers
     /// `ours == base`, `sole_writer`, and every other shortcut that would
@@ -4082,6 +4094,7 @@ fn shared_plan_changes(
         if artifact.is_some_and(|p| ctx.held(p) || ctx.held_clocks.contains(p))
             || ctx.held_clocks.contains(&clock)
             || artifact.is_some_and(|p| ctx.held_clocks.contains(&ledger_path(p)))
+            || compact && artifact.is_some_and(|p| !ctx.carries(p))
         {
             continue;
         }
@@ -4521,7 +4534,7 @@ fn plumb_worktree(
     )
 }
 
-fn worktree_commit_on_tip(
+pub(super) fn worktree_commit_on_tip(
     git: &GitBinary,
     root: &Path,
     refname: &str,
@@ -4563,6 +4576,7 @@ fn worktree_commit_on_tip(
         held_skills,
         held_clocks,
         migrate_clocks,
+        pathspec,
     };
     let mut changes = shared_plan_changes(git, root, &ctx, clock_diags)?;
     // T-000244: rule hand-back markers this branch still tracks leave it as
@@ -10759,7 +10773,7 @@ fn settle_status(db: &AppDb, pass: &RepoPass, out: &mut SharedOutcome) {
 
 /// What a plumbed commit may touch: the role's shared files without the managed
 /// root files, which are committed on the current branch only.
-fn plumb_pathspec(role: Role, login: &str, share_specs: bool) -> Vec<String> {
+pub(super) fn plumb_pathspec(role: Role, login: &str, share_specs: bool) -> Vec<String> {
     shared_pathspec(role, login, share_specs)
         .into_iter()
         .filter(|p| !MANAGED_ROOT_FILES.contains(&p.as_str()))
@@ -12765,6 +12779,18 @@ fn rebind_detached_manual_edits(
     Ok(rebound_any)
 }
 
+/// The part of a pathspec whose content the edit history decides. Rules and the
+/// codex go through their owner instead: judged by history, a delivery of new
+/// rules was refused for good over a journal some old version left behind
+/// (T-000354).
+fn history_scope(pathspec: &[String]) -> Vec<String> {
+    pathspec
+        .iter()
+        .filter(|path| ![SKILLS_DIR, CODEX_DIR].contains(&path.as_str()))
+        .cloned()
+        .collect()
+}
+
 fn shared_commit_on_tip_with_layout(
     git: &GitBinary,
     root: &Path,
@@ -12797,6 +12823,7 @@ fn shared_commit_on_tip_with_layout(
         held_skills,
         held_clocks: &BTreeSet::new(),
         migrate_clocks,
+        pathspec,
     };
     let mut changes = shared_plan_changes(git, root, &ctx, clock_diags)?;
     // T-000244: markers the remote branch still tracks leave it as deletions,
@@ -12860,7 +12887,7 @@ fn shared_commit_on_tip_with_layout(
                     root,
                     local,
                     marker,
-                    pathspec.to_vec(),
+                    history_scope(pathspec),
                     structure,
                     activation,
                     &proofs,
@@ -12888,7 +12915,7 @@ fn shared_commit_on_tip_with_layout(
             root,
             sha,
             &marker,
-            pathspec.to_vec(),
+            history_scope(pathspec),
             &structure,
             &origin,
             &proofs,
