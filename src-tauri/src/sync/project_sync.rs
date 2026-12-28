@@ -546,51 +546,17 @@ fn closed_announce_names(
     closed
 }
 
-/// The transition dual-write (T-000245, `ANNOUNCE_LEGACY_DUAL_WRITE`): every
-/// ANNOUNCE body in a shared recipient's `inbox/<sender>/` also gets a
-/// byte-identical file at the legacy role-named path — written ONCE per
-/// publication. If the file is absent but git ever carried it, an old-style
-/// delete-ack already happened and it must not be revived; an existing file
-/// is the old agent's to delete and is never rewritten. Symmetrically, a
-/// legacy file whose new-layout body was delivered and then cleaned retires
-/// with it, while a file whose new body never existed is pre-migration
-/// residue and stays.
-fn deliver_announce_projections(
+/// T-000245: older versions also wrote every ANNOUNCE of a shared recipient at
+/// the legacy role-named path. Nothing is written there any more (T-000336);
+/// a copy whose new-layout body was delivered and then cleaned retires with it,
+/// while a file whose new body never existed is pre-migration residue and stays.
+fn retire_announce_projections(
     git: &crate::git_ops::GitBinary,
     recipient_base: &Path,
     legacy_dir: &Path,
     new_inbox: &Path,
     c: &mut SyncCounters,
 ) {
-    if !sync::ANNOUNCE_LEGACY_DUAL_WRITE {
-        return;
-    }
-    for body in sync::announce_bodies(new_inbox) {
-        let legacy = legacy_dir.join(&body);
-        if legacy.exists() {
-            continue;
-        }
-        let rel = fwd_rel(recipient_base, &legacy);
-        match crate::git_ops::path_in_history(git, recipient_base, &rel) {
-            Ok(true) => {} // delivered and delete-acked before — never revive
-            Ok(false) => match std::fs::read(new_inbox.join(&body)) {
-                Ok(bytes) => {
-                    if let Some(p) = legacy.parent() {
-                        if let Err(e) = std::fs::create_dir_all(p) {
-                            c.push(migration_issue(&p.display().to_string(), e));
-                            continue;
-                        }
-                    }
-                    match std::fs::write(&legacy, &bytes) {
-                        Ok(()) => c.copied += 1,
-                        Err(e) => c.push(migration_issue(&legacy.display().to_string(), e)),
-                    }
-                }
-                Err(e) => c.push(migration_issue(&body, e)),
-            },
-            Err(e) => c.push(migration_issue(&rel, e)),
-        }
-    }
     let Ok(entries) = std::fs::read_dir(legacy_dir) else {
         return;
     };
@@ -602,7 +568,7 @@ fn deliver_announce_projections(
             continue;
         }
         if new_inbox.join(&name).exists() {
-            continue; // live pair — the projection stays for old agents
+            continue; // the exchange is still open
         }
         let rel = fwd_rel(recipient_base, &new_inbox.join(&name));
         match crate::git_ops::path_in_history(git, recipient_base, &rel) {
@@ -622,8 +588,8 @@ fn deliver_announce_projections(
 /// vertical pair (server→client `server-announcements/<server>/`, ms→parent
 /// `microservice-announcements/<ms-project>/`) onto the pairwise layout —
 /// each body lands in the recipient's `inbox/<sender>/` replica AND the
-/// sender's `outbox/<recipient>/` master — then honour the transition
-/// dual-write for a shared recipient.
+/// sender's `outbox/<recipient>/` master — then retire the copies older
+/// versions left there for a shared recipient.
 fn sync_announce_channel(
     db: &AppDb,
     git: Option<&crate::git_ops::GitBinary>,
@@ -646,7 +612,7 @@ fn sync_announce_channel(
         if let Some(git) = git {
             let mut out = sync::PeerChannelOutcome::default();
             c.exchange
-                .project_announcements(db, git, sender, recipient, legacy_dir, &mut out);
+                .retire_announcements(db, git, sender, recipient, legacy_dir, &mut out);
             fold_channel(out, c);
         }
         return;
@@ -685,7 +651,7 @@ fn sync_announce_channel(
     }
     c.extend(warnings);
     if let (true, Some(g)) = (shared_recipient, git) {
-        deliver_announce_projections(g, recipient_base, legacy_dir, &new_inbox, c);
+        retire_announce_projections(g, recipient_base, legacy_dir, &new_inbox, c);
     }
 }
 
@@ -1140,7 +1106,7 @@ fn sync_server_to_microservice(
         // Target on parent: docs/microservice-api/<ms-project-name>/{api,handlers}.md.
         // T-000172: skipped for codices — a svod has no api contract, only its
         // practices (delivered by the separate broadcast pass).
-        if !skip_api_contract {
+        if !skip_api_contract && sync::is_project_folder(&ms_name) {
             let ms_api_src = ms_base.join("docs").join("api.md");
             let ms_api_dst = srv_base
                 .join("docs")
@@ -1268,7 +1234,7 @@ fn sync_microservice_to_parents(
 
                 // MS → parent: api.md + handlers.md + my_api. T-000172: skipped
                 // for a codex initiator — the svod carries no api contract.
-                if !skip_api {
+                if !skip_api && sync::is_project_folder(&ms_project_name) {
                     for filename in ["api.md", "handlers.md"] {
                         let src = ms_base.join("docs").join(filename);
                         if !src.exists() {
@@ -3912,61 +3878,36 @@ mod tests {
         );
     }
 
-    /// T-000245: the shared-recipient dual-write — a live new-layout body
-    /// projects onto the legacy path once, an existing projection is never
-    /// rewritten, and a closed pair retires its projection instead of
-    /// reviving it.
+    /// T-000336: nothing is written at the legacy path any more; a copy an older
+    /// version left there retires once its exchange closes.
     #[test]
-    fn announce_projections_dual_write_then_retire() {
+    fn announce_projections_only_retire() {
         let dir = TempDir::new().unwrap();
         autocommit_git(dir.path(), &["init", "-q", "-b", "dev"]);
         autocommit_git(dir.path(), &["config", "user.email", "t@e.c"]);
         autocommit_git(dir.path(), &["config", "user.name", "T"]);
-        autocommit_git(dir.path(), &["commit", "-q", "--allow-empty", "-m", "init"]);
         let git = crate::git_ops::check_git_available().expect("git available");
         let legacy = dir.path().join("docs/server-announcements/backend");
         let inbox = dir.path().join("docs/InOutBox/inbox/backend");
-        fs::create_dir_all(&inbox).unwrap();
-
-        // A new publication — the projection appears byte-identical.
-        fs::write(inbox.join("ANNOUNCE-001_a.md"), "v1").unwrap();
-        let mut c = SyncCounters::new();
-        deliver_announce_projections(&git, dir.path(), &legacy, &inbox, &mut c);
-        assert_eq!(
-            fs::read(legacy.join("ANNOUNCE-001_a.md")).unwrap(),
-            b"v1",
-            "live body projects onto the legacy path"
-        );
-
-        // Whatever an old agent did to the projection is its business — the
-        // pass must not "repair" the file.
-        fs::write(legacy.join("ANNOUNCE-001_a.md"), "tampered").unwrap();
-        let mut c = SyncCounters::new();
-        deliver_announce_projections(&git, dir.path(), &legacy, &inbox, &mut c);
-        assert_eq!(
-            fs::read(legacy.join("ANNOUNCE-001_a.md")).unwrap(),
-            b"tampered"
-        );
-
-        // A second announcement commits, gets acknowledged on the new layout
-        // (body deleted by cleanup), and its projection must retire — while
-        // the live one stays.
-        fs::write(inbox.join("ANNOUNCE-002_b.md"), "x").unwrap();
-        let mut c = SyncCounters::new();
-        deliver_announce_projections(&git, dir.path(), &legacy, &inbox, &mut c);
+        let retire = || {
+            let mut c = SyncCounters::new();
+            retire_announce_projections(&git, dir.path(), &legacy, &inbox, &mut c);
+        };
+        for folder in [&inbox, &legacy] {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join("ANNOUNCE-001_a.md"), "v1").unwrap();
+            fs::write(folder.join("ANNOUNCE-002_b.md"), "x").unwrap();
+        }
+        fs::write(inbox.join("ANNOUNCE-003_c.md"), "new").unwrap();
+        fs::write(legacy.join("ANNOUNCE-000_old.md"), "never migrated").unwrap();
         autocommit_git(dir.path(), &["add", "-A"]);
         autocommit_git(dir.path(), &["commit", "-q", "-m", "published"]);
         fs::remove_file(inbox.join("ANNOUNCE-002_b.md")).unwrap();
-        let mut c = SyncCounters::new();
-        deliver_announce_projections(&git, dir.path(), &legacy, &inbox, &mut c);
-        assert!(
-            !legacy.join("ANNOUNCE-002_b.md").exists(),
-            "the projection of a closed pair retires"
-        );
-        assert!(
-            legacy.join("ANNOUNCE-001_a.md").exists(),
-            "a live pair keeps its projection"
-        );
+        retire();
+        assert!(!legacy.join("ANNOUNCE-003_c.md").exists(), "no new copies");
+        assert!(!legacy.join("ANNOUNCE-002_b.md").exists(), "closed");
+        assert!(legacy.join("ANNOUNCE-001_a.md").exists(), "still open");
+        assert!(legacy.join("ANNOUNCE-000_old.md").exists(), "residue");
 
         // And a leftover projection of that closed pair is now "closed":
         // migration must never spawn fresh copies from it.

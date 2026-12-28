@@ -13,6 +13,9 @@ vi.mock('../settings', async () => {
   return { pat: writable<string>('token') };
 });
 
+const refresh = vi.fn();
+vi.mock('../shared', () => ({ refreshShared: () => refresh() }));
+
 import { pat } from '../settings';
 import { refreshSharedHeads } from '../shared-heads';
 
@@ -36,8 +39,8 @@ describe('refreshSharedHeads', () => {
     expect(graphql).toHaveBeenCalledTimes(1);
     expect(graphql.mock.calls[0][1]).toEqual({ o0: 'me', n0: 'a', o1: 'me', n1: 'b' });
     expect(submit).toHaveBeenCalledWith([
-      { repo: 'me/a', heads: { dev: '1' } },
-      { repo: 'me/b', heads: { dev: '2', 'x/dev': '3' } },
+      { repo: 'me/a', heads: { dev: '1' }, public: null },
+      { repo: 'me/b', heads: { dev: '2', 'x/dev': '3' }, public: null },
     ]);
   });
 
@@ -49,7 +52,24 @@ describe('refreshSharedHeads', () => {
       }),
     );
     await refreshSharedHeads();
-    expect(submit).toHaveBeenCalledWith([{ repo: 'me/a', heads: { dev: '1' } }]);
+    expect(submit).toHaveBeenCalledWith([{ repo: 'me/a', heads: { dev: '1' }, public: null }]);
+  });
+
+  it('reports the visibility even next to a partial branch list', async () => {
+    targets.mockResolvedValue(['me/a', 'me/b', 'org/c']);
+    graphql.mockResolvedValue({
+      r0: { visibility: 'PUBLIC', ...refs({ dev: '1' }, true) },
+      r1: { visibility: 'PRIVATE', ...refs({ dev: '2' }) },
+      r2: { visibility: 'INTERNAL', ...refs({ dev: '3' }) },
+    });
+    submit.mockResolvedValue(true);
+    await refreshSharedHeads();
+    expect(submit).toHaveBeenCalledWith([
+      { repo: 'me/a', heads: null, public: true },
+      { repo: 'me/b', heads: { dev: '2' }, public: false },
+      { repo: 'org/c', heads: { dev: '3' }, public: false },
+    ]);
+    expect(refresh).toHaveBeenCalledTimes(1);
   });
 
   it('says nothing without a token, an answer or the same account', async () => {

@@ -126,6 +126,12 @@ pub struct ProjectStructure {
     pub participants: Vec<Participant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topology: Option<super::topology::Pointer>,
+    /// T-000345: the owner agreed to share this public repository.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub public_ok: bool,
+    /// T-000351: fingerprints of the owner's InOutBox links of this repository.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -809,6 +815,8 @@ pub fn build_structure(
         microservices,
         participants: existing.map(|e| e.participants.clone()).unwrap_or_default(),
         topology: existing.and_then(|s| s.topology.clone()),
+        public_ok: crate::sync::shared::public_hold::allowed(db, &github_name),
+        peers: crate::sync::shared::inherited_peers::published(db, repo_id, &github_name),
     };
     validate_structure(&built, &github_name, &admins)?;
     Ok(built)
@@ -1665,6 +1673,9 @@ pub fn apply_structure_locally(
         .find(|p| p.name.eq_ignore_ascii_case(&s.project.name))
     {
         Some(p) => p.clone(),
+        None if !crate::sync::is_project_folder(&s.project.name) => {
+            return Err(format!("unusable project name {:?}", s.project.name));
+        }
         None => db
             .create_project(&s.project.name, None, &s.project.project_type)
             .map_err(|e| e.to_string())?,
@@ -1799,6 +1810,8 @@ mod tests {
             ],
             microservices: vec!["mailer".into()],
             topology: None,
+            public_ok: false,
+            peers: Vec::new(),
             participants: vec![],
         }
     }

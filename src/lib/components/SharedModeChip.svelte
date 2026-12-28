@@ -10,7 +10,7 @@
   import { needsOwnAdminCheck } from '$lib/utils/shared-admin';
   import { addToast } from '$lib/stores/ui';
   import { sharedErrorText } from '$lib/utils/sync-issues';
-  import { sharedModePreflight, enableSharedMode, disableSharedMode, setRepoShareSpecs, setRepoRuleProposalsMode, getRepoSharedState } from '$lib/api/tauri-commands';
+  import { allowPublicSharing, sharedModePreflight, enableSharedMode, disableSharedMode, setRepoShareSpecs, setRepoRuleProposalsMode, getRepoSharedState } from '$lib/api/tauri-commands';
   import { isRepoPublic, splitRepoFullName } from '$lib/api/github';
   import { saveSpecsToggle, chipActionAllowed } from '$lib/utils/specs-toggle';
   import type { SharedPreflight } from '$lib/types';
@@ -214,6 +214,8 @@
     }
     busy = true;
     try {
+      // The dialog has just said that everybody will see it (T-000345).
+      if (isPublic === true) await allowPublicSharing(repoId);
       const next = await enableSharedMode(repoId, preflight.snapshot_id);
       if (!alive) return;
       if (next) {

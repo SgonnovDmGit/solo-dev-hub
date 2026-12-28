@@ -123,6 +123,7 @@ pub struct VerifiedAnchor {
     pub payload: Payload,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Serialize)]
 pub struct ProjectionView {
     pub identity: Identity,
@@ -1202,6 +1203,7 @@ mod tests {
         );
     }
 
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
     #[test]
     fn maintenance_never_publishes_unproved_graph_or_private_pointer_to_public_sibling() {
         let owner = local_db("owner");
@@ -1265,6 +1267,7 @@ mod tests {
         );
     }
 
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
     #[test]
     fn ordinary_sync_projects_uncloned_topology_and_owner_replaces_only_its_graph() {
         let server = Origin::new("owner/z-api");
@@ -1460,6 +1463,7 @@ mod tests {
         assert_eq!(helper.get_project(local.id).unwrap().name, "Acme");
     }
 
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
     #[test]
     fn missing_anchor_retains_observation_and_does_not_trust_a_peer_copy() {
         let server = Origin::new("owner/api");

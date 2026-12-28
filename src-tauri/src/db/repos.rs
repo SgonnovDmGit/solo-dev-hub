@@ -952,6 +952,7 @@ impl AppDb {
             share_specs: row.get::<_, i64>(5)? != 0,
             // T-000264: NOT NULL DEFAULT 'auto' (v38).
             rule_proposals_mode: row.get(6)?,
+            public_hold: false,
         })
     }
 
@@ -975,6 +976,7 @@ impl AppDb {
                 // reads this getter, not `list_shared_states`.
                 share_specs: true,
                 rule_proposals_mode: "auto".to_string(),
+                public_hold: false,
             }),
             Err(e) => Err(e),
         }
@@ -2090,6 +2092,7 @@ mod tests {
                 // T-000243: specs default to share, even before shared mode.
                 share_specs: true,
                 rule_proposals_mode: "auto".to_string(),
+                public_hold: false,
             }
         );
         // Unknown repo id: still the "not shared" state, no error — and the

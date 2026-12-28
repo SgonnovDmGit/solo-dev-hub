@@ -1,92 +1,9 @@
 use crate::db::AppDb;
 use crate::models::*;
-use crate::{db, export, sync};
-use chrono;
+use crate::{db, sync};
 use tauri::{AppHandle, Manager, State};
 
 // ── File-based bug read/write ─────────────────────────────────────────────────
-
-#[tauri::command(async)]
-pub fn read_bugs_from_file(file_path: String) -> Result<ReadBugsResult, String> {
-    let path = std::path::Path::new(&file_path);
-    if !path.exists() {
-        return Ok(ReadBugsResult {
-            bugs: vec![],
-            warnings: vec![],
-        });
-    }
-    let content = crate::export::read_to_string_lossy(path).map_err(|e| e.to_string())?;
-
-    // Detect format: legacy starts with "# Bug List:", new format does not
-    if content.trim_start().starts_with("# Bug List:") {
-        // Legacy format — parse with old parser, map to new FileBugNote fields
-        let parsed = export::parse_markdown_legacy(&content)
-            .ok_or_else(|| "Failed to parse legacy markdown header".to_string())?;
-
-        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-        let mut counter = 0u32;
-        let bugs: Vec<FileBugNote> = parsed
-            .bugs
-            .iter()
-            .map(|b| {
-                counter += 1;
-                let severity = match b.priority.as_str() {
-                    "high" => "major",
-                    "critical" => "critical",
-                    _ => "minor", // low, medium → minor
-                };
-                let status = if b.is_resolved { "confirmed" } else { "open" };
-                // F-026 v2 format: no screen/reproduction fields.
-                // Merge legacy `description` (body text) into the single description field.
-                let description = match &b.description {
-                    Some(body) if !body.is_empty() => format!("{}\n\n{}", b.title, body),
-                    _ => b.title.clone(),
-                };
-                FileBugNote {
-                    id: format!("B-{:06}", counter),
-                    date: b.created_at.clone().unwrap_or_else(|| today.clone()),
-                    description,
-                    severity: severity.to_string(),
-                    category: b.category.clone(),
-                    status: status.to_string(),
-                    fix_attempts: b.fix_attempts,
-                    comment: None,
-                }
-            })
-            .collect();
-
-        let mut warnings: Vec<String> = vec![];
-        if parsed.skipped_lines > 0 {
-            warnings.push(format!(
-                "{} line(s) could not be parsed",
-                parsed.skipped_lines
-            ));
-        }
-
-        Ok(ReadBugsResult { bugs, warnings })
-    } else {
-        // New format
-        let (bugs, warnings) = export::parse_bug_reports(&content);
-        Ok(ReadBugsResult { bugs, warnings })
-    }
-}
-
-#[tauri::command]
-pub fn write_bugs_to_file(
-    file_path: String,
-    repo_root: String,
-    bugs: Vec<FileBugNote>,
-) -> Result<(), String> {
-    // B-001: guard against writing into a moved/deleted repo folder.
-    sync::ensure_root_exists(std::path::Path::new(&repo_root))?;
-    let path = std::path::Path::new(&file_path);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let md = export::generate_bug_reports(&bugs);
-    std::fs::write(path, md).map_err(|e| e.to_string())?;
-    Ok(())
-}
 
 // ── Bugs (v0.16.0, SQLite SoT) ───────────────────────────────────────────────
 

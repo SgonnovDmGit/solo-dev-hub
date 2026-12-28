@@ -84,9 +84,3 @@ pub struct MigrationReport {
     pub confirmed_archived: u32,
     pub already: bool,
 }
-
-#[derive(Debug, Serialize)]
-pub struct ReadBugsResult {
-    pub bugs: Vec<FileBugNote>,
-    pub warnings: Vec<String>,
-}

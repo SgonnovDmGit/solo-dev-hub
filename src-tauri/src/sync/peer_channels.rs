@@ -49,14 +49,6 @@ use crate::sync::shared_structure as ss;
 /// Channel root under `docs/`.
 pub const INOUTBOX_DIR: &str = "InOutBox";
 
-/// T-000245: transition release gate. While true, ANNOUNCE delivery into a
-/// shared repo also writes the legacy role-named projection
-/// (`server-announcements/<sender>/`, `microservice-announcements/<ms-project>/`)
-/// so an install on an older binary still finds it where its agent looks. The
-/// gate is compile-time, not a user setting: it switches off in the release
-/// after v1.23.0 and never governs ack markers, version files or archives.
-pub const ANNOUNCE_LEGACY_DUAL_WRITE: bool = true;
-
 /// The append-only number ledger. Named here only so the rest of the engine can
 /// assert it is never written — no code path in this module touches it.
 pub const REGISTRY_FILE: &str = "registry.md";

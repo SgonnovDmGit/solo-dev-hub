@@ -6,9 +6,11 @@
   import { tStore } from '$lib/i18n';
   import { addToast } from '$lib/stores/ui';
   import { sharedErrorText } from '$lib/utils/sync-issues';
-  import { mergeSharedUpstream, acceptNewMainBranch } from '$lib/api/tauri-commands';
+  import { mergeSharedUpstream, acceptNewMainBranch, allowPublicSharing } from '$lib/api/tauri-commands';
   import type { RepoSharedState } from '$lib/types';
   import { describeSharedStatus, fillParams, parseMergeDetail } from '$lib/utils/shared-mode';
+
+  import ConfirmDialog from './ConfirmDialog.svelte';
 
   interface Props {
     repoId: number;
@@ -27,6 +29,7 @@
   );
 
   let busy = $state(false);
+  let confirmPublic = $state(false);
   // "Слить" stopped on a code conflict: shown as a second, error line.
   let conflictText = $state<string | null>(null);
 
@@ -75,6 +78,21 @@
       busy = false;
     }
   }
+
+  // T-000345: everybody will see what is published from now on.
+  async function handleAllowPublic() {
+    confirmPublic = false;
+    if (busy) return;
+    busy = true;
+    try {
+      await allowPublicSharing(repoId);
+      onRefresh();
+    } catch (err) {
+      addToast($tStore('shared.public.failed').replace('{0}', String(err)), 'error');
+    } finally {
+      busy = false;
+    }
+  }
 </script>
 
 {#if line}
@@ -89,8 +107,20 @@
       <button type="button" class="action" onclick={handleAccept} disabled={busy} title={$tStore('shared.acceptBranch.hint' as any)}>
         {$tStore('shared.acceptBranch.button' as any)}
       </button>
+    {:else if line.action === 'allow_public'}
+      <button type="button" class="action" onclick={() => (confirmPublic = true)} disabled={busy}>
+        {$tStore('shared.public.button')}
+      </button>
     {/if}
   </div>
+{/if}
+{#if confirmPublic}
+  <ConfirmDialog
+    title={$tStore('shared.public.title')}
+    message={$tStore('shared.public.message')}
+    onConfirm={handleAllowPublic}
+    onCancel={() => (confirmPublic = false)}
+  />
 {/if}
 {#if conflictText}
   <div class="shared-status error" data-status="merge_conflict">

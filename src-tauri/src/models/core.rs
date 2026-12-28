@@ -55,6 +55,10 @@ pub struct RepoSharedState {
     /// "manual" (every proposal waits for the owner). Same storage nature
     /// as `share_specs`: the owner's local choice on the row itself.
     pub rule_proposals_mode: String,
+    /// T-000345: public on GitHub without the owner's agreement: nothing is
+    /// published. Filled for the interface, not stored on the row.
+    #[serde(default)]
+    pub public_hold: bool,
 }
 
 impl Repository {

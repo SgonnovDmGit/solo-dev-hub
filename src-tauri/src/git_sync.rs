@@ -2012,6 +2012,7 @@ pub fn push_branches_with_timeout(
     if branches.is_empty() {
         return Ok(Vec::new());
     }
+    github::may_publish(git)?;
     let mut args: Vec<String> = LOW_SPEED_ARGS.iter().map(|a| a.to_string()).collect();
     args.extend(["push".into(), "--porcelain".into(), remote.into()]);
     for b in branches {
@@ -2188,6 +2189,9 @@ fn push_refspecs(
     }
     args.extend_from_slice(leases);
     let structural = remote.starts_with("https://");
+    if !structural {
+        github::may_publish(git)?;
+    }
     args.push(if structural { "origin" } else { remote }.into());
     for (src, b) in refs {
         args.push(format!("{}:refs/heads/{}", src, b));

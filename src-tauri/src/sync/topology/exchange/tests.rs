@@ -223,6 +223,7 @@ fn send<'a>(
     }
 }
 
+#[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
 #[test]
 fn reused_recipient_slug_cannot_adopt_old_exchange() {
     let mut x = Fixture::new(Audience::Private);
@@ -382,6 +383,7 @@ fn endpoint_evidence_requires_fresh_authenticated_exact_distinct_repository_ids(
     .is_err());
 }
 
+#[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
 #[test]
 fn remote_req_round_trip_leaves_response_open_and_retains_exact_close_after_prune() {
     let x = Fixture::new(Audience::Private);
@@ -497,6 +499,7 @@ fn remote_req_round_trip_leaves_response_open_and_retains_exact_close_after_prun
     }
 }
 
+#[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
 #[test]
 fn remote_req_proves_long_fast_forward_in_batches_but_rejects_rewind() {
     use std::io::Write;
@@ -560,6 +563,7 @@ fn remote_req_proves_long_fast_forward_in_batches_but_rejects_rewind() {
     ));
 }
 
+#[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
 #[test]
 fn remote_req_ref_race_stale_response_close_and_callback_cannot_regress() {
     let x = Fixture::new(Audience::Private);
@@ -635,6 +639,7 @@ fn remote_req_ref_race_stale_response_close_and_callback_cannot_regress() {
     assert_eq!(progress.closed.len(), 1);
 }
 
+#[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
 #[test]
 fn mismatched_scope_public_payload_or_revoked_ack_does_not_authorize_send() {
     let mut x = Fixture::new(Audience::ApprovedPublic);
@@ -716,6 +721,7 @@ fn mismatched_scope_public_payload_or_revoked_ack_does_not_authorize_send() {
     assert!(drift.snapshot().is_err());
 }
 
+#[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
 #[test]
 fn large_manifest_preserves_history_through_withdrawal_and_renewal() {
     let mut fixture = Fixture::new(Audience::Private);
@@ -1018,6 +1024,7 @@ fn foreign_tree_and_peer_read_failure_do_not_create_writer_ref() {
         .is_none());
 }
 
+#[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
 #[test]
 fn permitted_bare_read_does_not_mean_permitted_own_write() {
     let x = Fixture::new(Audience::Private);
@@ -1081,6 +1088,8 @@ fn discovers_from_canonical_bare_objects_and_verifies_non_shared_writer_checkout
         microservices: vec!["Mail".into()],
         participants: Vec::new(),
         topology: Some(fixture.discovery.anchor.pointer.clone()),
+        public_ok: false,
+        peers: Vec::new(),
     };
     let parts = topology::part_list(&structure);
     let connections = vec![topology::Connection {
@@ -1204,6 +1213,7 @@ fn discovers_from_canonical_bare_objects_and_verifies_non_shared_writer_checkout
     );
 }
 
+#[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
 #[test]
 fn revocation_session_publishes_only_withdrawal_actions() {
     let x = Fixture::new(Audience::Private);
@@ -1236,6 +1246,7 @@ fn revocation_session_publishes_only_withdrawal_actions() {
     );
 }
 
+#[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
 #[test]
 fn revoke_before_first_acknowledgement_retires_the_consent() {
     let mut x = Fixture::new(Audience::Private);
@@ -1533,6 +1544,7 @@ fn anchor_visibility_change_holds_delivery_until_both_grants_renew() {
 /// binding matches, but the audiences do not, and the handshake must not
 /// complete: delivery on the wire stays closed until the sender renews
 /// and the recipient acknowledges the renewed offer.
+#[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
 #[test]
 fn a_private_offer_cannot_complete_a_publicly_renewed_handshake() {
     let x = Fixture::new(Audience::Private);
@@ -1734,6 +1746,7 @@ fn blind_retirement_of_never_published_consent_stays_off_the_route_tree() {
     assert_eq!(tree.lines().count(), 2, "{tree}");
 }
 
+#[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
 #[test]
 fn blind_retirement_at_the_route_limit_stays_readable() {
     let x = Fixture::new(Audience::Private);

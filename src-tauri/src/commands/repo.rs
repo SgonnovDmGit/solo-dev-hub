@@ -22,13 +22,27 @@ pub fn create_local_repository(
 /// T-000216: contributor-mode state of one repo.
 #[tauri::command(async)]
 pub fn get_repo_shared_state(db: State<AppDb>, repo_id: i64) -> Result<RepoSharedState, String> {
-    db.get_shared_state(repo_id).map_err(|e| e.to_string())
+    let state = db.get_shared_state(repo_id).map_err(|e| e.to_string())?;
+    Ok(with_public_hold(&db, state))
+}
+
+fn with_public_hold(db: &AppDb, mut state: RepoSharedState) -> RepoSharedState {
+    let shared = crate::sync::shared::is_shared_state(&state);
+    state.public_hold = shared
+        && db.get_repository(state.repo_id).is_ok_and(|repo| {
+            crate::sync::shared::public_hold::held(db, repo.github_name.as_deref())
+        });
+    state
 }
 
 /// T-000216: contributor-mode state of every repo that takes part in shared mode.
 #[tauri::command(async)]
 pub fn list_repo_shared_states(db: State<AppDb>) -> Result<Vec<RepoSharedState>, String> {
-    db.list_shared_states().map_err(|e| e.to_string())
+    let states = db.list_shared_states().map_err(|e| e.to_string())?;
+    Ok(states
+        .into_iter()
+        .map(|state| with_public_hold(&db, state))
+        .collect())
 }
 
 #[tauri::command]
@@ -133,39 +147,13 @@ pub fn rebalance_repo_group(db: State<AppDb>, ordered_ids: Vec<i64>) -> Result<(
 }
 
 #[tauri::command]
-pub fn rebalance_projects(db: State<AppDb>, ordered_ids: Vec<i64>) -> Result<(), String> {
-    db.rebalance_projects(&ordered_ids)
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 pub fn auto_sort_all(db: State<AppDb>) -> Result<(), String> {
     db.auto_sort_all().map_err(|e| e.to_string())
 }
 
 #[tauri::command(async)]
-pub fn list_repos_by_project(
-    db: State<AppDb>,
-    project_id: Option<i64>,
-) -> Result<Vec<Repository>, String> {
-    db.list_repos_by_project(project_id)
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command(async)]
 pub fn list_all_repos(db: State<AppDb>) -> Result<Vec<Repository>, String> {
     db.list_all_repos().map_err(|e| e.to_string())
-}
-
-#[tauri::command(async)]
-pub fn get_repository(db: State<AppDb>, id: i64) -> Result<Repository, String> {
-    db.get_repository(id).map_err(|e| e.to_string())
-}
-
-#[tauri::command(async)]
-pub fn get_repository_by_name(db: State<AppDb>, github_name: String) -> Result<Repository, String> {
-    db.get_repository_by_name(&github_name)
-        .map_err(|e| e.to_string())
 }
 
 // ── local_path command ────────────────────────────────────────────────────────
@@ -200,7 +188,8 @@ pub fn update_repo_description(
 
 // B-003: full repo removal — DB row, plus optional local `.git` cleanup.
 // GitHub deletion is handled on the JS side (Octokit). DB cascades handle bug_notes, project_microservices.
-#[tauri::command]
+// Async: a large `.git` takes seconds to delete (T-000342).
+#[tauri::command(async)]
 pub fn delete_repository(
     db: State<AppDb>,
     id: i64,
@@ -519,12 +508,6 @@ pub fn remove_peer_link(db: State<AppDb>, repo_a_id: i64, repo_b_id: i64) -> Res
 #[tauri::command(async)]
 pub fn list_peer_links(db: State<AppDb>) -> Result<Vec<PeerLink>, String> {
     db.list_peer_links().map_err(|e| e.to_string())
-}
-
-/// Every repository explicitly linked as a peer of this one.
-#[tauri::command(async)]
-pub fn list_repo_peers(db: State<AppDb>, repo_id: i64) -> Result<Vec<Repository>, String> {
-    db.peers_of_repo(repo_id).map_err(|e| e.to_string())
 }
 
 // ── Workspace scanner ─────────────────────────────────────────────────────────

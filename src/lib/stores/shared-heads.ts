@@ -5,6 +5,7 @@
 import { Octokit } from '@octokit/rest';
 import { get } from 'svelte/store';
 import { pat } from './settings';
+import { refreshShared } from './shared';
 import { listSharedHeadTargets, submitSharedHeads } from '$lib/api/tauri-commands/sync';
 import type { PublishedHeads } from '$lib/types';
 
@@ -13,6 +14,7 @@ const POLL_MS = 30_000;
 const CHUNK = 25;
 
 interface RefsAnswer {
+  visibility?: 'PUBLIC' | 'PRIVATE' | 'INTERNAL' | null;
   refs: {
     nodes: { name: string; target: { oid: string } | null }[];
     pageInfo: { hasNextPage: boolean };
@@ -26,20 +28,24 @@ export function buildHeadsQuery(repos: string[]): { query: string; variables: Re
     const [owner, name] = full.split('/');
     variables[`o${i}`] = owner;
     variables[`n${i}`] = name;
-    return `r${i}: repository(owner: $o${i}, name: $n${i}) { refs(refPrefix: "refs/heads/", first: 100) { nodes { name target { oid } } pageInfo { hasNextPage } } }`;
+    return `r${i}: repository(owner: $o${i}, name: $n${i}) { visibility refs(refPrefix: "refs/heads/", first: 100) { nodes { name target { oid } } pageInfo { hasNextPage } } }`;
   });
   const params = repos.map((_, i) => `$o${i}: String!, $n${i}: String!`).join(', ');
   return { query: `query(${params}) { ${fields.join(' ')} }`, variables };
 }
 
-/** Repos GitHub answered for in full. A partial list would hide a moved branch. */
+/** What GitHub said about each repo. A partial branch list would hide a moved
+ *  branch, so it is left out; the visibility counts on its own (T-000345). */
 export function readHeads(repos: string[], answer: Answer): PublishedHeads[] {
   return repos.flatMap((repo, i) => {
-    const refs = answer[`r${i}`]?.refs;
-    if (!refs || refs.pageInfo.hasNextPage) return [];
+    const found = answer[`r${i}`];
+    if (!found) return [];
+    const seen = found.visibility ?? null;
+    const refs = found.refs && !found.refs.pageInfo.hasNextPage ? found.refs : null;
+    if (!refs && !seen) return [];
     const heads: Record<string, string> = {};
-    for (const node of refs.nodes) if (node.target) heads[node.name] = node.target.oid;
-    return [{ repo, heads }];
+    for (const node of refs?.nodes ?? []) if (node.target) heads[node.name] = node.target.oid;
+    return [{ repo, heads: refs ? heads : null, public: seen === null ? null : seen === 'PUBLIC' }];
   });
 }
 
@@ -64,7 +70,8 @@ export async function refreshSharedHeads(): Promise<void> {
       if (partial) answers.push(...readHeads(chunk, partial));
     }
   }
-  if (token === get(pat) && answers.length > 0) await submitSharedHeads(answers);
+  if (token !== get(pat) || answers.length === 0) return;
+  if (await submitSharedHeads(answers)) await refreshShared();
 }
 
 let timer: ReturnType<typeof setInterval> | undefined;

@@ -22,16 +22,6 @@ export async function readDashboard(filter: DashboardFilter): Promise<DashboardD
   return invoke<DashboardData>('read_dashboard', { filter });
 }
 
-export async function parseDoneEntriesInPeriod(
-  repoId: number,
-  start: string,
-  end: string,
-): Promise<Array<[string, number]>> {
-  return invoke<Array<[string, number]>>('parse_done_entries_in_period_cmd', {
-    repoId, start, end,
-  });
-}
-
 // ── v0.19.0: Activity feed ────────────────────────────────────────────────────
 
 export async function readRecentActivity(limit: number): Promise<ActivityEvent[]> {

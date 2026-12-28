@@ -68,10 +68,6 @@ export async function confirmRequirement(
 
 // ── Rename log (F-033) ────────────────────────────────────────────────────────
 
-export async function listRepoRenames(): Promise<RepoRename[]> {
-  return invoke<RepoRename[]>('list_rename_history');
-}
-
 export async function listRenamesForRepo(repoId: number): Promise<RepoRename[]> {
   return invoke<RepoRename[]>('list_renames_for_repo', { repoId });
 }
@@ -176,7 +172,13 @@ export async function listSharedHeadTargets(): Promise<string[]> {
   return invoke<string[]>('list_shared_head_targets');
 }
 
-/** T-000347: branch tips by repo; the backend skips repos where nothing moved. */
-export async function submitSharedHeads(answers: PublishedHeads[]): Promise<void> {
-  return invoke<void>('submit_shared_heads', { answers });
+/** T-000347: branch tips by repo; the backend skips repos where nothing moved.
+ *  Returns whether a repo became public or private. */
+export async function submitSharedHeads(answers: PublishedHeads[]): Promise<boolean> {
+  return invoke<boolean>('submit_shared_heads', { answers });
+}
+
+/** T-000345: the owner agrees to publish SDH documents in a public repo. */
+export async function allowPublicSharing(repoId: number): Promise<void> {
+  return invoke<void>('allow_public_sharing', { repoId });
 }

@@ -52,24 +52,6 @@ export interface DoneTask {
   version: string;
 }
 
-export interface ReadTodoResult {
-  tasks: TodoTask[];
-  warnings: string[];
-}
-
-export interface ReadDoneResult {
-  tasks: DoneTask[];
-  warnings: string[];
-}
-
-export async function readRepoTodo(repoId: number): Promise<ReadTodoResult> {
-  return invoke<ReadTodoResult>('read_repo_todo', { repoId });
-}
-
-export async function readRepoDone(repoId: number): Promise<ReadDoneResult> {
-  return invoke<ReadDoneResult>('read_repo_done', { repoId });
-}
-
 // ── Updater / install info ────────────────────────────────────────────────────
 
 /** False on a Linux non-AppImage install (e.g. .deb) — it can never self-update. */

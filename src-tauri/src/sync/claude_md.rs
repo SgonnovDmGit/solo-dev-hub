@@ -57,7 +57,10 @@ fn write_claude_section(claude_md_path: &Path, rendered: &str) -> Result<(), Str
         (true, true) => {
             let re =
                 Regex::new(r"(?s)<!--\s*manager:begin\s*-->.*?<!--\s*manager:end\s*-->").unwrap();
-            let updated = re.replace(&content, section.as_str()).to_string();
+            // Not a pattern: `$` in a project's description is only a dollar.
+            let updated = re
+                .replace(&content, regex::NoExpand(section.as_str()))
+                .to_string();
             super::fs::write_if_changed(claude_md_path, &updated)?;
         }
         (false, false) => {
@@ -338,6 +341,21 @@ mod tests {
         assert!(content.contains("TestP"));
     }
 
+    /// T-000342: `$HOME` and `$1` were taken for groups of the pattern.
+    #[test]
+    fn a_dollar_in_the_project_text_survives_every_rewrite() {
+        let db = make_test_db();
+        let text = "costs $5, reads $HOME and ${name}";
+        let proj = db.create_project("P", Some(text), "standard").unwrap();
+        let tmp = TempDir::new().unwrap();
+        let claude = tmp.path().join("CLAUDE.md");
+        for _ in 0..2 {
+            update_claude_md_section(&db, Some(proj.id), Some("server"), "", &claude).unwrap();
+            let content = fs::read_to_string(&claude).unwrap();
+            assert!(content.contains(text), "{content}");
+        }
+    }
+
     #[test]
     fn test_update_claude_section_appends_when_no_markers() {
         let db = make_test_db();
@@ -476,6 +494,8 @@ mod tests {
             }],
             microservices: vec![],
             topology: None,
+            public_ok: false,
+            peers: Vec::new(),
             participants: participants
                 .iter()
                 .map(|(l, b)| Participant {

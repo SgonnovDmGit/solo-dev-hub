@@ -5,7 +5,7 @@ use super::{
     GitBinary, ACTIVATION_SUBJECT, PROTOCOL_PATH, SDH_COMMIT_EMAIL, SDH_COMMIT_NAME,
 };
 use crate::sync::edit_clocks::{
-    check_clock_parents, parse_protocol, read_worktree_file, CLOCKS_DIR,
+    check_clock_parents, parse_protocol, read_worktree_file, ClockLedger, CLOCKS_DIR,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -140,11 +140,20 @@ pub(super) fn adopt_published(
         return install();
     }
     let found = raw_blobs(git, checkout, checkout, backups.keys())?;
+    let foreign: Vec<_> = found
+        .iter()
+        .filter(|(path, blob)| !before.contains_key(*path) && backups.get(*path) != Some(*blob))
+        .map(|(path, _)| path)
+        .collect();
+    let outdated = outdated_journals(git, checkout, &foreign, &incoming)?;
     // The marker is disposable checkout metadata, even if it is invalid. Any
-    // other file can hold local work: only move an exact incoming copy.
+    // other file can hold local work: only move an exact incoming copy or a
+    // journal that has none to describe.
     let backups: BTreeMap<_, _> = found
         .into_iter()
-        .filter(|(path, blob)| path == PROTOCOL_PATH || backups.get(path) == Some(blob))
+        .filter(|(path, blob)| {
+            path == PROTOCOL_PATH || backups.get(path) == Some(blob) || outdated.contains(path)
+        })
         .collect();
     if backups.is_empty() {
         return install();
@@ -154,10 +163,55 @@ pub(super) fn adopt_published(
         return Err("chronology checkout binding changed".into());
     }
     let common = git_sync::transport::git_path(git, &root, "--git-common-dir")?;
-    let exact = !backups.contains_key(PROTOCOL_PATH);
+    let exact = !backups.contains_key(PROTOCOL_PATH) && outdated.is_empty();
     preserve_before_checkout(
         git, &root, &common, &backups, &index, &paths, exact, install,
     )
+}
+
+/// T-000353: journals this checkout wrote before the published chronology, and
+/// Git never had. They kept the folder behind GitHub for good. When the document
+/// has no local edits, its journal describes none either: the published one
+/// replaces it, and the backup under `.git` stays.
+fn outdated_journals(
+    git: &GitBinary,
+    checkout: &Path,
+    paths: &[&String],
+    incoming: &BTreeMap<String, (String, String)>,
+) -> Result<BTreeSet<String>, String> {
+    let prefix = format!("{CLOCKS_DIR}/");
+    let mut documents = BTreeMap::new();
+    for path in paths.iter().filter(|path| path.starts_with(&prefix)) {
+        let bytes = super::cat_blob(git, checkout, &incoming[*path].1)?;
+        documents.insert(*path, ClockLedger::parse_at(&bytes, path)?.file);
+    }
+    if documents.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let files: Vec<_> = documents.values().cloned().collect();
+    let status = git_bytes_batched(
+        git,
+        checkout,
+        &[
+            "--no-optional-locks",
+            "--literal-pathspecs",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
+        ],
+        &files,
+    )?;
+    let edited: BTreeSet<_> = status
+        .split(|b| *b == 0)
+        .filter_map(|record| record.get(3..))
+        .collect();
+    Ok(documents
+        .into_iter()
+        .filter(|(_, file)| !edited.contains(file.as_bytes()))
+        .map(|(path, _)| path.to_string())
+        .collect())
 }
 
 /// The marker and every file the update replaces that differs from the index.
@@ -525,6 +579,78 @@ mod tests {
         .unwrap();
         assert_eq!(expected.iter().filter(|b| **b == 0).count(), 2);
         assert_eq!(index_entries(&git, root, &paths).unwrap(), expected);
+    }
+
+    #[test]
+    #[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+    fn a_journal_git_never_had_blocks_only_while_its_document_is_edited() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let git = gb();
+        g(root, &["init", "-qb", "dev"]);
+        configure(root);
+        const TODO: &str = "docs/todo.md";
+        const DONE: &str = "docs/done.md";
+        let journal = |file: &str, src: &str| {
+            let mut ledger = ClockLedger::new(file);
+            let entry = crate::sync::edit_clocks::ClockEntry {
+                h: "aa".into(),
+                t: 1,
+                src: src.into(),
+                del: false,
+            };
+            ledger.stamp("h:v1", entry);
+            ledger.serialize().unwrap()
+        };
+        let address = crate::sync::edit_clocks::ledger_path;
+        for file in [TODO, DONE] {
+            write(root, file, "one\n");
+        }
+        g(root, &["add", "."]);
+        g(root, &["commit", "-qm", "base"]);
+        let head = g(root, &["rev-parse", "HEAD"]);
+        for file in [TODO, DONE] {
+            write(root, &address(file), &journal(file, "published"));
+        }
+        g(root, &["add", "."]);
+        g(root, &["commit", "-qm", "chronology"]);
+        let target = g(root, &["rev-parse", "HEAD"]);
+        let adopt = || {
+            adopt_published(&git, root, &head, &target, || {
+                git_sync::transport::install_current(&git, root, "dev", &head, &target)
+            })
+        };
+        let read = |rel: &str| fs::read_to_string(root.join(rel)).unwrap();
+        g(root, &["reset", "-q", "--hard", &head]);
+        for file in [TODO, DONE] {
+            write(root, &address(file), &journal(file, "local"));
+        }
+
+        write(root, TODO, "my edit\n");
+        assert!(!adopt().is_ok_and(|installed| installed));
+        assert_eq!(g(root, &["rev-parse", "HEAD"]), head);
+        for file in [TODO, DONE] {
+            assert_eq!(read(&address(file)), journal(file, "local"));
+        }
+        assert_eq!(read(TODO), "my edit\n");
+
+        write(root, TODO, "one\n");
+        assert!(adopt().unwrap());
+        assert_eq!(g(root, &["rev-parse", "HEAD"]), target);
+        assert_eq!(g(root, &["status", "--porcelain"]), "");
+        let backup = fs::read_dir(root.join(".git"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|item| {
+                let name = item.file_name();
+                name.to_string_lossy().starts_with("sdh-activation-retry-")
+                    && item.path().join(address(TODO)).is_file()
+            })
+            .expect("the local journals are kept");
+        for file in [TODO, DONE] {
+            let kept = fs::read_to_string(backup.path().join(address(file))).unwrap();
+            assert_eq!(kept, journal(file, "local"));
+        }
     }
 
     #[test]

@@ -2207,6 +2207,18 @@ fn compact_chronology_restarts_from_published_files_without_an_origin() {
                 del: false,
             },
         );
+        // T-000355: the journal of a file deleted long before the restart.
+        const GONE: &str = "docs/InOutBox/inbox/peer/ANNOUNCE-001_gone.md";
+        let mut tombstone = ClockLedger::new(GONE);
+        tombstone.stamp(
+            FILE_KEY,
+            ClockEntry {
+                h: String::new(),
+                t: 41,
+                src: "w:gone".into(),
+                del: true,
+            },
+        );
         let patch = |rel: &str, content: Vec<u8>| FileChange {
             rel_path: rel.into(),
             content: Some(FileContent::Bytes(content)),
@@ -2218,6 +2230,7 @@ fn compact_chronology_restarts_from_published_files_without_an_origin() {
                     "chronology": 2, "activated_at": "2026-12-01T00:00:00Z", "baseline_commit": old,
                 })).unwrap()),
                 patch(&ledger_path(PATH), journal.serialize().unwrap().into_bytes()),
+                patch(&ledger_path(GONE), tombstone.serialize().unwrap().into_bytes()),
                 patch(".sdh/app-versions/owner.json", version.as_bytes().to_vec()),
                 patch(ss::STRUCTURE_REL_PATH, structure),
             ], "unproved old marker", "Fixture", "fixture@example.invalid",
@@ -2233,6 +2246,7 @@ fn compact_chronology_restarts_from_published_files_without_an_origin() {
             parse_protocol(fx.remote_file("dev", PROTOCOL_PATH).unwrap().as_bytes()).unwrap();
         assert_eq!(protocol.chronology, 3, "{:?}", status());
         assert_eq!(protocol.baseline_commit, orphan);
+        assert_eq!(fx.remote_file("dev", &ledger_path(GONE)), None);
         let new = compact_ledger_path(PATH).unwrap();
         let text = fx.remote_file("dev", &new).unwrap();
         let entry = ClockLedger::parse_at(text.as_bytes(), &new)
@@ -4174,7 +4188,14 @@ fn a_settled_shared_project_rests_until_a_teammate_pushes() {
             .map(|branch| (branch.to_owned(), fx.remote_rev(branch).unwrap()))
             .into();
         let repo = name.clone();
-        quiet::observe(vec![quiet::PublishedHeads { repo, heads }]);
+        quiet::observe(
+            &fx.main_db,
+            vec![quiet::PublishedHeads {
+                repo,
+                heads: Some(heads),
+                public: None,
+            }],
+        );
     };
     let ran = || {
         let ran = std::cell::Cell::new(false);
@@ -4271,6 +4292,72 @@ fn a_rule_without_a_journal_still_reaches_the_participant() {
     }
     w.sync_helper();
     assert_eq!(w.helper_file(RULE), text);
+}
+
+/// T-000354: a participant whose checkout already has the owner's next rule
+/// delivers to dev. The rule is not theirs to publish, and its journal without
+/// it would describe content dev does not have.
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn a_rule_journal_travels_only_with_the_rule() {
+    use crate::sync::edit_clocks::{
+        compact_ledger_path, value_hash, ClockEntry, ClockLedger, FILE_KEY,
+    };
+
+    const RULE: &str = "docs/sdh_skills/sdh-debugging.md";
+    let w = World::new();
+    w.join();
+    let fx = &w.fx;
+    let root = &fx.helper_dir;
+    let journal = compact_ledger_path(RULE).unwrap();
+    let text = "# The owner's new debugging rule\n";
+    let mut ledger = ClockLedger::parse_at(w.helper_file(&journal).as_bytes(), &journal).unwrap();
+    ledger.stamp(
+        FILE_KEY,
+        ClockEntry {
+            h: value_hash(text.as_bytes()),
+            t: chrono::Utc::now().timestamp() + 60,
+            src: "w:owner".into(),
+            del: false,
+        },
+    );
+    write(root, RULE, text);
+    write(root, &journal, &ledger.serialize().unwrap());
+    write(
+        root,
+        ".sdh/app-versions/helper.json",
+        "{\"app_version\":\"9.9.9\"}\n",
+    );
+    g(root, &["fetch", "-q", "origin"]);
+    let dev = g(root, &["rev-parse", "origin/dev"]);
+    for (role, login, publishes) in [
+        (ss::Role::Contributor, "helper", false),
+        (ss::Role::Main, "Owner", true),
+    ] {
+        let mut diags = Vec::new();
+        let sent = worktree_commit_on_tip(
+            &gb(),
+            root,
+            &dev,
+            &plumb_pathspec(role, login, true),
+            login,
+            &[],
+            &Some(Default::default()),
+            &Default::default(),
+            false,
+            &mut diags,
+        )
+        .unwrap()
+        .expect("something to deliver");
+        assert!(diags.is_empty(), "{diags:?}");
+        let changed = g(root, &["diff", "--name-only", &dev, &sent]);
+        let has = |path: &str| changed.lines().any(|line| line == path);
+        assert_eq!(
+            (has(RULE), has(&journal)),
+            (publishes, publishes),
+            "{login}: {changed}"
+        );
+    }
 }
 
 /// An older SDH published a note without its journal. Every branch holds the same
@@ -6727,18 +6814,22 @@ fn a_shared_announcement_waits_for_every_participants_marker() {
     )
     .unwrap();
 
-    w.sync_owner(); // delivers to the shared inbox + the legacy projection
+    w.sync_owner(); // delivers to the shared inbox
     w.sync_helper(); // dev → the helper's tree
     assert!(
         w.helper_file("docs/InOutBox/inbox/ms/ANNOUNCE-001_break.md")
             .contains("ANNOUNCE-001"),
         "the body must reach every participant through dev"
     );
-    assert!(
-        w.helper_file("docs/microservice-announcements/Ms/ANNOUNCE-001_break.md")
-            .contains("ANNOUNCE-001"),
-        "the transition dual-write projects onto the legacy path"
-    );
+    // T-000336: no second copy at the legacy path. The owner still has one an
+    // older version wrote.
+    const LEGACY: &str = "docs/microservice-announcements/Ms/ANNOUNCE-001_break.md";
+    assert_eq!(w.helper_file(LEGACY), "");
+    let delivered = w.owner_file("docs/InOutBox/inbox/ms/ANNOUNCE-001_break.md");
+    write(&w.fx.main_dir, LEGACY, &delivered);
+    w.sync_owner(); // published long ago, as the older version did
+    w.sync_helper();
+    assert_eq!(w.helper_file(LEGACY), delivered);
 
     // The helper's agent acknowledges — an empty marker named by its login.
     drop_marker(&announce_ack_dir(&w.fx.helper_dir, "ms"), "helper");
@@ -6774,10 +6865,10 @@ fn a_shared_announcement_waits_for_every_participants_marker() {
         .helper_file("docs/InOutBox/inbox/ms/ANNOUNCE-001_break.md")
         .is_empty());
     assert!(!announce_ack_dir(&w.fx.helper_dir, "ms").exists());
-    assert!(
-        w.helper_file("docs/microservice-announcements/Ms/ANNOUNCE-001_break.md")
-            .is_empty(),
-        "the legacy projection retires with the pair"
+    assert_eq!(
+        w.owner_file(LEGACY),
+        "",
+        "the old copy retires with the pair"
     );
 
     // Idempotent: a repeated sync resurrects neither the body nor a marker.

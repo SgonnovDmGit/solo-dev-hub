@@ -106,6 +106,13 @@ pub fn broadcast_codex_to_consumer(
         };
 
         let src = codex_base.join(&source_path);
+        if !sync::is_project_folder(&codex_name) {
+            outcome.errors.push(
+                SyncIssue::new(Code::CopyFailed, codex_repo.display_name())
+                    .detail(format!("unusable folder name {codex_name:?}")),
+            );
+            continue;
+        }
         let dst = consumer_base.join("docs").join("codex").join(&codex_name);
         match sync::mirror_dir(&src, &dst) {
             Ok(o) => {
@@ -352,6 +359,33 @@ mod tests {
         fs::create_dir_all(src.join("guide")).unwrap();
         fs::write(src.join("intro.md"), "intro").unwrap();
         fs::write(src.join("guide/style.md"), "style").unwrap();
+    }
+
+    /// T-000342: the inbox is mirrored with pruning, so a name that climbs out
+    /// of `docs/codex/` would clear the consumer's repository.
+    #[test]
+    fn a_codex_name_cannot_leave_the_inbox() {
+        let db = make_db();
+        let tmp = TempDir::new().unwrap();
+        let codex = db.create_project("../..", None, "codex").unwrap();
+        let consumer = db.create_project("Consumer", None, "standard").unwrap();
+        let source = tmp.path().join("codex");
+        let target = tmp.path().join("consumer");
+        seed_practices(&source, "practices");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("code.txt"), "mine").unwrap();
+        for (path, project) in [(&source, codex.id), (&target, consumer.id)] {
+            let path = path.to_str().unwrap();
+            db.insert_local_repository(path, path, Some(project), Some("server"))
+                .unwrap();
+        }
+
+        let out = broadcast_codex_to_consumer(&db, codex.id, consumer.id);
+
+        assert_eq!((out.copied, out.pruned), (0, 0));
+        assert!(!out.errors.is_empty());
+        assert_eq!(fs::read_to_string(target.join("code.txt")).unwrap(), "mine");
+        assert!(!target.join("intro.md").exists());
     }
 
     #[test]

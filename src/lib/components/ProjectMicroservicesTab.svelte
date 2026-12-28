@@ -1,21 +1,21 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { listen } from '@tauri-apps/api/event';
-  import { sharedStates } from '$lib/stores/shared';
   import { selectedProjectId, currentScreen, addToast } from '$lib/stores/ui';
   import { tStore } from '$lib/i18n';
   import {
     connectMicroservice, disconnectMicroservice, listProjectMicroservices,
     listMicroserviceProjects, serverRepoOfMicroservice,
     connectCodex, listConnectedCodices, listCodexProjects,
-    listPeerChannels, addPeerLink, removePeerLink,
+    listPeerLinks, addPeerLink, removePeerLink,
   } from '$lib/api/tauri-commands';
   import { allRepos } from '$lib/stores/repos';
   // T-000201: the dialog compares project types, so it needs the project list.
   import { projects } from '$lib/stores/projects';
   import PeerLinkDialog from './PeerLinkDialog.svelte';
   import RemoteReqConnections from './RemoteReqConnections.svelte';
-  import { type Project, type Repository, type PeerChannelInfo } from '$lib/types';
+  import { peerLinkRows } from '$lib/utils/peer-links';
+  import { type Project, type Repository, type PeerLink } from '$lib/types';
 
   interface Props {
     project: Project;
@@ -80,20 +80,15 @@
   // T-000193: peer channels of this project. Every pair is an explicit link —
   // sharing a role opens nothing — so every row here can be unlinked, and a new
   // one is declared through the dialog.
-  let peerChannels = $state<PeerChannelInfo[]>([]);
+  let peerLinks = $state<PeerLink[]>([]);
+  const peerChannels = $derived(peerLinkRows(peerLinks, project.id, $allRepos, $projects));
   let linkDialogOpen = $state(false);
 
-  let peerRequest = 0;
   async function loadPeers() {
-    if (!project) return;
-    const id = project.id;
-    const ticket = ++peerRequest;
-    const current = () => ticket === peerRequest && id === project.id;
     try {
-      const rows = await listPeerChannels(id);
-      if (current()) peerChannels = rows;
+      peerLinks = await listPeerLinks();
     } catch (err) {
-      if (current()) addToast(String(err), 'error');
+      addToast(String(err), 'error');
     }
   }
 
@@ -143,17 +138,8 @@
     }
   });
 
-  $effect(() => {
-    void project.id;
-    peerChannels = [];
-    return () => { peerRequest++; };
-  });
-
-  $effect(() => {
-    void $sharedStates;
-    void loadPeers();
-  });
   onMount(() => {
+    void loadPeers();
     const stop = listen('shared-data-imported', () => { void loadPeers(); })
       .catch(() => undefined);
     return () => { void stop.then(fn => fn?.()); };

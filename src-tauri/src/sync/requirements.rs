@@ -220,7 +220,8 @@ pub enum RenameOutcome {
 }
 
 pub fn replay_rename_in_dir(parent: &Path, old: &str, new: &str) -> Result<RenameOutcome, String> {
-    if old == new || old.is_empty() || new.is_empty() {
+    let usable = |name| super::is_project_folder(name);
+    if old == new || !usable(old) || !usable(new) {
         return Ok(RenameOutcome::NoOp);
     }
     let old_dir = parent.join(old);
