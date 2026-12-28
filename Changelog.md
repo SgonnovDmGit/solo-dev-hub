@@ -2,7 +2,7 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Changelog.ru.md](Changelog.ru.md).
 
-## [Unreleased]
+## [1.26.10] — 2026-12-28
 
 ### Changed
 - Announcements are no longer copied to the old folders of shared repositories (`server-announcements`, `microservice-announcements`). Copies already there disappear when their exchange closes (T-000336).

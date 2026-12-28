@@ -2,7 +2,7 @@
 
 Формат: [Keep a Changelog](https://keepachangelog.com/)
 
-## [Unreleased]
+## [1.26.10] — 2026-12-28
 
 ### Изменено
 - Анонсы больше не копируются в старые папки общих репозиториев (`server-announcements`, `microservice-announcements`). Уже лежащие там копии исчезнут, когда закроется их обмен (T-000336).
