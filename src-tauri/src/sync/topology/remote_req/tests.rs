@@ -452,6 +452,7 @@ fn remote_req_exchange_transfers_under_the_sdh_account() {
     assert_eq!(list(db, fx.p).unwrap()[0].status, "revoked");
 }
 
+#[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
 #[test]
 fn shared_confirmation_closes_without_removing_a_previous_generation_marker() {
     let ExchangeFixture {
@@ -636,6 +637,7 @@ fn shared_confirmation_closes_without_removing_a_previous_generation_marker() {
     assert_eq!(marker_bytes(), marker.as_bytes());
 }
 
+#[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
 #[test]
 fn revoke_cleanup_audience_drift_then_explicit_reapproval() {
     let ExchangeFixture { a, b, parent, ms, p, m, remote_project, base, ms_link, .. } = exchange_fixture();
@@ -909,6 +911,7 @@ fn revoke_cleanup_audience_drift_then_explicit_reapproval() {
 }
 
 
+#[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
 #[test]
 fn revoke_cleanup_without_the_canonical_edge_or_peer_access() {
     let ExchangeFixture { a, b, parent, p, m, .. } = exchange_fixture();
@@ -959,6 +962,7 @@ fn revoke_cleanup_without_the_canonical_edge_or_peer_access() {
     assert!(git_sync::rev_parse(&git(), b.bare.path(), exchange_ref()).unwrap().is_none());
 }
 
+#[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
 #[test]
 fn isolated_remote_launcher_two_installs() {
     let ExchangeFixture {
@@ -1255,6 +1259,7 @@ fn isolated_remote_launcher_two_installs() {
     );
 }
 
+#[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
 #[test]
 fn enrolled_third_checkout_sends_and_receives_only_the_bound_remote_req() {
     enrolled_third_checkout(Visibility::Private);

@@ -4947,6 +4947,7 @@ fn owner_off_the_dev_branch_still_sees_and_prunes_join_requests() {
     assert_eq!(g(&fx.main_dir, &["branch", "--show-current"]), "feature");
 }
 
+#[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
 #[test]
 fn owner_on_clean_dev_behind_a_published_join_request_can_see_and_approve_it() {
     let fx = two_installs();
@@ -7529,6 +7530,7 @@ fn only_a_fresh_owner_pass_activates_chronology_once() {
 /// T-000266: the activation commit carries the protocol file and the
 /// baseline-stamped ledgers onto dev, and the gate blocks until every
 /// participant publishes a chronology-capable version.
+#[ignore = "spawns git: slow on Windows; run with --include-ignored (CI does)"]
 #[test]
 fn activation_writes_protocol_and_baseline_ledgers() {
     let fx = two_installs();
