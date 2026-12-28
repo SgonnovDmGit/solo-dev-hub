@@ -81,6 +81,12 @@ jobs:
           name: windows
           path: dist-ci/windows/
           if-no-files-found: error
+      # Only here: the runner is the owner's computer. Last, so that the packages
+      # are available while the tests run. A failure still stops the release.
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
+        shell: powershell
+        env:
+          CARGO_BUILD_JOBS: 3
 
   macos:
     # Packages only, for releases and rehearsals: the full suite runs on Linux,
