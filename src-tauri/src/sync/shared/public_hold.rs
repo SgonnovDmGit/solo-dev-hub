@@ -66,6 +66,13 @@ pub(crate) fn held_on(conn: &Connection, github_name: &str) -> rusqlite::Result<
         .is_some_and(|known| known.public && !known.allowed))
 }
 
+pub(super) fn is_public(db: &AppDb, github_name: &str) -> bool {
+    load(&db.conn.lock().unwrap())
+        .ok()
+        .and_then(|all| all.get(&key(github_name)).cloned())
+        .is_some_and(|known| known.public)
+}
+
 /// An unreadable database holds: it cannot prove that publishing is allowed.
 pub(crate) fn held(db: &AppDb, github_name: Option<&str>) -> bool {
     github_name.is_some_and(|name| held_on(&db.conn.lock().unwrap(), name).unwrap_or(true))

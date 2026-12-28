@@ -6,6 +6,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Chang
 
 ### Added
 - If a shared repository becomes public on GitHub, SDH stops sending tasks, bugs, requirements and other documents there until the owner agrees. The status line offers to keep sending; participants wait for the owner's decision. Switching shared mode off meanwhile sends only the removal of `.sdh/`, not local commits (T-000345).
+- The owner's InOutBox links between shared repositories reach the participants by themselves: they no longer have to be repeated on every computer. A participant gets a link only when both repositories are already in their SDH; the names are not published. Links made by hand stay, and a link removed by hand does not come back until the owner links the pair again (T-000351).
 
 ### Fixed
 - A new link between peer repositories appears in the project at once. The list used to wait for a check of all published branches, and background events kept discarding the result (T-000350).

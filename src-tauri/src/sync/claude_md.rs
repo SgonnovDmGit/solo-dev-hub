@@ -477,6 +477,7 @@ mod tests {
             microservices: vec![],
             topology: None,
             public_ok: false,
+            peers: Vec::new(),
             participants: participants
                 .iter()
                 .map(|(l, b)| Participant {

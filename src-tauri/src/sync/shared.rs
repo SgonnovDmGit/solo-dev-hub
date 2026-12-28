@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 mod activation_retry;
 pub(super) mod exchange;
+pub(in crate::sync) mod inherited_peers;
 mod leftovers;
 mod maintenance;
 pub(crate) mod public_hold;
@@ -6926,6 +6927,15 @@ fn phase_a_foreign(
                             .target(STRUCTURE_REL_PATH)
                             .detail(e),
                     );
+                }
+                if ss::derive_role(Some(&s), Some(login)) == Some(Role::Contributor) {
+                    if let Err(e) = inherited_peers::apply(db, repo.id, &s) {
+                        pass.issue(
+                            repo_issue(Code::ManagedFileFailed, repo)
+                                .target(STRUCTURE_REL_PATH)
+                                .detail(e),
+                        );
+                    }
                 }
                 if pinned.is_none() && ss::pin_after_accept(db, repo.id, &s).is_ok() {
                     bump_lifecycle_generation(repo.id, root);
@@ -17897,6 +17907,7 @@ mod tests {
             microservices: vec![],
             topology: None,
             public_ok: false,
+            peers: Vec::new(),
             participants: vec![],
         }
     }
@@ -21577,6 +21588,7 @@ mod tests {
             microservices: vec![],
             topology: None,
             public_ok: false,
+            peers: Vec::new(),
             participants: vec![
                 ss::Participant {
                     login: "helper".into(),
