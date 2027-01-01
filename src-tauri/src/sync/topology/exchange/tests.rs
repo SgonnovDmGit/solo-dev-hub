@@ -1088,6 +1088,7 @@ fn discovers_from_canonical_bare_objects_and_verifies_non_shared_writer_checkout
         microservices: vec!["Mail".into()],
         participants: Vec::new(),
         topology: Some(fixture.discovery.anchor.pointer.clone()),
+        former: Vec::new(),
         public_ok: false,
         peers: Vec::new(),
     };

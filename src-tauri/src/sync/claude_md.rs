@@ -494,6 +494,7 @@ mod tests {
             }],
             microservices: vec![],
             topology: None,
+            former: Vec::new(),
             public_ok: false,
             peers: Vec::new(),
             participants: participants

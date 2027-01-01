@@ -7,8 +7,8 @@
   import { projects, loadProjects } from '$lib/stores/projects';
   import { currentScreen, selectedRepoId, deployDrillTarget } from '$lib/stores/ui';
   import { loadBugsForRepo as storeLoadBugsForRepo, clearBugs } from '$lib/stores/bugs';
-  import { setRepoLocalPath, cloneRepoTo, getRepoStatsSummary, deleteRepository, setDeployTarget, listTemplateLanguages, initDocsForRepo, updateRepoDescription, listRenamesForRepo, checkGitAvailableForRepo, getAutocommitBranch, setAutocommitBranch, getRepoCurrentBranch, getRepoStructure, listJoinRequests, queuedJoinApprovals, approveJoinRequest, sharedParticipantsActivity, setProjectAutoSync, sharedChronologyStatus } from '$lib/api/tauri-commands';
-  import type { RepoRename, ProjectStructure, JoinRequest, ParticipantActivity, SyncIssue, ChronologyStatus } from '$lib/types';
+  import { setRepoLocalPath, cloneRepoTo, getRepoStatsSummary, deleteRepository, setDeployTarget, listTemplateLanguages, initDocsForRepo, updateRepoDescription, listRenamesForRepo, checkGitAvailableForRepo, getAutocommitBranch, setAutocommitBranch, getRepoCurrentBranch, getRepoStructure, listJoinRequests, queuedJoinApprovals, approveJoinRequest, sharedExchangeHolds, sharedParticipantsActivity, setProjectAutoSync, sharedChronologyStatus } from '$lib/api/tauri-commands';
+  import type { RepoRename, ProjectStructure, JoinRequest, ParticipantActivity, SyncIssue, ChronologyStatus, ExchangeHold } from '$lib/types';
   import { deleteRepoOnGitHub, splitRepoFullName, listBranches, type BranchInfo } from '$lib/api/github';
   import { centerErrorMessage } from '$lib/utils/center-errors';
   import { addToast } from '$lib/stores/ui';
@@ -143,6 +143,9 @@
     }
   }
 
+  // T-000362: why letters of this repo wait.
+  let holds = $state<ExchangeHold[]>([]);
+
   async function loadSharedDetails() {
     const id = repo?.id;
     const read = ++sharedRead;
@@ -154,10 +157,12 @@
       sharedDataRepoId = null;
       structureLoaded = false;
       structureError = requestsError = '';
+      holds = [];
       return;
     }
     const owner = isOwnerInstall;
     await Promise.all([
+      sharedExchangeHolds(id).then(list => { if (current()) holds = list; }, e => console.warn('Exchange state:', e)),
       getRepoStructure(id).then(s => {
         if (current()) { structure = s; structureLoaded = true; structureError = ''; }
       }, e => { if (current()) { structure = null; structureError = String(e); } }),
@@ -178,6 +183,7 @@
     sharedDataRepoId = null;
     structureLoaded = false;
     structureError = requestsError = '';
+    holds = [];
     preflightErrors = [];
   });
 
@@ -896,6 +902,7 @@
           repoId={repo.id}
           shared={sharedState}
           ownerLogin={structure?.main.login ?? null}
+          {holds}
           onRefresh={handleSharedChanged}
         />
         {#if autoSyncHint}
@@ -1018,6 +1025,7 @@
       {#if structureError}<p role="status">{$tStore('shared.structureFailed').replace('{0}', structureError)}</p>{/if}
       {#if requestsError}<p role="status">{$tStore('shared.requestsFailed').replace('{0}', requestsError)}</p>{/if}
       <ParticipantsTab
+        repoId={repo.id}
         rows={participantRows}
         loading={!structureError && (!structureLoaded || (!requestsError && sharedDataRepoId !== repo.id))}
         readFailed={Boolean(structureError || requestsError)}
@@ -1026,6 +1034,7 @@
         onApprove={handleApprove}
         activity={activityMap}
         {chronology}
+        onMembersChanged={handleSharedChanged}
       />
     {:else if activeTab === 'deploy'}
       {#if repo.github_name && repo.deploy_target}

@@ -34,6 +34,7 @@ export const SYNC_ISSUE_CODES = [
   'shared_needs_manual_merge',
   'shared_no_own_branch',
   'shared_pending_approval',
+  'shared_removed',
   'shared_merge_deferred',
   'shared_no_login',
   'shared_clock_degraded',
@@ -97,6 +98,8 @@ export interface SyncResult {
   /** T-000334: repos this manual sync skipped because another operation held them;
    *  `runProjectSync` waits for them and repeats. Always empty for an automatic sync. */
   busy: BusyRepo[];
+  /** T-000362: why letters of these repos are not moving. */
+  holds?: ExchangeHold[];
 }
 
 /** T-000334: one repo a manual sync had to skip (`BusyRepo`). */
@@ -226,6 +229,7 @@ export type SharedStatusCode =
   | 'needs_manual_merge'
   | 'no_own_branch'
   | 'pending_approval'
+  | 'removed'
   | 'shared_no_login';
 
 /** One `.gitignore` line (outside the managed block) that still ignores a shared path. */
@@ -309,6 +313,27 @@ export interface ParticipantActivity {
    * branch; null when unknown (old binary, missing/malformed file).
    */
   app_version: string | null;
+  /** T-000359: their branch is gone from GitHub. */
+  branch_missing: boolean;
+}
+
+/** T-000362: one reason why letters of a repo wait; the text is `shared.hold.<code>`. */
+export interface ExchangeHold {
+  repo_id: number;
+  repo: string;
+  code: string;
+  params: string[];
+  held_secs: number;
+}
+
+/** T-000358: what the owner can choose for a participant (`MemberOptions`). */
+export interface MemberOptions {
+  /** `ready: false` — the owner's branch has to be merged into it first. */
+  branches: { name: string; ready: boolean }[];
+  /** Participants whose version would lose track of a removed one. */
+  outdated: string[];
+  /** Commits of people that only this participant's branch has. */
+  unmerged: number;
 }
 
 export interface StructureParticipant {
@@ -326,4 +351,6 @@ export interface ProjectStructure {
   repos: { github: string; role: string; share_specs?: boolean }[];
   microservices: string[];
   participants: StructureParticipant[];
+  /** T-000358: removed participants; their numbers are never given away. */
+  former?: { login: string; band_start: number }[];
 }

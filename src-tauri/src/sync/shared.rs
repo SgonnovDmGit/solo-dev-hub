@@ -24,19 +24,22 @@ use std::time::{Duration, Instant};
 
 mod activation_retry;
 pub(super) mod exchange;
+pub(crate) mod holds;
 pub(in crate::sync) mod inherited_peers;
 mod leftovers;
 mod maintenance;
+mod members;
 pub(crate) mod public_hold;
 pub(crate) mod quiet;
 pub(super) use maintenance::verify_bound_origin;
 pub(super) mod req_lanes;
+pub use maintenance::ask_to_return;
 #[cfg(test)]
 pub(super) use maintenance::queue_approval as fixture_queue_chronology_approval;
 #[cfg(test)]
 pub(super) use maintenance::{
-    fixture_maintain_at_version, fixture_maintenance_trace, fixture_maintenance_with_fetch,
-    fixture_writer_version_guard,
+    fixture_maintain_at_version, fixture_maintenance_paused, fixture_maintenance_trace,
+    fixture_maintenance_with_fetch, fixture_writer_version_guard,
 };
 #[cfg(test)]
 pub(crate) use maintenance::{maintain_chronology, run_chronology_attempt};
@@ -44,6 +47,7 @@ pub(crate) use maintenance::{
     maintenance_candidates, maintenance_status, resume_verified_projects, run_chronology_observed,
     ChronologyAttempt, ChronologyStatus,
 };
+pub use members::{change_member, member_options};
 pub(in crate::sync) mod edit_history;
 pub(crate) mod inoutbox;
 mod inoutbox_ignore;
@@ -125,6 +129,8 @@ pub enum SharedStatus {
     Blocked,
     NoOwnBranch,
     PendingApproval,
+    /// T-000358: the owner has removed this participant.
+    Removed,
     /// Only ever alone: the repo is not processed at all.
     NoLogin,
 }
@@ -142,6 +148,7 @@ impl SharedStatus {
             SharedStatus::Blocked => "shared_blocked",
             SharedStatus::NoOwnBranch => "no_own_branch",
             SharedStatus::PendingApproval => "pending_approval",
+            SharedStatus::Removed => "removed",
             SharedStatus::NoLogin => "shared_no_login",
         }
     }
@@ -157,6 +164,7 @@ impl SharedStatus {
             SharedStatus::Blocked => Code::SharedNeedsManualMerge,
             SharedStatus::NoOwnBranch => Code::SharedNoOwnBranch,
             SharedStatus::PendingApproval => Code::SharedPendingApproval,
+            SharedStatus::Removed => Code::SharedRemoved,
             SharedStatus::NoLogin => Code::SharedNoLogin,
         }
     }
@@ -2746,6 +2754,8 @@ fn recovered_marker(git: &GitBinary, root: &Path, tip: &str) -> Result<Option<St
 fn enrolled_editors(structure: &ProjectStructure) -> BTreeSet<String> {
     std::iter::once(&structure.main.login)
         .chain(structure.participants.iter().map(|p| &p.login))
+        // What a removed participant wrote is still theirs.
+        .chain(structure.former.iter().map(|p| &p.login))
         .map(|login| login.to_ascii_lowercase())
         .collect()
 }
@@ -2875,6 +2885,7 @@ fn verify_recovered_input_with_proofs(
             "{tip}: input has not received canonical chronology; run SDH sync"
         ));
     }
+    let owner_tip = git_sync::rev_parse(git, root, &remote_ref(&structure.main.dev_branch))?;
     let verify = |tip: &str, scope| {
         edit_history::verify_snapshot(
             git,
@@ -2884,6 +2895,8 @@ fn verify_recovered_input_with_proofs(
             enrolled_editors(structure),
             origin,
             proofs,
+            owner_tip.as_deref(),
+            false,
         )
     };
     let error = match verify(tip, scope.clone()) {
@@ -5229,7 +5242,8 @@ struct RepoPass {
     issues: Vec<SyncIssue>,
     /// No fetch or push of this pass failed.
     net_ok: bool,
-    /// `git fetch` really ran (and succeeded) in this pass.
+    /// The fetched branches are fresh: `git fetch` succeeded in this pass or a
+    /// moment before it.
     fetched: bool,
     force_push_slot: bool,
     /// Lower-cased non-current recipient branches that hold commits that are
@@ -5557,21 +5571,62 @@ fn min_net_interval() -> Duration {
     Duration::from_secs(30)
 }
 
+type NetKey = (NetKind, i64, String);
+
+/// When each slot was taken last, and whether that use is known to have worked.
+static NET_SLOTS: LazyLock<Mutex<HashMap<NetKey, (Instant, bool)>>> =
+    LazyLock::new(Default::default);
+
+fn net_key(kind: NetKind, repo_id: i64, root: &Path) -> NetKey {
+    (kind, repo_id, root.to_string_lossy().into_owned())
+}
+
 /// True (and the slot is taken) when `interval` has passed since the last slot
 /// of this kind for this repo.
 fn net_slot(kind: NetKind, repo_id: i64, root: &Path, interval: Duration) -> bool {
-    static LAST: OnceLock<Mutex<HashMap<(NetKind, i64, String), Instant>>> = OnceLock::new();
-    let map = LAST.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = (kind, repo_id, root.to_string_lossy().into_owned());
-    let mut m = map.lock().unwrap();
+    let mut slots = NET_SLOTS.lock().unwrap();
     let now = Instant::now();
-    match m.get(&key) {
-        Some(t) if now.duration_since(*t) < interval => false,
+    match slots.get(&net_key(kind, repo_id, root)) {
+        Some((at, _)) if now.duration_since(*at) < interval => false,
         _ => {
-            m.insert(key, now);
+            slots.insert(net_key(kind, repo_id, root), (now, false));
             true
         }
     }
+}
+
+/// `git fetch` of the repo's branches; whoever finds the slot taken learns from
+/// it that the branches are fresh.
+fn fetch_noted(git: &GitBinary, repo_id: i64, root: &Path) -> Result<(), git_sync::NetError> {
+    git_sync::fetch_shared_heads(git, root)?;
+    note_fetched(repo_id, root);
+    Ok(())
+}
+
+fn note_fetched(repo_id: i64, root: &Path) {
+    let key = net_key(NetKind::Fetch, repo_id, root);
+    if let Some((_, worked)) = NET_SLOTS.lock().unwrap().get_mut(&key) {
+        *worked = true;
+    }
+}
+
+/// The list of GitHub's branches in this checkout is complete: a branch that
+/// is not there does not exist. A failed or interrupted fetch proves nothing.
+fn branches_received(root: &Path) -> bool {
+    let root = root.to_string_lossy();
+    let slots = NET_SLOTS.lock().unwrap();
+    slots
+        .iter()
+        .any(|((kind, _, at), (_, worked))| *kind == NetKind::Fetch && *at == root && *worked)
+}
+
+/// The slot was refused because the branches have just been received: there is
+/// nothing to ask GitHub for (T-000360). A fetch that failed is no such reason.
+fn just_fetched(repo_id: i64, root: &Path, interval: Duration) -> bool {
+    let slots = NET_SLOTS.lock().unwrap();
+    slots
+        .get(&net_key(NetKind::Fetch, repo_id, root))
+        .is_some_and(|(at, worked)| *worked && at.elapsed() < interval)
 }
 
 fn unix_now() -> i64 {
@@ -6384,7 +6439,8 @@ fn new_pass(repo: &Repository, root: &Path, login: &str) -> RepoPass {
     }
 }
 
-/// `git fetch origin`, unless this repo was fetched less than 30 s ago.
+/// `git fetch origin`, unless this repo was fetched less than 30 s ago: the
+/// background check shares the slot and takes it as often as it can.
 fn fetch_into(git: &GitBinary, pass: &mut RepoPass, mode: FetchMode) {
     let interval = if mode == FetchMode::Explicit {
         Duration::ZERO
@@ -6392,11 +6448,12 @@ fn fetch_into(git: &GitBinary, pass: &mut RepoPass, mode: FetchMode) {
         min_net_interval()
     };
     if !net_slot(NetKind::Fetch, pass.repo.id, &pass.root, interval) {
+        pass.fetched = just_fetched(pass.repo.id, &pass.root, interval);
         return;
     }
     let guard = specs_policy_guard(pass.repo.id);
     let _hold = guard.lock().unwrap();
-    match git_sync::fetch_shared_heads(git, &pass.root) {
+    match fetch_noted(git, pass.repo.id, &pass.root) {
         Ok(()) => {
             pass.fetched = true;
             pass.force_push_slot |= mode == FetchMode::Explicit;
@@ -6968,6 +7025,9 @@ fn phase_a_foreign(
                         mode == FetchMode::Explicit,
                     ) {
                         Ok(true) => pass.note(SharedStatus::PendingApproval, ""),
+                        Ok(false) if maintenance::removed(git, &pass) => {
+                            pass.note(SharedStatus::Removed, "")
+                        }
                         Ok(false) => {}
                         Err(e) => {
                             let code = if ["Auth: ", "Network: ", "Timeout: "]
@@ -7760,6 +7820,16 @@ fn history_version_blockers(
     Ok(blockers)
 }
 
+/// What the published branches need before anybody can rely on them.
+#[derive(Clone, Default)]
+struct HistoryRepair {
+    pinned: BTreeMap<String, String>,
+    /// Commits ready to publish: the next tip, its branch, the tip it replaces.
+    updates: Vec<(String, String, String)>,
+    /// What stays without a proof.
+    diagnostic: Option<String>,
+}
+
 /// Reconcile published snapshots before the usual merge/import path.
 /// A repair is a fast-forward on each fetched branch, not a publication of
 /// the local checkout. The next pass consumes those commits normally.
@@ -7768,11 +7838,52 @@ fn repair_published_history(
     git: &GitBinary,
     pass: &mut RepoPass,
 ) -> Result<bool, String> {
+    let repair = plan_history_repair(db, git, pass)?;
+    let root = &pass.root;
+    if repair.updates.is_empty() {
+        return repair.diagnostic.map_or(Ok(false), Err);
+    }
+    for (branch, tip) in &repair.pinned {
+        if git_sync::rev_parse(git, root, &remote_ref(branch))?.as_deref() != Some(tip.as_str()) {
+            return Err(format!(
+                "{branch}: history changed while preparing repair; retry after fetch"
+            ));
+        }
+    }
+    let refs: Vec<_> = repair
+        .updates
+        .iter()
+        .map(|(next, branch, tip)| (next.as_str(), branch.as_str(), Some(tip.as_str())))
+        .collect();
+    let results =
+        git_sync::push_refs_checked_atomic(git, root, REMOTE, &refs).map_err(|e| e.to_string())?;
+    if results.len() != refs.len()
+        || results
+            .iter()
+            .any(|(_, outcome)| !matches!(outcome, PushOutcome::Pushed | PushOutcome::UpToDate))
+    {
+        return Err("a fetched branch refused history repair; retry after fetch".into());
+    }
+    if let Some(e) = repair.diagnostic {
+        report_clock_diags(pass, vec![e]);
+        pass.activation_hold = true;
+    }
+    Ok(true)
+}
+
+/// Reads commits and adds Git objects, moves nothing: no repository lock is
+/// needed. A long history is read one portion per call.
+fn plan_history_repair(
+    db: &AppDb,
+    git: &GitBinary,
+    pass: &RepoPass,
+) -> Result<HistoryRepair, String> {
+    let nothing = || Ok(HistoryRepair::default());
     if !pass.fetched || !pass.net_ok || pass.role != Some(Role::Main) {
-        return Ok(false);
+        return nothing();
     }
     let Some(structure) = pass.structure.as_ref() else {
-        return Ok(false);
+        return nothing();
     };
     let root = &pass.root;
     let dev_branch = &structure.main.dev_branch;
@@ -7785,36 +7896,28 @@ fn repair_published_history(
             .iter()
             .any(|branch| same_branch(branch, dev_branch))
     {
-        return Ok(false);
+        return nothing();
     }
     let Some(dev) = git_sync::rev_parse(git, root, &remote_ref(dev_branch))? else {
-        return Ok(false);
+        return nothing();
     };
     let Some(marker) = protocol_blob(git, root, &dev)? else {
-        return Ok(false);
+        return nothing();
     };
     let mut protocol = crate::sync::edit_clocks::parse_protocol(&cat_blob(git, root, &marker)?)?;
     let v2 = protocol.chronology >= RECOVERED_CHRONOLOGY_VERSION;
     if !v2 && !history_replay_available(git, root, &dev, &structure.main.login)? {
-        return Ok(false);
+        return nothing();
     }
     let trusted = activation_structure(db, git, &pass.repo, root, &dev, structure)?;
-    let mut pinned = BTreeMap::from([(dev_branch.clone(), dev.clone())]);
-    for participant in &trusted.participants {
-        if !pass
-            .recipients
-            .iter()
-            .any(|branch| same_branch(branch, &participant.branch))
-        {
+    let mut pinned = maintenance::pin_enrolled(git, root, &trusted)?;
+    pinned.insert(dev_branch.clone(), dev.clone());
+    for branch in pinned.keys() {
+        if !pass.recipients.iter().any(|b| same_branch(b, branch)) {
             return Err(format!(
-                "{}: enrolled branch is not an authorized repair recipient",
-                participant.branch
+                "{branch}: enrolled branch is not an authorized repair recipient"
             ));
         }
-        let Some(tip) = git_sync::rev_parse(git, root, &remote_ref(&participant.branch))? else {
-            return Err(format!("{}: missing fetched history", participant.branch));
-        };
-        pinned.insert(participant.branch.clone(), tip);
     }
     let origin =
         edit_history::ActivationOrigin::find(git, root, &dev, &marker, &trusted.main.login)?;
@@ -7823,10 +7926,7 @@ fn repair_published_history(
     } else {
         history_version_blockers(git, root, &trusted, &pinned)?
     };
-    let enrolled = std::iter::once(&trusted.main.login)
-        .chain(trusted.participants.iter().map(|p| &p.login))
-        .map(|login| login.to_ascii_lowercase())
-        .collect::<BTreeSet<_>>();
+    let enrolled = enrolled_editors(&trusted);
     let tips = pinned.values().cloned().collect::<BTreeSet<_>>();
     // Rule/codex content still goes through its owner/proposal authority;
     // participant ancestry does not confer canonical writer rights.
@@ -7911,7 +8011,7 @@ fn repair_published_history(
     };
     // The same published tips need the same repair. Without this every sync
     // had to keep, or read again, the whole history just to learn that there
-    // is nothing to do (T-000352).
+    // is nothing to do (T-000352), or what stands in the way (T-000361).
     type Settled = (
         PathBuf,
         BTreeMap<String, String>,
@@ -7919,7 +8019,8 @@ fn repair_published_history(
         BTreeSet<String>,
         edit_history::ActivationOrigin,
     );
-    static SETTLED: LazyLock<Mutex<HashSet<Settled>>> = LazyLock::new(Default::default);
+    type Plans = HashMap<Settled, (HistoryRepair, Instant)>;
+    static SETTLED: LazyLock<Mutex<Plans>> = LazyLock::new(Default::default);
     const MAX_SETTLED: usize = 512;
     let settled = v2.then(|| {
         (
@@ -7930,11 +8031,13 @@ fn repair_published_history(
             origin.clone(),
         )
     });
-    if settled
-        .as_ref()
-        .is_some_and(|key| SETTLED.lock().unwrap().contains(key))
-    {
-        return Ok(false);
+    if let Some(key) = &settled {
+        if let Some((known, at)) = SETTLED.lock().unwrap().get(key) {
+            let nothing_to_do = known.updates.is_empty() && known.diagnostic.is_none();
+            if nothing_to_do || at.elapsed() < edit_history::REFUSAL_KEPT {
+                return Ok(known.clone());
+            }
+        }
     }
     let mut holds = BTreeSet::new();
     for (branch, tip) in &pinned {
@@ -7959,7 +8062,7 @@ fn repair_published_history(
             now,
             Some(&origin),
             v2 || upgrade,
-            upgrade.then_some(dev.as_str()),
+            (upgrade || origin.compact()).then_some(dev.as_str()),
             Some(&local_writer),
         )?;
         let blocked = !planned.holds.is_empty();
@@ -7988,7 +8091,7 @@ fn repair_published_history(
             SDH_COMMIT_NAME,
             SDH_COMMIT_EMAIL,
         )? {
-            updates.push((next, branch, tip));
+            updates.push((next, branch.clone(), tip.clone()));
         }
     }
     let diagnostic = (!holds.is_empty()).then(|| {
@@ -7998,44 +8101,19 @@ fn repair_published_history(
         }
         details.join("; ")
     });
-    if updates.is_empty() {
-        if let Some(e) = diagnostic {
-            return Err(e);
+    let repair = HistoryRepair {
+        pinned,
+        updates,
+        diagnostic,
+    };
+    if let Some(key) = settled {
+        let mut known = SETTLED.lock().unwrap();
+        if known.len() >= MAX_SETTLED {
+            known.clear();
         }
-        if let Some(key) = settled {
-            let mut known = SETTLED.lock().unwrap();
-            if known.len() >= MAX_SETTLED {
-                known.clear();
-            }
-            known.insert(key);
-        }
-        return Ok(false);
+        known.insert(key, (repair.clone(), Instant::now()));
     }
-    for (branch, tip) in &pinned {
-        if git_sync::rev_parse(git, root, &remote_ref(branch))?.as_deref() != Some(tip.as_str()) {
-            return Err(format!(
-                "{branch}: history changed while preparing repair; retry after fetch"
-            ));
-        }
-    }
-    let refs: Vec<_> = updates
-        .iter()
-        .map(|(next, branch, tip)| (next.as_str(), branch.as_str(), Some(tip.as_str())))
-        .collect();
-    let results =
-        git_sync::push_refs_checked_atomic(git, root, REMOTE, &refs).map_err(|e| e.to_string())?;
-    if results.len() != refs.len()
-        || results
-            .iter()
-            .any(|(_, outcome)| !matches!(outcome, PushOutcome::Pushed | PushOutcome::UpToDate))
-    {
-        return Err("a fetched branch refused history repair; retry after fetch".into());
-    }
-    if let Some(e) = diagnostic {
-        report_clock_diags(pass, vec![e]);
-        pass.activation_hold = true;
-    }
-    Ok(true)
+    Ok(repair)
 }
 
 /// Recheck the pass generation under the policy guard before advancing refs
@@ -11783,20 +11861,13 @@ fn activation_delivery(
                         marker,
                         &structure.main.login,
                     )?;
-                    let tips = structure
-                        .participants
-                        .iter()
-                        .map(|p| {
-                            git_sync::rev_parse(git, root, &remote_ref(&p.branch))?.ok_or_else(
-                                || format!("{rel}: {} has no fetched occurrence history", p.branch),
-                            )
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
+                    let tips = maintenance::pin_enrolled(git, root, structure)
+                        .map_err(|e| format!("{rel}: {e}"))?;
                     changes.extend(edit_history::recovery_changes(
                         git,
                         root,
                         tip,
-                        tips.into_iter()
+                        tips.into_values()
                             .chain([published_dev.to_owned(), tip.to_owned()])
                             .collect(),
                         vec![rel.clone(), CLOCKS_DIR.into()],
@@ -11967,6 +12038,17 @@ fn push_recipients(
             }
         };
         if remote.is_none() && pass.missing_published_dev.as_deref() == Some(&b) {
+            continue;
+        }
+        // Someone else's branch that is gone from GitHub is theirs to restore.
+        let foreign = |s: &ProjectStructure| {
+            let mut others = s.participants.iter();
+            pass.role == Some(Role::Main) && others.any(|p| same_branch(&p.branch, &b))
+        };
+        if remote.is_none()
+            && branches_received(&root)
+            && pass.structure.as_ref().is_some_and(foreign)
+        {
             continue;
         }
         fetched_tips.insert(b.clone(), remote.clone());
@@ -14872,10 +14954,7 @@ fn activate_chronology_checked(
     let published_tips = std::iter::once(dev_tip.clone())
         .chain(snapshot.iter().skip(1).step_by(2).flatten().cloned())
         .collect();
-    let enrolled = std::iter::once(&trusted.main.login)
-        .chain(trusted.participants.iter().map(|p| &p.login))
-        .map(|login| login.to_ascii_lowercase())
-        .collect();
+    let enrolled = enrolled_editors(&trusted);
     let replay_before_activation =
         residue.is_some() || version_gte(env!("CARGO_PKG_VERSION"), HISTORY_REPAIR_MIN_VERSION);
     let mut changes = if replay_before_activation {
@@ -15412,6 +15491,7 @@ pub fn participants_activity(
         app_version: version_of(&structure.main.login),
         last_at: dev_last(&structure.main.login),
         login: structure.main.login.clone(),
+        branch_missing: false,
     });
     seen.insert(structure.main.login.to_ascii_lowercase());
     for p in &structure.participants {
@@ -15427,6 +15507,11 @@ pub fn participants_activity(
                 .flatten(),
             last_at: last.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
             login: p.login.clone(),
+            branch_missing: branches_received(root)
+                && matches!(
+                    git_sync::rev_parse(git, root, &remote_ref(&p.branch)),
+                    Ok(None)
+                ),
         });
     }
     // A pending helper also publishes its version file — its login has a file
@@ -15439,6 +15524,7 @@ pub fn participants_activity(
             app_version: Some(version.clone()),
             last_at: dev_last(login_lower),
             login: login_lower.clone(),
+            branch_missing: false,
         });
     }
     Ok(rows)

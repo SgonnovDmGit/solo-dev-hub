@@ -10,17 +10,31 @@ use crate::sync::edit_clocks::{
 use crate::sync::heading_occurrences::{self, Occurrence, OccurrenceEdit};
 use crate::sync::merge_by_id::{kind_for_path, merge_shared_file_projection, parse, Line};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Instant;
 
-pub(super) const BATCH_COMMITS: usize = 200;
+const BATCH_COMMITS: usize = 200;
 pub(super) const REPLAY_PENDING: &str = "shared edit history pending; checked";
 pub(super) const SEED_HOLD: &str = "activation observation needs a v2 repair";
 pub(super) const COMPACT_SUBJECT: &str = "chore(sdh-sync): compact edit-clock journals";
 pub(super) const COMPACT_RECOVERY_SUBJECT: &str = "chore(sdh-sync): recover compact chronology";
 const LEGACY_CLOSURE_SOURCE: &str = "z:legacy-closure:";
+
+#[cfg(test)]
+thread_local! {
+    pub(in crate::sync) static TEST_BATCH: std::cell::Cell<usize> = const { std::cell::Cell::new(BATCH_COMMITS) };
+    /// Full checks of a commit made by this thread.
+    pub(in crate::sync) static TEST_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn batch_commits() -> usize {
+    #[cfg(test)]
+    return TEST_BATCH.get();
+    #[cfg(not(test))]
+    BATCH_COMMITS
+}
 
 pub(super) fn is_recovered_entry(entry: &ClockEntry) -> bool {
     entry.src.starts_with("m:") || entry.src.starts_with(LEGACY_CLOSURE_SOURCE)
@@ -36,6 +50,22 @@ pub(super) struct HistoryCommit {
     pub(super) subject: String,
     pub(super) participant: String,
     pub(super) changes: BTreeMap<String, Change>,
+    /// Files a merge left different from some of its parents.
+    merged: BTreeMap<String, Merged>,
+}
+
+#[derive(Debug, Default)]
+struct Merged {
+    /// The file in each of those parents.
+    before: Vec<Option<GitBlob>>,
+    after: Option<GitBlob>,
+}
+
+impl Merged {
+    fn regular(&self) -> bool {
+        let mut blobs = self.before.iter().chain([&self.after]).flatten();
+        blobs.all(|blob| matches!(blob.mode.as_str(), "100644" | "100755"))
+    }
 }
 
 #[derive(Debug)]
@@ -539,6 +569,63 @@ fn adopt_published(path: &str, ledger: &mut ClockLedger, copies: &[ClockLedger])
     }
 }
 
+/// The old versions of a document worth looking into: those that hold a winning
+/// value it does not show. Going through all of them took a minute on a file
+/// with a thousand edits. `None`: any of them may be needed.
+fn needed_blobs(
+    path: &str,
+    evidence: &RecoveredPath,
+    content: Option<&[u8]>,
+    ledger: &ClockLedger,
+    baseline: Option<&ClockLedger>,
+    now: i64,
+) -> Result<Option<BTreeSet<String>>, String> {
+    if kind_for_path(path).is_none() {
+        return Ok(None);
+    }
+    let content = content.unwrap_or_default();
+    let mut needed = BTreeSet::new();
+    for key in RecoveredPath::unbound_keys(path, content, ledger, now, false)? {
+        let entry = &ledger.entries[&key];
+        let settled =
+            entry.src == "initial" && baseline.and_then(|known| known.get(&key)) != Some(entry);
+        if entry.del || settled {
+            continue;
+        }
+        let event = evidence.winners.get(&key).filter(|e| e.entry == *entry);
+        match event.and_then(|e| e.value_blob.clone()) {
+            Some(blob) => _ = needed.insert(blob),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(needed))
+}
+
+/// Does this copy of a document show what the chronology decided about `key`?
+fn carries(copy: &ClockLedger, key: &str, entry: &ClockEntry) -> bool {
+    let shown = copy.get(key);
+    if entry.del {
+        return shown.is_none();
+    }
+    // The fields of a row are decided one by one, so its whole text is not.
+    let composed = key.starts_with("r:") && row_of_field(key).is_none();
+    key == STRUCTURE_KEY || shown.is_some_and(|value| composed || value.h == entry.h)
+}
+
+/// The rows, headings and notes of a document nobody ever stamped.
+fn unstamped(
+    path: &str,
+    content: Option<&[u8]>,
+    ledger: &ClockLedger,
+) -> Result<BTreeSet<String>, String> {
+    let observed = committed_edit_delta(path, None, content, (b"", b""), 0)?;
+    let keys = observed.entries.keys();
+    Ok(keys
+        .filter(|key| key.as_str() != STRUCTURE_KEY && ledger.get(key).is_none())
+        .map(|key| key_group(key).to_owned())
+        .collect())
+}
+
 /// Where history cannot prove a value, keep the published one instead of
 /// refusing the whole repository. Only the unproved entries are settled.
 fn settle_published(
@@ -564,9 +651,19 @@ fn settle_published(
         let Some(first) = unbound.first() else {
             return Ok(projected);
         };
+        // A row cannot return to a heading that is gone: both come back.
+        let headings = unbound.iter().filter_map(|key| {
+            let section = &ledger.get(key).filter(|_| key.ends_with(".s"))?.h;
+            let mut known = copies.iter().flat_map(|copy| copy.entries.keys());
+            known.find(|key| {
+                let name = key.strip_prefix("h:");
+                name.is_some_and(|name| value_hash(name.as_bytes()) == *section)
+            })
+        });
         let groups: BTreeSet<_> = unbound
             .iter()
             .map(|key| key_group(key).to_owned())
+            .chain(headings.cloned())
             .filter(|name| !done.contains(name))
             .collect();
         if groups.is_empty() {
@@ -890,6 +987,15 @@ impl Replay {
         })
     }
 
+    /// Merges in which a person took `path` from one side or put it together.
+    fn merges_of<'a>(&'a self, path: &'a str) -> impl Iterator<Item = &'a str> {
+        let merges = self
+            .history
+            .iter()
+            .filter(move |commit| commit.merged.contains_key(path) && !commit.is_service_author());
+        merges.map(|commit| commit.oid.as_str())
+    }
+
     fn is_ancestor(&self, git: &GitBinary, root: &Path, a: &str, b: &str) -> Result<bool, String> {
         if self.ancestry.get().is_none() {
             let _ = self.ancestry.set(Ancestry::load(git, root, &self.tips)?);
@@ -908,7 +1014,14 @@ impl Replay {
     ) -> Result<Vec<HistoryCommit>, String> {
         let mut scan_paths = scope.to_vec();
         scan_paths.push(crate::sync::edit_clocks::CLOCKS_DIR.into());
-        scan(git, root, tips, &scan_paths)
+        let mut history = scan_with_lineage(git, root, tips, &scan_paths, "separate")?;
+        // Only files of rows are resolved by hand line by line. A whole document
+        // that no history proves keeps its published copy.
+        for commit in &mut history {
+            let rows = |path: &str| kind_for_path(path).is_some() && clocked_path(path, scope);
+            commit.merged.retain(|path, _| rows(path));
+        }
+        Ok(history)
     }
 
     fn repin(
@@ -924,7 +1037,7 @@ impl Replay {
         let mut invalidated: BTreeSet<_> = covered
             .iter()
             .filter(|c| !reachable.contains(c.oid.as_str()))
-            .flat_map(|c| c.changes.keys())
+            .flat_map(HistoryCommit::touched)
             .filter(|path| clocked_path(path, &self.scope))
             .cloned()
             .collect();
@@ -953,7 +1066,7 @@ impl Replay {
         if !invalidated.is_empty() {
             let (mut stable, replay): (Vec<_>, Vec<_>) = complete
                 .into_iter()
-                .partition(|c| !c.changes.keys().any(|p| invalidated.contains(p)));
+                .partition(|c| !c.touched().any(|p| invalidated.contains(p)));
             self.cursor = stable.len();
             stable.extend(replay);
             complete = stable;
@@ -972,7 +1085,7 @@ impl Replay {
         if self.cursor == self.history.len() {
             return Ok(true);
         }
-        let end = (self.cursor + BATCH_COMMITS).min(self.history.len());
+        let end = (self.cursor + batch_commits()).min(self.history.len());
         let batch = &self.history[self.cursor..end];
         let task_pair = [super::TODO_REL, super::DONE_REL]
             .iter()
@@ -1074,7 +1187,7 @@ impl Replay {
 
     /// A rough size in memory: the changes and the recovered events dominate.
     fn weight(&self) -> usize {
-        let changes: usize = self.history.iter().map(|c| c.changes.len() + 1).sum();
+        let changes: usize = self.history.iter().map(|c| c.touched().count() + 1).sum();
         let events: usize = self
             .paths
             .values()
@@ -1093,7 +1206,7 @@ impl Replay {
         if self.cursor != self.history.len() {
             let next_path = self.history[self.cursor..]
                 .iter()
-                .flat_map(|commit| commit.changes.keys())
+                .flat_map(HistoryCommit::touched)
                 .find(|path| clocked_path(path, &self.scope))
                 .map_or(crate::sync::edit_clocks::CLOCKS_DIR, String::as_str);
             return Err(format!(
@@ -1207,6 +1320,40 @@ struct ReplayKey {
     independent: bool,
 }
 
+impl ReplayKey {
+    fn new(
+        tips: BTreeSet<String>,
+        mut scope: Vec<String>,
+        enrolled: BTreeSet<String>,
+        activation: Option<&ActivationOrigin>,
+        compact_output: bool,
+    ) -> Self {
+        // The same paths named in another order are the same history.
+        scope.sort();
+        scope.dedup();
+        Self {
+            tips,
+            scope,
+            enrolled,
+            transition: activation.and_then(|origin| origin.transition.clone()),
+            marker: activation.map(|origin| origin.marker.clone()),
+            compact: activation.and_then(|origin| origin.compact.clone()),
+            independent: (compact_output && activation.is_none())
+                || activation.is_some_and(ActivationOrigin::independent),
+        }
+    }
+
+    /// Everything but the tips: a replay moves on to other tips by itself.
+    fn same_reading(&self, other: &Self) -> bool {
+        self.scope == other.scope
+            && self.enrolled == other.enrolled
+            && self.transition == other.transition
+            && self.marker == other.marker
+            && self.compact == other.compact
+            && self.independent == other.independent
+    }
+}
+
 type CachedReplay = Arc<Mutex<Option<(ReplayKey, Replay)>>>;
 type CacheSlot = (PathBuf, Option<(String, Vec<String>, bool)>);
 
@@ -1275,6 +1422,23 @@ fn replay_cache(root: &Path, verification: Option<(&str, &[String], bool)>) -> C
     );
     let mut cache = REPLAYS.lock().unwrap();
     cache.slot(key, Instant::now(), MAX_IDLE_REPLAYS)
+}
+
+/// Has the repair of the same published heads read their history already?
+fn published_history_read(root: &Path, key: &ReplayKey) -> bool {
+    let cache = replay_cache(root, None);
+    let state = cache.lock().unwrap();
+    state.as_ref().is_some_and(|(known, replay)| {
+        known.tips == key.tips && known.same_reading(key) && replay.cursor == replay.history.len()
+    })
+}
+
+/// A read-only check continues from the published histories when they are the
+/// ones it needs, and otherwise leaves the progress on them alone.
+fn checked_replay(root: &Path, tip: &str, key: &ReplayKey) -> CachedReplay {
+    let alone = key.tips.len() == 1;
+    let own = Some((tip, key.scope.as_slice(), alone));
+    replay_cache(root, own.filter(|_| !published_history_read(root, key)))
 }
 
 /// Drop the histories read for `root`; returns how many there were.
@@ -1745,6 +1909,7 @@ fn no_proof(path: &str) -> String {
 pub(super) struct HistoryPlan {
     pub(super) changes: Vec<FileChange>,
     pub(super) holds: Vec<String>,
+    findings: Findings,
     initial_req_disputes: BTreeMap<String, InitialReqDispute>,
 }
 
@@ -1961,6 +2126,27 @@ fn initial_text_binding<'a>(
 }
 
 impl HistoryPlan {
+    fn add(&mut self, path: &str, projected: Result<Vec<FileChange>, String>) {
+        match projected {
+            Ok(changes) => {
+                if let Some(first) = changes.first() {
+                    let found = format!(
+                        "{}: snapshot needs edit-clock repair; run SDH sync",
+                        first.rel_path.display()
+                    );
+                    self.findings.outdated.insert(path.to_owned(), found);
+                }
+                self.changes.extend(changes);
+            }
+            Err(error) => {
+                self.findings
+                    .unproved
+                    .insert(path.to_owned(), error.clone());
+                self.holds.push(error);
+            }
+        }
+    }
+
     fn require_complete(self) -> Result<Vec<FileChange>, String> {
         if !self.initial_req_disputes.is_empty() {
             return Err("initial REQ disputes require pinned activation".into());
@@ -2020,61 +2206,124 @@ pub(super) fn published_recovery_plan(
     )
 }
 
+/// What a check of one commit found, by document.
+#[derive(Clone, Default)]
+struct Findings {
+    /// Left without a proof.
+    unproved: BTreeMap<String, String>,
+    /// Proved, but the commit carries something else.
+    outdated: BTreeMap<String, String>,
+}
+
+impl Findings {
+    fn clean(&self) -> bool {
+        self.unproved.is_empty() && self.outdated.is_empty()
+    }
+
+    fn within(&self, scope: &[String]) -> Self {
+        let keep = |found: &BTreeMap<String, String>| {
+            let found = found.iter().filter(|(path, _)| path_in_specs(path, scope));
+            found.map(|(p, e)| (p.clone(), e.clone())).collect()
+        };
+        Self {
+            unproved: keep(&self.unproved),
+            outdated: keep(&self.outdated),
+        }
+    }
+}
+
+/// Everything that decides the answer about a commit, except the paths.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CheckKey {
+    root: PathBuf,
+    tip: String,
+    /// The histories read for it: its own, or the published ones as well.
+    tips: BTreeSet<String>,
+    /// The one of them that decides where no history does.
+    owner: Option<String>,
+    enrolled: BTreeSet<String>,
+    origin: ActivationOrigin,
+}
+
+/// Commits never change, so neither does the answer about them. Without this
+/// every pass read the same histories again (T-000347), and a repository with
+/// a refusal did so for good (T-000361).
+type Checked = HashMap<CheckKey, Vec<(Vec<String>, Findings, Instant)>>;
+static CHECKED: LazyLock<Mutex<Checked>> = LazyLock::new(Default::default);
+const MAX_CHECKED: usize = 2048;
+/// A refusal is looked at again now and then: Git itself can fail, and a stamp
+/// from the future comes of age.
+pub(super) const REFUSAL_KEPT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+fn has_task_pair(scope: &[String]) -> bool {
+    [super::TODO_REL, super::DONE_REL]
+        .iter()
+        .all(|path| path_in_specs(path, scope))
+}
+
+/// A check of more paths answers for fewer, as long as both take the two task
+/// files together or not at all: a closure is read from the pair.
+fn known_findings(key: &CheckKey, scope: &[String]) -> Option<Findings> {
+    let checked = CHECKED.lock().unwrap();
+    checked.get(key)?.iter().find_map(|(known, found, at)| {
+        let current = found.clean() || at.elapsed() < REFUSAL_KEPT;
+        let covers = scope.iter().all(|path| path_in_specs(path, known));
+        (current && covers && has_task_pair(known) == has_task_pair(scope))
+            .then(|| found.within(scope))
+    })
+}
+
+/// `portion`: read one portion of a long history and answer `REPLAY_PENDING`
+/// while there is more, so the caller can let others work in between.
 pub(super) fn verify_snapshot(
     git: &GitBinary,
     root: &Path,
     tip: &str,
-    scope: Vec<String>,
+    mut scope: Vec<String>,
     enrolled: BTreeSet<String>,
     origin: &ActivationOrigin,
     proof_heads: &[String],
+    owner_tip: Option<&str>,
+    portion: bool,
 ) -> Result<(), String> {
-    // Pinned commits, the enrolled editors and the marker decide the answer, so
-    // a success stays one. Without this every pass kept the whole replay of
-    // every branch alive, or read it again (T-000347).
-    type Proof = (
-        PathBuf,
-        String,
-        Vec<String>,
-        BTreeSet<String>,
-        ActivationOrigin,
-        Vec<String>,
-    );
-    static PROVED: LazyLock<Mutex<HashSet<Proof>>> = LazyLock::new(Default::default);
-    const MAX_PROVED: usize = 2048;
-    let proof = |heads: &[String]| {
-        (
-            root.to_path_buf(),
-            tip.to_owned(),
-            scope.clone(),
-            enrolled.clone(),
-            origin.clone(),
-            heads.to_vec(),
-        )
-    };
-    let own = proof(&[]);
-    let with_heads = proof(proof_heads);
-    {
-        let proved = PROVED.lock().unwrap();
-        if proved.contains(&own) || proved.contains(&with_heads) {
-            return Ok(());
-        }
-    }
-    let remember = |proof| {
-        let mut proved = PROVED.lock().unwrap();
-        if proved.len() >= MAX_PROVED {
-            proved.clear();
-        }
-        proved.insert(proof);
-    };
-    let mut scope = scope.clone();
     scope.push(crate::sync::edit_clocks::CLOCKS_DIR.into());
-    let plan = |tips| {
-        recovery_plan(
+    scope.sort();
+    scope.dedup();
+    let check = |tips: &BTreeSet<String>| -> Result<Findings, String> {
+        let key = CheckKey {
+            root: root.to_path_buf(),
+            tip: tip.to_owned(),
+            tips: tips.clone(),
+            owner: owner_tip
+                .filter(|tip| tips.contains(*tip))
+                .map(str::to_owned),
+            enrolled: enrolled.clone(),
+            origin: origin.clone(),
+        };
+        if let Some(found) = known_findings(&key, &scope) {
+            return Ok(found);
+        }
+        if portion {
+            let reading = ReplayKey::new(
+                tips.clone(),
+                scope.clone(),
+                enrolled.clone(),
+                Some(origin),
+                false,
+            );
+            let cache = checked_replay(root, tip, &reading);
+            let mut state = cache.lock().unwrap();
+            advance_replay(git, root, &mut state, reading, true)?
+                .1
+                .complete()?;
+        }
+        #[cfg(test)]
+        TEST_CHECKS.set(TEST_CHECKS.get() + 1);
+        let found = recovery_plan(
             git,
             root,
             tip,
-            tips,
+            tips.clone(),
             scope.clone(),
             enrolled.clone(),
             true,
@@ -2083,38 +2332,54 @@ pub(super) fn verify_snapshot(
             origin.transition.is_some() || origin.independent(),
             false,
             false,
-            None,
+            owner_tip.filter(|_| origin.compact()),
             None,
         )?
-        .require_complete()
-    };
-    let error = match plan(BTreeSet::from([tip.to_owned()])) {
-        Ok(changes) if changes.is_empty() => {
-            forget_verification(root, tip, &scope);
-            remember(own);
-            return Ok(());
-        }
-        Ok(changes) => format!(
-            "{}: snapshot needs edit-clock repair; run SDH sync",
-            changes[0].rel_path.display()
-        ),
-        Err(error) => error,
-    };
-    // Detached delivery does not import the writer's ancestry. In that
-    // case verify the result against the same published heads as repair.
-    if proof_heads.iter().any(|head| head != tip)
-        && plan(
-            std::iter::once(tip.to_owned())
-                .chain(proof_heads.iter().cloned())
-                .collect(),
-        )?
-        .is_empty()
-    {
+        .findings;
         forget_verification(root, tip, &scope);
-        remember(with_heads);
+        let mut checked = CHECKED.lock().unwrap();
+        if checked.len() >= MAX_CHECKED {
+            checked.clear();
+        }
+        let known = checked.entry(key).or_default();
+        known.retain(|(old, ..)| *old != scope);
+        known.push((scope.clone(), found.clone(), Instant::now()));
+        Ok(found)
+    };
+    let own = BTreeSet::from([tip.to_owned()]);
+    let mut joined = own.clone();
+    joined.extend(proof_heads.iter().cloned());
+    let with_heads = joined.len() > 1;
+    // The repair of the same heads has usually read their histories already:
+    // that answer costs next to nothing, the commit's own is a second reading.
+    let read = with_heads && {
+        let scope = scope.clone();
+        let key = ReplayKey::new(joined.clone(), scope, enrolled.clone(), Some(origin), false);
+        published_history_read(root, &key)
+    };
+    if read && check(&joined)?.clean() {
         return Ok(());
     }
-    Err(error)
+    let alone = check(&own)?;
+    if alone.clean() {
+        return Ok(());
+    }
+    // Detached delivery does not import the writer's ancestry. In that
+    // case verify the result against the same published heads as repair.
+    if with_heads {
+        let found = check(&joined)?;
+        if found.clean() {
+            return Ok(());
+        }
+        if let Some(error) = found.unproved.into_values().next() {
+            return Err(error);
+        }
+    }
+    let mut reasons = alone
+        .unproved
+        .into_values()
+        .chain(alone.outdated.into_values());
+    Err(reasons.next().expect("a refused check names a document"))
 }
 
 /// Plan a checkout-only repair using committed history reachable from its
@@ -2141,7 +2406,7 @@ pub(super) fn local_clock_repair(
         origin.transition.is_some() || origin.independent(),
         false,
         false,
-        None,
+        origin.compact().then_some(tip),
         None,
     )?
     .require_complete()?;
@@ -2193,14 +2458,7 @@ fn advance_replay<'a>(
     single_batch: bool,
 ) -> Result<&'a (ReplayKey, Replay), String> {
     match state.as_mut() {
-        Some((cached, replay))
-            if cached.scope == key.scope
-                && cached.enrolled == key.enrolled
-                && cached.transition == key.transition
-                && cached.marker == key.marker
-                && cached.compact == key.compact
-                && cached.independent == key.independent =>
-        {
+        Some((cached, replay)) if cached.same_reading(&key) => {
             if cached.tips != key.tips {
                 replay.policy = writer_policy(git, root, &key)?;
                 replay.repin(git, root, &key.tips)?;
@@ -2244,15 +2502,7 @@ pub(super) fn published_writer_bindings(
     let scope = vec![path.to_owned()];
     let cache = replay_cache(root, Some((tip, &scope, tips.len() == 1)));
     let mut state = cache.lock().unwrap();
-    let key = ReplayKey {
-        tips,
-        scope,
-        enrolled,
-        transition: origin.transition.clone(),
-        marker: Some(origin.marker.clone()),
-        compact: origin.compact.clone(),
-        independent: origin.independent(),
-    };
+    let key = ReplayKey::new(tips, scope, enrolled, Some(origin), false);
     let (_, replay) = advance_replay(git, root, &mut state, key, true)?;
     let mut bindings = ClockLedger::new(path);
     if let Some(evidence) = replay.complete()?.get(path) {
@@ -2394,22 +2644,13 @@ fn recovery_plan_with_files(
     local_writer: Option<&OwnerPrimaries<'_>>,
     mut files: Option<&mut PublishedFiles>,
 ) -> Result<HistoryPlan, String> {
-    // Read-only validation must not evict progress on the published union.
-    let cache = replay_cache(
-        root,
-        (!write_objects).then_some((dev, scope.as_slice(), tips.len() == 1)),
-    );
-    let mut state = cache.lock().unwrap();
-    let key = ReplayKey {
-        tips,
-        scope,
-        enrolled,
-        transition: activation.and_then(|origin| origin.transition.clone()),
-        marker: activation.map(|origin| origin.marker.clone()),
-        compact: activation.and_then(|origin| origin.compact.clone()),
-        independent: (compact_output && activation.is_none())
-            || activation.is_some_and(ActivationOrigin::independent),
+    let key = ReplayKey::new(tips, scope, enrolled, activation, compact_output);
+    let cache = if write_objects {
+        replay_cache(root, None)
+    } else {
+        checked_replay(root, dev, &key)
     };
+    let mut state = cache.lock().unwrap();
     let (key, replay) = advance_replay(git, root, &mut state, key, write_objects)?;
     let paths = replay.complete()?;
     if let Some(files) = &mut files {
@@ -2671,6 +2912,26 @@ fn recovery_plan_with_files(
         let first_activation = activation.is_none() && !compact_output;
         // An epoch starting now adopts what the enrolled copies publish.
         let settles = settle.is_some() && (first_activation || cutover);
+        // Later on, whatever no history proves keeps its published copy, the
+        // owner's first: one such row used to stop the repository for good.
+        // The same goes for an edit that reached the owner's branch and was
+        // overruled there by a person's merge. An edit that has not reached it
+        // is still decided by time. Every installation computes the same from
+        // the same commits.
+        let fallback = settle.is_some() && compact && !settles;
+        let adopted = || {
+            let mut order = vec![settle.expect("settling")];
+            order.extend(
+                key.tips
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|t| Some(*t) != settle),
+            );
+            order
+                .into_iter()
+                .filter_map(|tip| tips.iter().position(|t| *t == tip))
+                .collect::<Vec<_>>()
+        };
         let clock = if compact_output {
             compact_ledger_path(path)?
         } else {
@@ -2762,7 +3023,12 @@ fn recovery_plan_with_files(
             && evidence.winners.is_empty()
             && ledgers.iter().all(|l| l.entries.is_empty())
         {
-            if let Some(oid) = oids.iter().flatten().next() {
+            let first = if fallback {
+                adopted().into_iter().find_map(|i| oids[i])
+            } else {
+                oids.iter().flatten().copied().next()
+            };
+            if let Some(oid) = &first {
                 let mut removals = BTreeMap::new();
                 let disagreement = || {
                     if unproven {
@@ -2854,7 +3120,7 @@ fn recovery_plan_with_files(
         }
         if ledgers.is_empty()
             && evidence.winners.is_empty()
-            && !(settles && oids.iter().any(Option::is_some))
+            && !((settles || fallback) && oids.iter().any(Option::is_some))
         {
             if (checkpoint.is_some() || cutover) && oids.iter().any(Option::is_some) {
                 return Err(no_proof(path));
@@ -2922,17 +3188,9 @@ fn recovery_plan_with_files(
                     .h = hash;
             }
         }
-        let published = if settles {
-            let mut order = vec![settle.expect("settling")];
-            order.extend(
-                key.tips
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|t| Some(*t) != settle),
-            );
-            order
+        let published = if settles || fallback {
+            adopted()
                 .into_iter()
-                .filter_map(|tip| tips.iter().position(|t| *t == tip))
                 .map(|i| oids[i].map(load).transpose())
                 .collect::<Result<Vec<_>, _>>()?
         } else {
@@ -2940,11 +3198,17 @@ fn recovery_plan_with_files(
         };
         // Every branch starts the epoch from the same layout.
         let base = match published.iter().flatten().next() {
-            Some(bytes) if kind_for_path(path).is_some() => Some(bytes.as_ref()),
+            Some(bytes) if settles && kind_for_path(path).is_some() => Some(bytes.as_ref()),
             _ => current,
         };
         let project_union = |union: &ClockLedger, checked: bool| {
-            let alternatives = candidates.iter().map(|oid| {
+            let baseline = ledgers.first().filter(|_| checkpoint.is_some());
+            let needed = needed_blobs(path, evidence, base, union, baseline, now)?;
+            let needed = candidates.iter().filter(|oid| {
+                let listed = needed.as_ref().is_none_or(|needed| needed.contains(**oid));
+                listed || oids.contains(&Some(**oid))
+            });
+            let alternatives = needed.map(|oid| {
                 let bytes = load(oid)?;
                 match kind_for_path(path) {
                     Some(kind) if !oids.contains(&Some(*oid)) => {
@@ -2959,22 +3223,91 @@ fn recovery_plan_with_files(
                 evidence.compose(path, base, alternatives, union, now)
             }
         };
-        let copies = published
-            .iter()
-            .flatten()
-            .map(|bytes| committed_edit_delta(path, None, Some(bytes), (b"", b""), 0))
-            .collect::<Result<Vec<_>, _>>()?;
-        if settles {
-            adopt_published(path, &mut union, &copies);
-        }
-        let mut paired = match project_union(&union, true) {
-            Err(_) if settles => {
-                settle_published(path, &mut union, &published, &copies, now, |ledger| {
-                    project_union(ledger, false)
-                })?
-            }
-            result => result?,
+        let copies = || {
+            let copies = published.iter().flatten();
+            copies
+                .map(|bytes| committed_edit_delta(path, None, Some(bytes), (b"", b""), 0))
+                .collect::<Result<Vec<_>, _>>()
         };
+        if settles {
+            adopt_published(path, &mut union, &copies()?);
+        }
+        if fallback && kind_for_path(path).is_some() {
+            let merges: Vec<_> = replay.merges_of(path).collect();
+            let (first, others) = published.split_first().ok_or("no published copy")?;
+            if let Some(first) = first.as_deref().filter(|_| !merges.is_empty()) {
+                let owner = tips[adopted()[0]];
+                let show = |bytes| committed_edit_delta(path, None, Some(bytes), (b"", b""), 0);
+                let copy = show(first)?;
+                let others = others.iter().flatten().map(|bytes| show(bytes));
+                let others = others.collect::<Result<Vec<_>, _>>()?;
+                let overruled = |key: &str, entry: &ClockEntry| -> Result<bool, String> {
+                    let event = evidence.winners.get(key).filter(|e| e.entry == *entry);
+                    let Some(edit) = event.map(|e| e.commit.as_str()).or(epoch) else {
+                        return Ok(false);
+                    };
+                    // What a merge wrote counts while somebody still shows it:
+                    // old installations removed such rows without a trace.
+                    let shown = carries(&copy, key, entry)
+                        || others.iter().any(|copy| carries(copy, key, entry));
+                    if merges.contains(&edit) && !shown {
+                        return Ok(true);
+                    }
+                    for merge in &merges {
+                        if *merge != edit
+                            && replay.is_ancestor(git, root, edit, merge)?
+                            && replay.is_ancestor(git, root, merge, owner)?
+                        {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                };
+                let mut names = BTreeSet::new();
+                for (key, entry) in &union.entries {
+                    // A deleted row can keep its last field stamps.
+                    let name = key_group(key);
+                    let deleted = union.get(name).is_some_and(|row| row.del) && !entry.del;
+                    // Nobody removed it and somebody still has it: a record
+                    // that a merge dropped comes back instead of being erased.
+                    let lost = name.starts_with("r:")
+                        && copy.get(name).is_none()
+                        && others.iter().any(|copy| copy.get(name).is_some());
+                    if !(deleted || lost)
+                        && !carries(&copy, key, entry)
+                        && !names.contains(key_group(key))
+                        && overruled(key, entry)?
+                    {
+                        names.insert(key_group(key).to_owned());
+                    }
+                }
+                for name in names {
+                    settle_group(&mut union, &name, std::slice::from_ref(&copy));
+                }
+            }
+        }
+        let project_settled = |union: &mut ClockLedger| match project_union(union, true) {
+            Err(_) if settles || fallback => {
+                settle_published(path, union, &published, &copies()?, now, |ledger| {
+                    project_union(ledger, false)
+                })
+            }
+            result => result,
+        };
+        let mut paired = project_settled(&mut union)?;
+        if fallback && kind_for_path(path).is_some() {
+            let missing = unstamped(path, paired.as_deref(), &union)?;
+            if !missing.is_empty() {
+                let copies = copies()?;
+                for name in &missing {
+                    settle_group(&mut union, name, &copies);
+                    if union.get(name).is_none() {
+                        union.stamp(name, settled(String::new(), i64::MIN));
+                    }
+                }
+                paired = project_settled(&mut union)?;
+            }
+        }
         // Old detached deliveries could retain a writer binding to a private
         // parent. A unanimous published value with a newer matching claim
         // must survive until its introduction can be proved. The claim itself
@@ -3056,10 +3389,7 @@ fn recovery_plan_with_files(
             .as_deref()
             .filter(|_| (checkpoint.is_some() || cutover) && kind_for_path(path).is_some())
         {
-            let observed = committed_edit_delta(path, None, Some(bytes), (b"", b""), 0)?;
-            if let Some(key) = observed.entries.keys().find(|key| {
-                key.as_str() != crate::sync::edit_clocks::STRUCTURE_KEY && union.get(key).is_none()
-            }) {
+            if let Some(key) = unstamped(path, Some(bytes), &union)?.first() {
                 return Err(format!(
                     "{path}: no proven clock for {key} at {}; run SDH sync",
                     tips[0]
@@ -3184,10 +3514,7 @@ fn recovery_plan_with_files(
         let oids: Vec<_> = std::mem::take(objects).into_iter().collect();
         let contents = load_sized_blobs(git, root, &oids, &sizes)?;
         for path in window.drain(..) {
-            match project(path, Some(&contents)) {
-                Ok(changes) => plan.changes.extend(changes),
-                Err(error) => plan.holds.push(error),
-            }
+            plan.add(path, project(path, Some(&contents)));
         }
         store(&mut plan.changes)
     };
@@ -3217,13 +3544,12 @@ fn recovery_plan_with_files(
     }
     flush(&mut window, &mut objects)?;
     for path in oversized {
-        match project(path, None) {
-            Ok(changes) => plan.changes.extend(changes),
-            Err(error) => plan.holds.push(error),
-        }
+        plan.add(path, project(path, None));
         store(&mut plan.changes)?;
     }
-    plan.holds.extend(path_errors.into_values());
+    for (path, error) in path_errors {
+        plan.add(&path, Err(error));
+    }
     if !initial_req_disputes.is_empty() {
         let held = req_hold_paths(initial_req_disputes.keys())?;
         // A journal can carry a decision, or alias a different document
@@ -3298,6 +3624,85 @@ pub(super) fn committed_bytes(
 }
 
 impl HistoryCommit {
+    fn touched(&self) -> impl Iterator<Item = &String> {
+        let resolved = self
+            .merged
+            .keys()
+            .filter(|path| self.resolved(path).is_some());
+        self.changes.keys().chain(resolved)
+    }
+
+    /// A file a person left different from every parent of the merge.
+    fn resolved(&self, path: &str) -> Option<&Merged> {
+        self.merged.get(path).filter(|merged| {
+            merged.before.len() == self.parents.len()
+                && merged.regular()
+                && !self.is_service_author()
+        })
+    }
+
+    /// What the author of a merge wrote while resolving it (T-000364): a value
+    /// no parent has, or the removal of one that every parent has. A value taken
+    /// from a parent keeps the time it was written there.
+    fn resolution_events(
+        &self,
+        path: &str,
+        blobs: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<PathEdits, String> {
+        let mut edits = PathEdits::default();
+        let Some(merged) = self.resolved(path) else {
+            return Ok(edits);
+        };
+        let get = |blob: &Option<GitBlob>| -> Result<Option<&[u8]>, String> {
+            let Some(blob) = blob else { return Ok(None) };
+            let bytes = blobs.get(&blob.oid).map(Vec::as_slice);
+            bytes
+                .map(Some)
+                .ok_or_else(|| format!("{path}: historic blob {} is unavailable", blob.oid))
+        };
+        let after = get(&merged.after)?;
+        let mut written: Option<BTreeMap<String, ClockEntry>> = None;
+        let mut appeared = BTreeSet::new();
+        for before in &merged.before {
+            let author = (self.author_name.as_slice(), self.author_email.as_slice());
+            let delta = committed_edit_delta(path, get(before)?, after, author, self.author_time)?;
+            let fields = delta.entries.keys().filter_map(|key| row_of_field(key));
+            let fields: BTreeSet<_> = fields.map(str::to_owned).collect();
+            // The row as a whole is new text next to this parent.
+            let rows = delta.entries.keys().filter(|key| key.starts_with("r:"));
+            appeared.extend(rows.filter(|row| !fields.contains(*row)).cloned());
+            written = Some(match written {
+                None => delta.entries,
+                Some(mut known) => {
+                    known.retain(|key, entry| delta.get(key) == Some(entry));
+                    known
+                }
+            });
+        }
+        let mut written = written.unwrap_or_default();
+        // Two sides that both add rows always give an order of their own, and a
+        // row put together from the fields of its parents is no new text.
+        written.remove(STRUCTURE_KEY);
+        let fields = written.keys().filter_map(|key| row_of_field(key));
+        let edited: BTreeSet<_> = fields.map(str::to_owned).collect();
+        written.retain(|key, entry| {
+            entry.del
+                || !key.starts_with("r:")
+                || row_of_field(key).is_some()
+                || edited.contains(key)
+                || appeared.contains(key)
+        });
+        for (key, entry) in written {
+            let event = EditEvent {
+                entry,
+                commit: self.oid.clone(),
+                value_blob: merged.after.as_ref().map(|blob| blob.oid.clone()),
+            };
+            edits.keys.insert(key, event);
+        }
+        Ok(edits)
+    }
+
     pub(super) fn edit_delta(
         &self,
         path: &str,
@@ -3455,7 +3860,10 @@ impl HistoryCommit {
         policy: Option<&WriterPolicy>,
         recovered: &RecoveredPath,
     ) -> Result<PathEdits, String> {
-        if self.parents.len() > 1 || !self.changes.contains_key(path) {
+        if self.parents.len() > 1 {
+            return self.resolution_events(path, blobs);
+        }
+        if !self.changes.contains_key(path) {
             return Ok(PathEdits::default());
         }
         let service = self.is_service_author();
@@ -3626,7 +4034,7 @@ pub(super) fn scan(
     tips: &BTreeSet<String>,
     paths: &[String],
 ) -> Result<Vec<HistoryCommit>, String> {
-    scan_with_lineage(git, root, tips, paths, false)
+    scan_with_lineage(git, root, tips, paths, "off")
 }
 
 /// For attribution of a sender's marker, merge changes themselves can
@@ -3637,7 +4045,13 @@ pub(super) fn scan_first_parent(
     tip: &str,
     paths: &[String],
 ) -> Result<Vec<HistoryCommit>, String> {
-    scan_with_lineage(git, root, &BTreeSet::from([tip.to_owned()]), paths, true)
+    scan_with_lineage(
+        git,
+        root,
+        &BTreeSet::from([tip.to_owned()]),
+        paths,
+        "first-parent",
+    )
 }
 
 /// Candidate edited values from this checkout's first-parent commits that
@@ -3695,7 +4109,7 @@ fn scan_with_lineage(
     root: &Path,
     tips: &BTreeSet<String>,
     paths: &[String],
-    first_parent: bool,
+    merges: &str,
 ) -> Result<Vec<HistoryCommit>, String> {
     if tips.is_empty() || paths.is_empty() {
         return Ok(Vec::new());
@@ -3704,6 +4118,7 @@ fn scan_with_lineage(
     if std::str::from_utf8(&shallow.stdout).map(str::trim) != Ok("false") {
         return Err("shared edit history is shallow or unreadable".into());
     }
+    let diff_merges = format!("--diff-merges={merges}");
     let mut args = vec![
         "--no-replace-objects",
         "--literal-pathspecs",
@@ -3716,12 +4131,12 @@ fn scan_with_lineage(
         "--no-renames",
         "--no-abbrev",
         "--raw",
-        if first_parent { "--diff-merges=first-parent" } else { "--diff-merges=off" },
+        &diff_merges,
         "-z",
         "--encoding=none",
         "--format=format:%x00%H%x00%P%x00%at%x00%an%x00%ae%x00%s%x00%(trailers:key=SDH-Participant,valueonly,separator=%x2C)%x00",
     ];
-    if first_parent {
+    if merges == "first-parent" {
         args.push("--first-parent");
     }
     if !tips.iter().all(|oid| is_oid(oid)) {
@@ -3731,7 +4146,7 @@ fn scan_with_lineage(
     args.push("--");
     args.extend(paths.iter().map(String::as_str));
     let output = git_sync::run_ok(git, root, &args)?;
-    parse_log(&output.stdout)
+    parse_log(&output.stdout, merges == "separate")
 }
 
 fn is_oid(value: &str) -> bool {
@@ -3742,7 +4157,21 @@ fn text(bytes: &[u8]) -> Result<&str, String> {
     std::str::from_utf8(bytes).map_err(|_| "non-UTF-8 metadata in shared history".into())
 }
 
-fn parse_log(bytes: &[u8]) -> Result<Vec<HistoryCommit>, String> {
+fn parse_side(mode: &str, oid: &str) -> Result<Option<GitBlob>, String> {
+    if !is_oid(oid) {
+        return Err("invalid Git blob id in shared history".to_string());
+    }
+    if mode == "000000" && oid.bytes().all(|b| b == b'0') {
+        return Ok(None);
+    }
+    Ok(Some(GitBlob {
+        mode: mode.to_owned(),
+        oid: oid.to_owned(),
+    }))
+}
+
+/// `merges_apart`: a merge is listed once per parent it differs from.
+fn parse_log(bytes: &[u8], merges_apart: bool) -> Result<Vec<HistoryCommit>, String> {
     let mut records = bytes.split(|b| *b == 0).peekable();
     let mut out: Vec<HistoryCommit> = Vec::new();
     while let Some(raw) = records.next() {
@@ -3756,18 +4185,6 @@ fn parse_log(bytes: &[u8]) -> Result<Vec<HistoryCommit>, String> {
             else {
                 return Err("unexpected Git path delta in shared history".into());
             };
-            let side = |mode: &str, oid: &str| {
-                if !is_oid(oid) {
-                    return Err("invalid Git blob id in shared history".to_string());
-                }
-                if mode == "000000" && oid.bytes().all(|b| b == b'0') {
-                    return Ok(None);
-                }
-                Ok(Some(GitBlob {
-                    mode: mode.to_owned(),
-                    oid: oid.to_owned(),
-                }))
-            };
             let path = text(
                 records
                     .next()
@@ -3776,15 +4193,17 @@ fn parse_log(bytes: &[u8]) -> Result<Vec<HistoryCommit>, String> {
             let commit = out
                 .last_mut()
                 .ok_or("shared history delta lacks a commit")?;
+            let before = parse_side(old_mode, old_oid)?;
+            let after = parse_side(new_mode, new_oid)?;
+            if merges_apart && commit.parents.len() > 1 {
+                let merged = commit.merged.entry(path.to_owned()).or_default();
+                merged.before.push(before);
+                merged.after = after;
+                continue;
+            }
             if commit
                 .changes
-                .insert(
-                    path.to_owned(),
-                    Change {
-                        before: side(old_mode, old_oid)?,
-                        after: side(new_mode, new_oid)?,
-                    },
-                )
+                .insert(path.to_owned(), Change { before, after })
                 .is_some()
             {
                 return Err(format!("{path}: duplicate Git delta for {}", commit.oid));
@@ -3803,7 +4222,8 @@ fn parse_log(bytes: &[u8]) -> Result<Vec<HistoryCommit>, String> {
         if !parents.iter().all(|oid| is_oid(oid)) {
             return Err("invalid parent id in shared history".into());
         }
-        out.push(HistoryCommit {
+        let listed = merges_apart && out.last().is_some_and(|last| last.oid == oid);
+        let commit = HistoryCommit {
             oid: oid.into(),
             parents,
             author_time: text(take()?)?
@@ -3814,7 +4234,11 @@ fn parse_log(bytes: &[u8]) -> Result<Vec<HistoryCommit>, String> {
             subject: String::from_utf8_lossy(take()?).into_owned(),
             participant: String::from_utf8_lossy(take()?).trim().to_owned(),
             changes: BTreeMap::new(),
-        });
+            merged: BTreeMap::new(),
+        };
+        if !listed {
+            out.push(commit);
+        }
     }
     Ok(out)
 }
@@ -3833,9 +4257,13 @@ fn replay_edits<'a>(
 ) -> Result<Vec<ReplayEdit<'a>>, String> {
     let mut edits = Vec::new();
     for commit in commits {
-        for path in commit.changes.keys().filter(|p| clocked_path(p, scope)) {
+        for path in commit.touched().filter(|p| clocked_path(p, scope)) {
             let mut objects = BTreeSet::new();
             let mut journals = BTreeSet::new();
+            if let Some(merged) = commit.resolved(path) {
+                let blobs = merged.before.iter().chain([&merged.after]).flatten();
+                objects.extend(blobs.map(|blob| blob.oid.as_str()));
+            }
             if commit.parents.len() <= 1 {
                 let mut include = |location: &str, journal| -> Result<(), String> {
                     if let Some(change) = commit.changes.get(location) {
@@ -4142,17 +4570,10 @@ mod tests {
             subject: String::new(),
             participant: String::new(),
             changes: BTreeMap::new(),
+            merged: BTreeMap::new(),
         };
         let fill = |slot: &CachedReplay, cursor| {
-            let key = ReplayKey {
-                tips: BTreeSet::new(),
-                scope: Vec::new(),
-                enrolled: BTreeSet::new(),
-                transition: None,
-                marker: None,
-                compact: None,
-                independent: false,
-            };
+            let key = ReplayKey::new(BTreeSet::new(), Vec::new(), BTreeSet::new(), None, false);
             let replay = Replay {
                 history: (0..10).map(|n| commit(n.to_string())).collect(),
                 replaced_api_edits: BTreeSet::new(),

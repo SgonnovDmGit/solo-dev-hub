@@ -286,6 +286,7 @@ pub(crate) fn run_chronology_observed(
             Ok(())
         },
         &|_| {},
+        &crate::startup::let_foreground_finish,
     )
 }
 
@@ -337,7 +338,23 @@ pub(in crate::sync) fn fixture_maintenance_with_fetch(
 ) {
     let repo = db.get_repository(id).unwrap();
     let attempt = ChronologyAttempt::for_repo(&repo, is_shared_repo(db, id)).unwrap();
-    attempt_with_fetch(db, git, attempt, unix_now(), fetch_heads, &|_| {});
+    attempt_with_fetch(db, git, attempt, unix_now(), fetch_heads, &|_| {}, &|| {});
+}
+
+/// `pause` runs wherever a long history lets others work.
+#[cfg(test)]
+pub(in crate::sync) fn fixture_maintenance_paused(
+    db: &AppDb,
+    git: &GitBinary,
+    id: i64,
+    pause: &dyn Fn(),
+) -> ChronologyStatus {
+    let repo = db.get_repository(id).unwrap();
+    let attempt = ChronologyAttempt::for_repo(&repo, is_shared_repo(db, id)).unwrap();
+    let fetch = |git: &GitBinary, root: &Path| git_sync::fetch_shared_heads(git, root);
+    REFUSED.lock().unwrap().remove(&id);
+    attempt_with_fetch(db, git, attempt, unix_now(), &fetch, &|_| {}, pause);
+    maintenance_status(db, id)
 }
 
 #[cfg(test)]
@@ -367,6 +384,7 @@ pub(in crate::sync) fn fixture_maintenance_trace(
                 proofs.set(proofs.get() + 1);
             }
         },
+        &|| {},
     );
     (commands.into_inner(), proofs.get())
 }
@@ -378,10 +396,11 @@ fn attempt_with_fetch(
     now: i64,
     fetch_heads: &impl Fn(&GitBinary, &Path) -> Result<(), git_sync::NetError>,
     observe_phase: &impl Fn(&ChronologyStatus),
+    pause: &dyn Fn(),
 ) -> bool {
     let id = attempt.id;
     let guard = specs_policy_guard(id);
-    let Ok(_hold) = guard.try_lock() else {
+    let Ok(hold) = guard.try_lock() else {
         return false;
     };
     let Ok(repo) = db.get_repository(id) else {
@@ -452,7 +471,7 @@ fn attempt_with_fetch(
         },
     );
     let scoped_git = git_sync::github::for_repo(git, db, &repo, &login);
-    let result = run(
+    let step = run(
         db,
         &scoped_git,
         &repo,
@@ -465,6 +484,31 @@ fn attempt_with_fetch(
         fetch_heads,
         &progress,
     );
+    let result = step.and_then(|step| match step {
+        Step::Verified(known) => Ok(known),
+        Step::Read(prepared) => {
+            // Reading a long history takes minutes and needs commits only:
+            // syncs and deliveries use the repository meanwhile (T-000361).
+            drop(hold);
+            prepared.read(
+                db,
+                &scoped_git,
+                &|status| progress(generation, status),
+                pause,
+            );
+            let _hold = guard.lock().unwrap_or_else(|p| p.into_inner());
+            settle(
+                db,
+                &scoped_git,
+                &repo,
+                root,
+                &login,
+                generation,
+                *prepared,
+                fetch_heads,
+            )
+        }
+    });
     let (status, proof) = match result {
         Ok(proof) => {
             let verified = ChronologyStatus {
@@ -518,6 +562,165 @@ fn refusal_input(
     })
 }
 
+fn checkout(e: String) -> ChronologyStatus {
+    ChronologyStatus::retry("checkout", e)
+}
+
+fn network(e: String) -> ChronologyStatus {
+    ChronologyStatus::retry("fetch", e)
+}
+
+fn proof(e: String) -> ChronologyStatus {
+    if e.contains(edit_history::REPLAY_PENDING) {
+        ChronologyStatus::retry("proof", e)
+    } else {
+        ChronologyStatus::blocked("proof", e)
+    }
+}
+
+/// Remember a verdict on these inputs, not a hiccup on the way to it.
+fn refuse(id: i64, input: Option<&VerifiedInput>, status: ChronologyStatus) -> ChronologyStatus {
+    let passing = status.detail.as_deref().is_some_and(is_passing);
+    if let Some(input) = input.filter(|_| !passing) {
+        let refusal = (input.clone(), status.clone(), Instant::now());
+        REFUSED.lock().unwrap().insert(id, refusal);
+    }
+    status
+}
+
+enum Step {
+    /// Nothing has changed since the last successful check.
+    Verified(VerifiedInput),
+    Read(Box<Prepared>),
+}
+
+/// What the first half of an attempt saw: pinned commits, whose history can be
+/// read while others work with the repository.
+struct Prepared {
+    pass: RepoPass,
+    structure: ProjectStructure,
+    dev: String,
+    tip: String,
+    marker: String,
+    origin: edit_history::ActivationOrigin,
+    pinned: BTreeMap<String, String>,
+    scope: Vec<String>,
+    minimum: &'static str,
+    input: Option<VerifiedInput>,
+}
+
+impl Prepared {
+    /// A checkout without local work that is only behind takes the published
+    /// commits at once, as `git pull` would: letters are not delivered into a
+    /// checkout that is behind, and a proof can take long or be refused. The
+    /// database still waits for the proof.
+    fn follow_published(&self, git: &GitBinary) -> Result<bool, ChronologyStatus> {
+        let root = &self.pass.root;
+        let Some(branch) = current_branch(git, root).map_err(checkout)? else {
+            return Ok(false);
+        };
+        let Some(target) = self.pinned.get(&branch) else {
+            return Ok(false);
+        };
+        let Some(head) = git_sync::rev_parse(git, root, "HEAD").map_err(checkout)? else {
+            return Ok(false);
+        };
+        if &head == target
+            || !git_sync::is_ancestor(git, root, &head, target).map_err(checkout)?
+            || !repo_ready(git, root)
+            || !tracked_files_clean(git, root).map_err(checkout)?
+        {
+            return Ok(false);
+        }
+        let follow = || -> Result<bool, String> {
+            self.origin
+                .check_held_tip(git, root, Some(&branch), target)?;
+            if protocol_blob(git, root, target)?.as_ref() != Some(&self.marker) {
+                return Ok(false);
+            }
+            if self.origin.compact() {
+                require_compact_addresses(git, root, target)?;
+            }
+            // T-000260: a tip that brings superseded text back is not followed.
+            if !stale_remote_paths(git, root, &head, target, Some(&head), &self.scope).is_empty() {
+                return Ok(false);
+            }
+            install_published(git, root, &branch, &head, target, self.origin.compact())
+        };
+        // Whatever stands in the way is named by the full check below.
+        Ok(follow().unwrap_or(false))
+    }
+
+    /// Read everything `settle` is going to ask about. The answers are
+    /// remembered by commit; an interruption only costs the portion being read.
+    fn read(
+        &self,
+        db: &AppDb,
+        git: &GitBinary,
+        report: &dyn Fn(ChronologyStatus),
+        pause: &dyn Fn(),
+    ) {
+        let root = &self.pass.root;
+        let whole = |portion: &dyn Fn() -> Result<(), String>| loop {
+            pause();
+            match portion() {
+                Err(e) if e.contains(edit_history::REPLAY_PENDING) => report(proof(e)),
+                _ => return,
+            }
+        };
+        whole(&|| plan_history_repair(db, git, &self.pass).map(|_| ()));
+        let Ok(Some(branch)) = current_branch(git, root) else {
+            return;
+        };
+        let Some(target) = self.pinned.get(&branch) else {
+            return;
+        };
+        let heads: Vec<_> = self.pinned.values().cloned().collect();
+        whole(&|| {
+            edit_history::verify_snapshot(
+                git,
+                root,
+                target,
+                self.scope.clone(),
+                enrolled_editors(&self.structure),
+                &self.origin,
+                &heads,
+                Some(&self.tip),
+                true,
+            )
+        });
+    }
+}
+
+fn tracked_files_clean(git: &GitBinary, root: &Path) -> Result<bool, String> {
+    let args = [
+        "--no-optional-locks",
+        "status",
+        "--porcelain",
+        "--untracked-files=no",
+    ];
+    Ok(git_bytes(git, root, &args, &[])?.is_empty())
+}
+
+/// Move the checkout to a published commit without touching local work.
+fn install_published(
+    git: &GitBinary,
+    root: &Path,
+    branch: &str,
+    head: &str,
+    target: &str,
+    compact: bool,
+) -> Result<bool, String> {
+    let old_tree = compact && !compact_at(git, root, head)?;
+    activation_retry::adopt_published(git, root, head, target, || {
+        if cfg!(windows) && old_tree {
+            git_sync::transport::install_current_old_tree(git, root, branch, head, target)
+        } else {
+            git_sync::transport::install_current(git, root, branch, head, target)
+        }
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run(
     db: &AppDb,
@@ -531,19 +734,14 @@ fn run(
     previous: Option<&VerifiedInput>,
     fetch_heads: &impl Fn(&GitBinary, &Path) -> Result<(), git_sync::NetError>,
     report: &impl Fn(u64, ChronologyStatus),
-) -> Result<VerifiedInput, ChronologyStatus> {
-    let checkout = |e| ChronologyStatus::retry("checkout", e);
-    let network = |e| ChronologyStatus::retry("fetch", e);
+) -> Result<Step, ChronologyStatus> {
     let authority = |e| ChronologyStatus::blocked("enrollment", e);
-    let proof = |e: String| {
-        if e.contains(edit_history::REPLAY_PENDING) {
-            ChronologyStatus::retry("proof", e)
-        } else {
-            ChronologyStatus::blocked("proof", e)
-        }
-    };
     let owner = state.shared_mode;
-    let refresh = || fetch_heads(git, root).map_err(|e| e.to_string());
+    let refresh = || {
+        fetch_heads(git, root).map_err(|e| e.to_string())?;
+        note_fetched(repo.id, root);
+        Ok(())
+    };
     let fetch = || refresh().map_err(network);
     let stale = |status: ChronologyStatus| {
         if !owner {
@@ -763,7 +961,16 @@ fn run(
         ss::write_shared_import(db, id, &import).map_err(authority)?;
     }
     if role == Role::Contributor
-        && state.shared_status.as_deref() == Some(SharedStatus::PendingApproval.as_str())
+        && members::follow_assigned_branch(db, id, &structure, login).map_err(authority)?
+    {
+        bump_lifecycle_generation(id, root);
+        *generation += 1;
+    }
+    let waiting = [SharedStatus::PendingApproval, SharedStatus::Removed];
+    if role == Role::Contributor
+        && waiting
+            .iter()
+            .any(|status| state.shared_status.as_deref() == Some(status.as_str()))
     {
         db.set_shared_status(id, None)
             .map_err(|e| authority(e.to_string()))?;
@@ -781,6 +988,10 @@ fn run(
             && send_pending_join(db, git, &pass, false).map_err(network)?
         {
             db.set_shared_status(id, Some(SharedStatus::PendingApproval.as_str()))
+                .map_err(|e| authority(e.to_string()))?;
+        }
+        if removed(git, &pass) {
+            db.set_shared_status(id, Some(SharedStatus::Removed.as_str()))
                 .map_err(|e| authority(e.to_string()))?;
         }
         return Err(ChronologyStatus::retry("enrollment", "awaiting enrollment"));
@@ -819,14 +1030,7 @@ fn run(
             return Err(status.clone());
         }
     }
-    let refuse = |status: ChronologyStatus| {
-        let passing = status.detail.as_deref().is_some_and(is_passing);
-        if let Some(input) = input.clone().filter(|_| !passing) {
-            let refusal = (input, status.clone(), Instant::now());
-            REFUSED.lock().unwrap().insert(id, refusal);
-        }
-        status
-    };
+    let refuse = |status| refuse(id, input.as_ref(), status);
     if let Some(previous) = previous.filter(|p| {
         p.login == login
             && p.share_specs == pass.share_specs
@@ -841,7 +1045,7 @@ fn run(
             && git_sync::is_shallow(git, root).is_ok_and(|shallow| !shallow)
             && verify_clean_import_inputs(git, root, &previous.head, &[]).is_ok()
         {
-            return Ok(previous.clone());
+            return Ok(Step::Verified(previous.clone()));
         }
     }
     // Version publication touches only this writer's authoritative ref, not
@@ -891,6 +1095,7 @@ fn run(
     check_writers(git, root, &structure, &pinned, minimum)
         .map_err(|e| ChronologyStatus::retry("writers", e))?;
     if marker.is_none() {
+        require_everyone(&structure, &pinned).map_err(network)?;
         if !owner {
             return Err(ChronologyStatus::retry(
                 "proof",
@@ -954,6 +1159,7 @@ fn run(
                 && (e.contains("no proven owner activation")
                     || e.contains("no proven owner transition")) =>
         {
+            require_everyone(&structure, &pinned).map_err(network)?;
             check_writers(git, root, &structure, &pinned, RESTART_MIN_VERSION)
                 .map_err(|reason| ChronologyStatus::retry("writers", format!("{e}; {reason}")))?;
             let old = marker.as_deref().expect("published old marker");
@@ -978,10 +1184,83 @@ fn run(
     scope.extend(IMPORT_FILES.iter().map(|p| (*p).into()));
     scope.sort();
     scope.dedup();
+    if owner {
+        pass.recipients = pinned.keys().cloned().collect();
+    }
+    let mut prepared = Prepared {
+        pass,
+        structure,
+        dev,
+        tip,
+        marker,
+        origin,
+        pinned,
+        scope,
+        minimum,
+        input,
+    };
+    if prepared.follow_published(git)? {
+        // The refusal remembered for this commit has to name the new one.
+        prepared.input = refusal_input(
+            git,
+            root,
+            login,
+            &prepared.structure,
+            prepared.pass.share_specs,
+            &import,
+        );
+    }
+    Ok(Step::Read(Box::new(prepared)))
+}
+
+/// The second half, once the histories are read: publish, adopt, import. The
+/// lock was free in between, so nothing seen before it is taken for granted.
+fn settle(
+    db: &AppDb,
+    git: &GitBinary,
+    repo: &Repository,
+    root: &Path,
+    login: &str,
+    generation: u64,
+    prepared: Prepared,
+    fetch_heads: &impl Fn(&GitBinary, &Path) -> Result<(), git_sync::NetError>,
+) -> Result<VerifiedInput, ChronologyStatus> {
+    let id = repo.id;
+    let refresh = || fetch_heads(git, root).map_err(|e| e.to_string());
+    let Prepared {
+        mut pass,
+        structure,
+        dev,
+        tip,
+        marker,
+        origin,
+        pinned,
+        scope,
+        minimum,
+        input,
+    } = prepared;
+    let current = db.get_repository(id).map_err(|e| checkout(e.to_string()))?;
+    if current.local_path != repo.local_path
+        || current.github_name != repo.github_name
+        || !lifecycle_is_current(id, root, generation)
+        || db.github_login().as_deref() != Some(login)
+        || effective_share_specs(db, repo, Some(&structure)).ok() != Some(pass.share_specs)
+    {
+        return Err(checkout(
+            "the repository changed while its history was read".into(),
+        ));
+    }
+    verify_repo_origin(git, root, &current).map_err(checkout)?;
+    if pin_enrolled(git, root, &structure).map_err(network)? != pinned {
+        return Err(network(
+            "enrolled refs moved while their history was read".into(),
+        ));
+    }
+    let refuse = |status| refuse(id, input.as_ref(), status);
+    let owner = pass.role == Some(Role::Main);
     let mut independent_hold = None;
     let mut compact_hold = None;
     if owner {
-        pass.recipients = pinned.keys().cloned().collect();
         match repair_published_history(db, git, &mut pass) {
             Ok(true) => {
                 return Err(ChronologyStatus::retry(
@@ -990,11 +1269,14 @@ fn run(
                 ));
             }
             Ok(false) => {}
+            // Nothing below can be proved before the whole history is read.
+            Err(e) if e.contains(edit_history::REPLAY_PENDING) => return Err(proof(e)),
             Err(e) => independent_hold = Some(e),
         }
         if independent_hold.is_none()
             && !origin.compact()
             && minimum == HISTORY_REPAIR_MIN_VERSION
+            && require_everyone(&structure, &pinned).is_ok()
             && check_writers(git, root, &structure, &pinned, COMPACT_MIN_VERSION).is_ok()
         {
             match publish_compact(
@@ -1074,7 +1356,6 @@ fn run(
                 // different path. The existing checkout may still be usable.
                 return Err(proof(reason));
             }
-            let old_tree = origin.compact() && !compact_at(git, root, &head).map_err(checkout)?;
             let mut spent = None;
             let install = if forward {
                 target.clone()
@@ -1087,19 +1368,7 @@ fn run(
                 spent = Some(join.clone());
                 join
             } else if published_parent.is_some()
-                && git_bytes(
-                    git,
-                    root,
-                    &[
-                        "--no-optional-locks",
-                        "status",
-                        "--porcelain",
-                        "--untracked-files=no",
-                    ],
-                    &[],
-                )
-                .map_err(checkout)?
-                .is_empty()
+                && tracked_files_clean(git, root).map_err(checkout)?
             {
                 // This join contains no tree changes of its own: its
                 // exact second-parent tree was published and is an ancestor
@@ -1128,16 +1397,9 @@ fn run(
                 )));
             };
             require_current_v2_pins(&pinned)?;
-            let installed = activation_retry::adopt_published(git, root, &head, &install, || {
-                if cfg!(windows) && old_tree {
-                    git_sync::transport::install_current_old_tree(
-                        git, root, &branch, &head, &install,
-                    )
-                } else {
-                    git_sync::transport::install_current(git, root, &branch, &head, &install)
-                }
-            })
-            .map_err(checkout)?;
+            let installed =
+                install_published(git, root, &branch, &head, &install, origin.compact())
+                    .map_err(checkout)?;
             if !installed {
                 return Err(checkout(format!(
                     "{branch}: checkout cannot fast-forward without disturbing local work"
@@ -1522,9 +1784,9 @@ mod scheduling_tests {
         let now = 123_456;
         let next_probe = now + PROBE_INTERVAL.as_secs() as i64;
         let initial = maintenance_candidates_at(&db, now).pop().unwrap();
-        attempt_with_fetch(&db, &git, initial.clone(), now, &fetch, &|_| {});
+        attempt_with_fetch(&db, &git, initial.clone(), now, &fetch, &|_| {}, &|| {});
         assert_eq!(fetches.get(), 1);
-        attempt_with_fetch(&db, &git, initial, now + 30, &fetch, &|_| {});
+        attempt_with_fetch(&db, &git, initial, now + 30, &fetch, &|_| {}, &|| {});
         assert_eq!(
             fetches.get(),
             1,
@@ -1534,20 +1796,20 @@ mod scheduling_tests {
         let next = maintenance_candidates_at(&db, next_probe).pop().unwrap();
         bind(replacement.path());
         bind(checkout.path()); // ABA: path alone cannot identify the attempt
-        attempt_with_fetch(&db, &git, next, next_probe, &fetch, &|_| {});
+        attempt_with_fetch(&db, &git, next, next_probe, &fetch, &|_| {}, &|| {});
         assert_eq!(fetches.get(), 1);
         assert_eq!(maintenance_status(&db, id).detail, None);
         let current = maintenance_candidates_at(&db, now + 31).pop().unwrap();
-        attempt_with_fetch(&db, &git, current, now + 31, &fetch, &|_| {});
+        attempt_with_fetch(&db, &git, current, now + 31, &fetch, &|_| {}, &|| {});
         assert_eq!(fetches.get(), 2, "a new checkout gets its own probe slot");
         let due = now + 31 + PROBE_INTERVAL.as_secs() as i64;
         let retry = maintenance_candidates_at(&db, due).pop().unwrap();
-        attempt_with_fetch(&db, &git, retry, due, &fetch, &|_| {});
+        attempt_with_fetch(&db, &git, retry, due, &fetch, &|_| {}, &|| {});
         assert_eq!(fetches.get(), 3, "undiscovered repos keep probing");
     }
 }
 
-fn bytes(path: &str, content: String) -> FileChange {
+pub(super) fn bytes(path: &str, content: String) -> FileChange {
     FileChange {
         rel_path: path.into(),
         content: Some(FileContent::Bytes(content.into_bytes())),
@@ -1802,19 +2064,53 @@ pub(super) fn check_push_results(
     }
 }
 
+/// The published branches of the project's members. The owner's has to be there:
+/// it names the members and carries the chronology. A participant can delete or
+/// rename theirs without a word; that used to stop the exchange for everybody
+/// (T-000359), so it is left out once GitHub has said that it is gone.
 pub(super) fn pin_enrolled(
     git: &GitBinary,
     root: &Path,
     structure: &ProjectStructure,
 ) -> Result<BTreeMap<String, String>, String> {
-    std::iter::once(&structure.main.dev_branch)
-        .chain(structure.participants.iter().map(|p| &p.branch))
-        .map(|branch| {
-            git_sync::rev_parse(git, root, &remote_ref(branch))?
-                .map(|tip| (branch.clone(), tip))
-                .ok_or_else(|| format!("origin/{branch}: missing enrolled tip"))
-        })
-        .collect()
+    let (pinned, missing) = enrolled_branches(git, root, structure)?;
+    match missing.first() {
+        Some(p) if !branches_received(root) => {
+            Err(format!("origin/{}: missing enrolled tip", p.branch))
+        }
+        _ => Ok(pinned),
+    }
+}
+
+pub(super) fn enrolled_branches<'a>(
+    git: &GitBinary,
+    root: &Path,
+    structure: &'a ProjectStructure,
+) -> Result<(BTreeMap<String, String>, Vec<&'a ss::Participant>), String> {
+    let dev = &structure.main.dev_branch;
+    let tip = git_sync::rev_parse(git, root, &remote_ref(dev))?
+        .ok_or_else(|| format!("origin/{dev}: missing enrolled tip"))?;
+    let mut pinned = BTreeMap::from([(dev.clone(), tip)]);
+    let mut missing = Vec::new();
+    for participant in &structure.participants {
+        match git_sync::rev_parse(git, root, &remote_ref(&participant.branch))? {
+            Some(tip) => _ = pinned.insert(participant.branch.clone(), tip),
+            None => missing.push(participant),
+        }
+    }
+    Ok((pinned, missing))
+}
+
+/// A chronology starts on every branch at once.
+fn require_everyone(
+    structure: &ProjectStructure,
+    pinned: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let mut participants = structure.participants.iter();
+    match participants.find(|p| !pinned.contains_key(&p.branch)) {
+        Some(p) => Err(format!("origin/{}: missing enrolled tip", p.branch)),
+        None => Ok(()),
+    }
 }
 
 pub(super) fn check_writers(
@@ -1827,9 +2123,10 @@ pub(super) fn check_writers(
     for (login, branch) in std::iter::once((&structure.main.login, &structure.main.dev_branch))
         .chain(structure.participants.iter().map(|p| (&p.login, &p.branch)))
     {
-        let tip = pinned
-            .get(branch)
-            .ok_or_else(|| format!("origin/{branch}: missing writer tip"))?;
+        // A writer without a branch writes nothing.
+        let Some(tip) = pinned.get(branch) else {
+            continue;
+        };
         let version = history_version(git, root, tip, login)?;
         if !version.as_deref().is_some_and(|v| version_gte(v, minimum)) {
             return Err(format!(
@@ -2011,18 +2308,53 @@ fn cancel_pending_join(db: &AppDb, id: i64) -> Result<(), String> {
     Ok(())
 }
 
+/// The owner has removed this participant, who has not asked to come back.
+pub(super) fn removed(git: &GitBinary, pass: &RepoPass) -> bool {
+    let Some(s) = pass.structure.as_ref() else {
+        return false;
+    };
+    let asked = || {
+        let dev = remote_ref(&s.main.dev_branch);
+        read_join_request(git, &pass.root, &dev, &pass.login).is_ok_and(|req| req.is_some())
+    };
+    ss::is_former(s, &pass.login) && !asked()
+}
+
+/// T-000358: a removed participant asks the owner to take them back. Their sync
+/// does not do it: it runs for other repositories as well.
+pub fn ask_to_return(db: &AppDb, id: i64) -> Result<(), String> {
+    let guard = specs_policy_guard(id);
+    let _hold = guard.lock().unwrap();
+    let repo = db.get_repository(id).map_err(|e| e.to_string())?;
+    let root = repo_root(&repo)?;
+    let state = db.get_shared_state(id).map_err(|e| e.to_string())?;
+    if state.shared_status.as_deref() != Some(SharedStatus::Removed.as_str()) {
+        return Err("nobody has removed this install".into());
+    }
+    let mut import = ss::read_shared_import_strict(db, id)?;
+    import.pending_join_probe = Some(ss::PendingJoinProbe {
+        github: repo.github_name.ok_or("no bound GitHub repository")?,
+        request: JoinRequest {
+            login: db.github_login().ok_or("the GitHub login is unknown")?,
+            branch: own_branch_of(db, id).ok_or("no branch of your own is chosen")?,
+        },
+    });
+    ss::write_shared_import(db, id, &import)?;
+    bump_lifecycle_generation(id, &root);
+    Ok(())
+}
+
 pub(super) fn remember_join_probe(
     db: &AppDb,
     git: &GitBinary,
     pass: &RepoPass,
 ) -> Result<(), String> {
     let id = pass.repo.id;
-    let enrolled = db
-        .get_shared_state(id)
-        .map_err(|e| e.to_string())?
-        .shared_role
-        .as_deref()
-        == Some("contributor");
+    let state = db.get_shared_state(id).map_err(|e| e.to_string())?;
+    if state.shared_status.as_deref() == Some(SharedStatus::Removed.as_str()) {
+        return Ok(());
+    }
+    let enrolled = state.shared_role.as_deref() == Some("contributor");
     if !ss::is_valid_request_login(&pass.login) || enrolled && pass.repo.project_id.is_some() {
         return Ok(());
     }
@@ -2096,6 +2428,8 @@ pub(super) fn send_pending_join(
         .pending_join_probe
         .as_ref()
         .is_some_and(|probe| probe.github == intent.github && probe.request == intent.request);
+    // See `ask_to_return`.
+    let explicit = explicit && !ss::is_former(s, &pass.login);
     if !explicit && !(probe_matches || import.pending_join.as_ref() == Some(&intent)) {
         cancel_enrollment(db, id)?;
         return Ok(false);
@@ -2540,10 +2874,8 @@ fn ensure_reachable_history(
     if !git_sync::is_shallow(git, root)? {
         return Ok(true);
     }
-    let branches: Vec<_> = std::iter::once(&s.main.dev_branch)
-        .chain(s.participants.iter().map(|p| &p.branch))
-        .map(String::as_str)
-        .collect();
+    let pinned = pin_enrolled(git, root, s)?;
+    let branches: Vec<_> = pinned.keys().map(String::as_str).collect();
     git_sync::deepen_enrolled_heads(git, root, &branches).map_err(|e| e.to_string())?;
     Ok(!git_sync::is_shallow(git, root)?)
 }

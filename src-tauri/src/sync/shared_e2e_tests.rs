@@ -32,6 +32,7 @@
 // of the real driver code runs, only the executable differs. The product's
 // registration of the driver is left untouched (it still writes its own value).
 
+use super::edit_clocks;
 use super::project_sync::{run_project_sync_in, run_project_sync_with_activation};
 use super::shared::test_support::*;
 use super::shared::*;
@@ -2368,6 +2369,636 @@ fn an_unchanged_repository_is_not_checked_again_after_a_refusal() {
     let next = g(root, &["commit-tree", &tree, "-p", &tip, "-m", "ordinary"]);
     g(root, &["push", "-q", "origin", &format!("{next}:dev")]);
     assert_eq!(proofs(), 1, "a changed ref is checked again");
+}
+
+/// A shared repository whose chronology has been verified.
+fn verified_world() -> World {
+    let w = World::new();
+    let fx = &w.fx;
+    configure_shared_mode(&fx.main_db, &gb(), fx.main_repo, true, true).unwrap();
+    let mut status = maintenance_status(&fx.main_db, fx.main_repo);
+    for _ in 0..4 {
+        status = fixture_maintenance_paused(&fx.main_db, &gb(), fx.main_repo, &|| {});
+    }
+    assert_eq!(status.state, "verified", "{status:?}");
+    w
+}
+
+/// An ordinary commit published from elsewhere: the checkout falls behind.
+fn publish_commit(w: &World, rel: &str, text: &str, message: &[&str]) -> String {
+    let fx = &w.fx;
+    let other = tempfile::tempdir().unwrap();
+    let dir = other.path().join("clone");
+    let origin = fx.origin.to_string_lossy();
+    g(
+        other.path(),
+        &["clone", "-q", "-b", "dev", &origin, &dir.to_string_lossy()],
+    );
+    crate::sync::shared::test_support::configure(&dir);
+    write(&dir, rel, text);
+    g(&dir, &["add", "-f", rel]);
+    g(&dir, message);
+    g(&dir, &["push", "-q", "origin", "dev"]);
+    g(&dir, &["rev-parse", "HEAD"])
+}
+
+/// Both installs verified, the helper on `helper-dev`.
+fn verified_pair() -> World {
+    let w = verified_world();
+    let fx = &w.fx;
+    write(
+        &fx.main_dir,
+        ".sdh/requests/helper.json",
+        r#"{"login":"helper","branch":"helper-dev"}"#,
+    );
+    approve_join_request(&fx.main_db, Some(&gb()), fx.main_repo, "helper").unwrap();
+    let attempt = |db: &AppDb, id| fixture_maintenance_paused(db, &gb(), id, &|| {});
+    g(&fx.helper_dir, &["fetch", "-q", "origin"]);
+    g(&fx.helper_dir, &["merge", "-q", "--ff-only", "origin/dev"]);
+    g(&fx.helper_dir, &["push", "-q", "origin", "helper-dev"]);
+    let mut states = (String::new(), String::new());
+    for _ in 0..5 {
+        let helper = attempt(&fx.helper_db, fx.helper_repo);
+        let owner = attempt(&fx.main_db, fx.main_repo);
+        states = (format!("{helper:?}"), format!("{owner:?}"));
+        if helper.state == "verified" && owner.state == "verified" {
+            return w;
+        }
+    }
+    panic!("helper {} owner {}", states.0, states.1);
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn a_participants_lost_branch_does_not_stop_the_others() {
+    let _version = fixture_writer_version_guard("1.26.11");
+    let w = verified_pair();
+    let fx = &w.fx;
+    let root = &fx.main_dir;
+    let missing = || {
+        let rows = participants_activity(&fx.main_db, &gb(), fx.main_repo).unwrap();
+        rows.iter()
+            .any(|row| row.login == "helper" && row.branch_missing)
+    };
+    assert!(!missing());
+    g(&fx.origin, &["update-ref", "-d", "refs/heads/helper-dev"]);
+    g(root, &["reset", "-q", "--hard", "origin/dev"]);
+    write(
+        root,
+        "docs/todo.md",
+        &task_line("T-000001", "go on", "open"),
+    );
+    g(root, &["add", "-f", "docs/todo.md"]);
+    g(root, &["commit", "-qm", "task"]);
+    g(root, &["push", "-q", "origin", "dev"]);
+    let status = settle_history(&w);
+    assert_eq!(status.state, "verified", "{status:?}");
+    assert!(missing());
+    w.sync_owner();
+    assert!(fx.remote_rev("helper-dev").is_none(), "not ours to restore");
+
+    // GitHub did not answer: nobody can tell a lost branch from a lost link.
+    let origin = fx.origin.to_string_lossy().into_owned();
+    g(root, &["remote", "set-url", "origin", "./unavailable"]);
+    let status = fixture_maintenance_paused(&fx.main_db, &gb(), fx.main_repo, &|| {});
+    assert_eq!(
+        (status.state, status.phase),
+        ("retrying", "fetch"),
+        "{status:?}"
+    );
+    assert!(!missing());
+    g(root, &["remote", "set-url", "origin", &origin]);
+    assert_eq!(settle_history(&w).state, "verified");
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn the_owner_moves_a_participant_removes_them_and_takes_them_back() {
+    let _version = fixture_writer_version_guard("1.26.11");
+    let w = verified_pair();
+    let fx = &w.fx;
+    let helper = &fx.helper_dir;
+    // The helper has published a task of their own.
+    g(helper, &["reset", "-q", "--hard", "origin/helper-dev"]);
+    write(
+        helper,
+        "docs/todo.md",
+        &task_line("T-500000", "by the helper", "open"),
+    );
+    g(helper, &["add", "-f", "docs/todo.md"]);
+    g(helper, &["commit", "-qm", "task"]);
+    g(
+        helper,
+        &["push", "-q", "origin", "HEAD:helper-dev", "HEAD:helper/two"],
+    );
+    g(
+        helper,
+        &["push", "-q", "origin", "origin/master:refs/heads/old"],
+    );
+
+    let options = || member_options(&fx.main_db, &gb(), fx.main_repo, "helper").unwrap();
+    let change = |branch| change_member(&fx.main_db, &gb(), fx.main_repo, "helper", branch);
+    let found = options();
+    let ready: Vec<_> = found
+        .branches
+        .iter()
+        .map(|b| (b.name.as_str(), b.ready))
+        .collect();
+    assert_eq!(ready, [("helper/two", true), ("old", false)]);
+    assert_eq!((found.unmerged, found.outdated.len()), (1, 0));
+    for refused in ["old", "dev", "nowhere"] {
+        assert!(change(Some(refused)).is_err(), "{refused}");
+    }
+    let structure = || {
+        let text = fx.remote_file("dev", ss::STRUCTURE_REL_PATH).unwrap();
+        ss::parse_structure(text.as_bytes()).unwrap()
+    };
+    change(Some("helper/two")).unwrap();
+    assert_eq!(structure().participants[0].branch, "helper/two");
+    assert_eq!(structure().participants[0].band_start, 500_000);
+    let helper_attempt =
+        || fixture_maintenance_paused(&fx.helper_db, &gb(), fx.helper_repo, &|| {});
+    helper_attempt();
+    assert_eq!(
+        fx.helper_db
+            .get_autocommit_branch(fx.helper_repo)
+            .unwrap()
+            .as_deref(),
+        Some("helper/two"),
+        "the setting follows the owner's choice"
+    );
+    assert_eq!(settle_history(&w).state, "verified");
+
+    change(None).unwrap();
+    let left = structure();
+    assert!(left.participants.is_empty() && ss::is_former(&left, "helper"));
+    assert_eq!(ss::band_for(&left, "owner"), Some((1, 499_999)));
+    let status = settle_history(&w);
+    assert_eq!(
+        status.state, "verified",
+        "their edits still count: {status:?}"
+    );
+    helper_attempt();
+    assert_eq!(fx.helper_status().as_deref(), Some("removed"));
+    let before = fx.remote_rev("helper/two");
+    w.sync_helper();
+    assert_eq!(
+        fx.remote_rev("helper/two"),
+        before,
+        "nothing is written any more"
+    );
+    let asked = || fx.remote_file("dev", ".sdh/requests/helper.json").is_some();
+    assert!(!asked(), "a sync is not a request to return");
+    assert_eq!(fx.helper_status().as_deref(), Some("removed"));
+    ask_to_return(&fx.helper_db, fx.helper_repo).unwrap();
+    helper_attempt();
+    assert!(asked());
+    assert_eq!(fx.helper_status().as_deref(), Some("pending_approval"));
+
+    g(&fx.main_dir, &["fetch", "-q", "origin"]);
+    g(&fx.main_dir, &["reset", "-q", "--hard", "origin/dev"]);
+    approve_join_request(&fx.main_db, Some(&gb()), fx.main_repo, "helper").unwrap();
+    assert_eq!(structure().participants[0].band_start, 500_000);
+    helper_attempt();
+    assert_eq!(fx.helper_status(), None);
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn a_record_dropped_by_a_merge_comes_back_from_the_branch_that_has_it() {
+    const REL: &str = "docs/todo.md";
+    let w = verified_pair();
+    let fx = &w.fx;
+    let commit = |dir: &Path, rows: &[&str]| {
+        let text: String = rows
+            .iter()
+            .map(|id| match *id {
+                "" => "\n## v9.0.0 - later\n\n".to_string(),
+                id => task_line(id, "work", "open"),
+            })
+            .collect();
+        write(dir, REL, &text);
+        g(dir, &["add", "-f", REL]);
+        g(dir, &["commit", "-qm", "tasks"]);
+    };
+    for (dir, branch) in [(&fx.main_dir, "dev"), (&fx.helper_dir, "helper-dev")] {
+        g(dir, &["fetch", "-q", "origin"]);
+        g(dir, &["reset", "-q", "--hard", &format!("origin/{branch}")]);
+    }
+    commit(&fx.helper_dir, &["T-500000", "", "T-500001"]);
+    g(&fx.helper_dir, &["push", "-q", "origin", "helper-dev"]);
+    let root = &fx.main_dir;
+    commit(root, &["T-000001"]);
+    g(root, &["fetch", "-q", "origin"]);
+    let merge = [
+        "merge",
+        "-q",
+        "--no-commit",
+        "-s",
+        "ours",
+        "origin/helper-dev",
+    ];
+    g(root, &merge);
+    commit(root, &["T-000001", "T-500000"]);
+    g(root, &["push", "-q", "origin", "dev"]);
+    let status = settle_history(&w);
+    assert_eq!(status.state, "verified", "{status:?}");
+    for branch in ["dev", "helper-dev"] {
+        let text = fx.remote_file(branch, REL).unwrap();
+        for id in ["T-000001", "T-500000", "T-500001"] {
+            assert_eq!(text.matches(id).count(), 1, "{branch}: {id} in {text}");
+        }
+        let heading = text.find("## v9.0.0 - later").expect("the heading too");
+        assert!(heading < text.find("T-500001").unwrap(), "{text}");
+    }
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn a_row_one_merge_wrote_and_another_dropped_stays_gone() {
+    const REL: &str = "docs/todo.md";
+    let w = verified_pair();
+    let fx = &w.fx;
+    let commit = |dir: &Path, ids: &[&str]| {
+        let rows: String = ids.iter().map(|id| task_line(id, "work", "open")).collect();
+        write(dir, REL, &rows);
+        g(dir, &["add", "-f", REL]);
+        g(dir, &["commit", "-qm", "tasks"]);
+    };
+    for (dir, branch) in [(&fx.main_dir, "dev"), (&fx.helper_dir, "helper-dev")] {
+        g(dir, &["fetch", "-q", "origin"]);
+        g(dir, &["reset", "-q", "--hard", &format!("origin/{branch}")]);
+    }
+    let root = &fx.main_dir;
+    commit(root, &["T-000001"]);
+    let merges: [(&[&str], &[&str]); 2] = [
+        (&["T-500001"], &["T-000001", "T-500001", "T-700000"]),
+        (
+            &["T-500001", "T-500002"],
+            &["T-000001", "T-500001", "T-500002"],
+        ),
+    ];
+    for (theirs, merged) in merges {
+        commit(&fx.helper_dir, theirs);
+        g(&fx.helper_dir, &["push", "-q", "origin", "helper-dev"]);
+        g(root, &["fetch", "-q", "origin"]);
+        let merge = [
+            "merge",
+            "-q",
+            "--no-commit",
+            "-s",
+            "ours",
+            "origin/helper-dev",
+        ];
+        g(root, &merge);
+        commit(root, merged);
+    }
+    g(root, &["push", "-q", "origin", "dev"]);
+    let status = settle_history(&w);
+    assert_eq!(status.state, "verified", "{status:?}");
+    for branch in ["dev", "helper-dev"] {
+        let text = fx.remote_file(branch, REL).unwrap();
+        for id in ["T-000001", "T-500001", "T-500002"] {
+            assert_eq!(text.matches(id).count(), 1, "{branch}: {id} in {text}");
+        }
+        assert!(!text.contains("T-700000"), "{branch}: {text}");
+    }
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn a_letter_that_waits_for_the_checkout_says_why() {
+    let w = verified_world();
+    let fx = &w.fx;
+    let root = &fx.main_dir;
+    g(root, &["reset", "-q", "--hard"]);
+    let plain = TempDir::new().unwrap();
+    let reader = plain.path().join("reader");
+    fs::create_dir(&reader).unwrap();
+    let project = fx
+        .main_db
+        .create_project("Reader", None, "standard")
+        .unwrap();
+    let reader_id = fx
+        .main_db
+        .insert_local_repository(
+            reader.to_str().unwrap(),
+            "reader",
+            Some(project.id),
+            Some("server"),
+        )
+        .map(|repo| fx.main_db.bump_repo_id(repo.id))
+        .unwrap();
+    fx.main_db.add_peer_link(fx.main_repo, reader_id).unwrap();
+    write(
+        &reader,
+        "docs/InOutBox/outbox/api/NOTE-1_hello.md",
+        "hello\n",
+    );
+    let arrived = || {
+        root.join("docs/InOutBox/inbox/reader/NOTE-1_hello.md")
+            .exists()
+    };
+    let reasons = |result: &SyncResult| {
+        let mine = result
+            .holds
+            .iter()
+            .filter(|hold| hold.repo_id == fx.main_repo);
+        mine.map(|hold| (hold.code.clone(), hold.params.clone()))
+            .collect::<Vec<_>>()
+    };
+    let reason = |code: &str, params: &[&str]| {
+        let params = params.iter().map(|p| p.to_string()).collect();
+        vec![(code.to_string(), params)]
+    };
+    g(root, &["switch", "-qc", "feature"]);
+    let result = w.sync_owner();
+    assert!(!arrived());
+    assert_eq!(
+        reasons(&result),
+        reason("branch", &["feature", "dev"]),
+        "{result:?}"
+    );
+
+    g(root, &["switch", "-q", "dev"]);
+    write(root, "code.txt", "mine\n");
+    g(root, &["add", "code.txt"]);
+    g(root, &["commit", "-qm", "code"]);
+    let result = w.sync_owner();
+    if !arrived() {
+        assert_eq!(
+            reasons(&result),
+            reason("unpushed", &["1", "dev"]),
+            "{result:?}"
+        );
+        g(root, &["fetch", "-q", "origin"]);
+        g(root, &["merge", "-q", "--no-edit", "origin/dev"]);
+        g(root, &["push", "-q", "origin", "dev"]);
+        let result = w.sync_owner();
+        assert!(arrived(), "{result:?}");
+    }
+    let result = w.sync_owner();
+    assert!(reasons(&result).is_empty(), "{result:?}");
+}
+
+/// Attempts until the published history needs no more repairs.
+fn settle_history(w: &World) -> crate::sync::shared::ChronologyStatus {
+    let fx = &w.fx;
+    let attempt = || fixture_maintenance_paused(&fx.main_db, &gb(), fx.main_repo, &|| {});
+    let mut status = attempt();
+    for _ in 0..3 {
+        if status.state == "verified" {
+            break;
+        }
+        status = attempt();
+    }
+    status
+}
+
+fn published_clocks(w: &World, rel: &str) -> edit_clocks::ClockLedger {
+    let path = edit_clocks::compact_ledger_path(rel).unwrap();
+    let text = w.fx.remote_file("dev", &path).expect("published journal");
+    edit_clocks::ClockLedger::parse_at(text.as_bytes(), &path).unwrap()
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn rows_written_while_resolving_a_merge_get_the_time_of_the_merge() {
+    use crate::sync::edit_clocks::{field_key, row_key};
+    const REL: &str = "docs/todo.md";
+    let w = verified_world();
+    let fx = &w.fx;
+    let root = &fx.main_dir;
+    g(root, &["reset", "-q", "--hard"]);
+    let now = chrono::Utc::now().timestamp();
+    let rows = |rows: &[(&str, &str)]| {
+        let rows = rows.iter().map(|(id, title)| task_line(id, title, "open"));
+        rows.collect::<Vec<_>>().concat()
+    };
+    let commit = |args: &[&str], text: &str, before: i64| {
+        write(root, REL, text);
+        g(root, &["add", "-f", REL]);
+        let date = format!("--date=@{} +0000", now - before);
+        g(root, &[args, &[date.as_str()]].concat());
+    };
+    let new = ["commit", "-qm", "task"];
+    commit(
+        &new,
+        &rows(&[("T-000001", "seed"), ("T-000009", "gone")]),
+        50,
+    );
+    g(root, &["switch", "-qc", "side"]);
+    let side = [
+        ("T-000001", "seed"),
+        ("T-000009", "gone"),
+        ("T-000002", "side"),
+    ];
+    commit(&new, &rows(&side), 40);
+    g(root, &["switch", "-q", "dev"]);
+    let ours = [
+        ("T-000001", "ours"),
+        ("T-000009", "gone"),
+        ("T-000002", "other"),
+    ];
+    commit(&new, &rows(&ours), 30);
+    // Both sides took one number. The person leaves it to the older row and
+    // gives the newer one another: that choice stands.
+    let merge = [
+        "merge",
+        "-q",
+        "--no-commit",
+        "--no-ff",
+        "-s",
+        "ours",
+        "side",
+    ];
+    g(root, &merge);
+    let merged = [
+        ("T-000001", "ours"),
+        ("T-000002", "side"),
+        ("T-000003", "other"),
+    ];
+    commit(&["commit", "-qm", "merge side"], &rows(&merged), 20);
+    let text = std::fs::read_to_string(root.join(REL)).unwrap();
+    g(root, &["push", "-q", "origin", "dev"]);
+
+    let status = settle_history(&w);
+    assert_eq!(status.state, "verified", "{status:?}");
+    assert_eq!(fx.remote_file("dev", REL).as_deref(), Some(text.as_str()));
+    let clocks = published_clocks(&w, REL);
+    let time = |key: &str| clocks.get(key).map(|e| (e.t - now, e.del));
+    assert_eq!(time(&row_key("T-000003")), Some((-20, false)));
+    assert_eq!(time(&field_key("T-000003", 1)), Some((-20, false)));
+    assert_eq!(time(&row_key("T-000009")), Some((-20, true)));
+    let kept = clocks.get(&field_key("T-000002", 1)).unwrap();
+    assert_eq!(kept.src, "initial", "the choice outlives the newer edit");
+    // Taking a row over from one side is no new edit.
+    assert_eq!(time(&field_key("T-000001", 1)), Some((-30, false)));
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn repeated_numbers_and_rows_without_evidence_do_not_stop_the_repository() {
+    const REL: &str = "docs/done.md";
+    let w = verified_world();
+    let fx = &w.fx;
+    let root = &fx.main_dir;
+    g(root, &["reset", "-q", "--hard"]);
+    let publish = |text: &str, message: &[&str]| {
+        write(root, REL, text);
+        g(root, &["add", "-f", REL]);
+        g(root, message);
+        g(root, &["push", "-q", "origin", "dev"]);
+    };
+    let row = |text: &str| format!("- O-000150 | {text} |\n");
+    let head = "## 2026-12-30\n\n";
+    let (a, b, c) = (row("closed"), row("a correction"), row("one more"));
+    publish(&format!("{head}{a}{b}{c}"), &["commit", "-qm", "done"]);
+    publish(&format!("{head}{a}{c}{b}"), &["commit", "-qm", "reorder"]);
+    // Nothing vouches for what a service commit brought without a stamp, and
+    // the file has to be put together again around it.
+    let stray = "- O-000151 | nobody stamped this |\n";
+    let text = format!("{head}{a}{c}{b}{stray}");
+    let unstamped: Vec<_> = UNPROVABLE
+        .iter()
+        .map(|arg| arg.replace("stranger", "owner"))
+        .collect();
+    publish(
+        &text,
+        &unstamped.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+
+    let status = settle_history(&w);
+    assert_eq!(status.state, "verified", "{status:?}");
+    assert_eq!(fx.remote_file("dev", REL).as_deref(), Some(text.as_str()));
+    let clocks = published_clocks(&w, REL);
+    let stray = clocks.get(&edit_clocks::row_key("O-000151")).unwrap();
+    assert_eq!(stray.src, "initial");
+    // An ordinary edit decides about such a row from now on.
+    g(root, &["fetch", "-q", "origin"]);
+    g(root, &["reset", "-q", "--hard", "origin/dev"]);
+    let edited = text.replace("nobody stamped this", "edited");
+    publish(&edited, &["commit", "-qm", "edit"]);
+    let status = settle_history(&w);
+    assert_eq!(status.state, "verified", "{status:?}");
+    assert_eq!(fx.remote_file("dev", REL).as_deref(), Some(edited.as_str()));
+}
+
+/// A service commit of a login that is not enrolled can never be proved.
+const UNPROVABLE: [&str; 9] = [
+    "-c",
+    "user.name=Solo Dev Hub",
+    "-c",
+    "user.email=noreply@solodevhub.app",
+    "commit",
+    "-qm",
+    "chore(sdh-sync): sync shared files",
+    "-m",
+    "SDH-Participant: stranger",
+];
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn a_long_history_is_read_at_once_and_leaves_the_repository_free() {
+    let w = verified_world();
+    let fx = &w.fx;
+    let git = gb();
+    for n in 1..=3 {
+        let id = format!("T-{n:06}");
+        let text = task_line(&id, "published", "open");
+        publish_commit(&w, "docs/todo.md", &text, &["commit", "-qm", "task"]);
+    }
+    crate::sync::shared::edit_history::fixture_forget_replays(&fx.main_dir);
+    let batch = crate::sync::shared::edit_history::TEST_BATCH.replace(1);
+    let free = std::cell::Cell::new(0);
+    let status = fixture_maintenance_paused(&fx.main_db, &git, fx.main_repo, &|| {
+        let guard = specs_policy_guard(fx.main_repo);
+        assert!(guard.try_lock().is_ok(), "others can use the repository");
+        free.set(free.get() + 1);
+    });
+    // The repair of the published history takes a second attempt to settle.
+    assert!(free.get() > 3, "read in portions: {}", free.get());
+    assert!(
+        !status
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("pending; checked"),
+        "one attempt reads all of it: {status:?}"
+    );
+    let status = fixture_maintenance_paused(&fx.main_db, &git, fx.main_repo, &|| {});
+    assert_eq!(status.state, "verified", "{status:?}");
+
+    // The published branch moves while the history is being read.
+    let text = task_line("T-000009", "first", "open");
+    publish_commit(&w, "docs/todo.md", &text, &["commit", "-qm", "task"]);
+    let moved = std::cell::Cell::new(None);
+    let status = fixture_maintenance_paused(&fx.main_db, &git, fx.main_repo, &|| {
+        if moved.take().is_none() {
+            let text = task_line("T-000009", "second", "open");
+            publish_commit(&w, "docs/todo.md", &text, &["commit", "-qm", "task"]);
+            g(&fx.main_dir, &["fetch", "-q", "origin"]);
+        }
+        moved.set(fx.remote_rev("dev"));
+    });
+    crate::sync::shared::edit_history::TEST_BATCH.set(batch);
+    assert_eq!(
+        (status.state, status.phase),
+        ("retrying", "fetch"),
+        "{status:?}"
+    );
+    assert_eq!(fx.remote_rev("dev"), moved.take(), "nothing was published");
+    for _ in 0..2 {
+        fixture_maintenance_paused(&fx.main_db, &git, fx.main_repo, &|| {});
+    }
+    let status = maintenance_status(&fx.main_db, fx.main_repo);
+    assert_eq!(status.state, "verified", "{status:?}");
+}
+
+#[test]
+#[ignore = "spawns git: slow on Windows; run with --include-ignored"]
+fn a_checkout_that_is_only_behind_follows_without_a_proof() {
+    use crate::sync::shared::edit_history::TEST_CHECKS;
+    let w = verified_world();
+    let fx = &w.fx;
+    let root = &fx.main_dir;
+    let attempt = || fixture_maintenance_paused(&fx.main_db, &gb(), fx.main_repo, &|| {});
+    let head = || g(root, &["rev-parse", "HEAD"]);
+    g(root, &["reset", "-q", "--hard"]);
+    let text = task_line("T-000001", "seed", "open");
+    let published = publish_commit(&w, "docs/todo.md", &text, &UNPROVABLE);
+    let imported = || ss::read_shared_import(&fx.main_db, fx.main_repo).blobs;
+    let before = imported();
+    let refused = attempt();
+    assert_eq!(refused.state, "blocked", "{refused:?}");
+    assert_eq!(head(), published, "the checkout is not held back");
+    assert_eq!(imported(), before, "the database waits for the proof");
+
+    let checks = TEST_CHECKS.get();
+    assert_eq!(attempt().detail, refused.detail);
+    assert_eq!(
+        TEST_CHECKS.get(),
+        checks,
+        "the same commits, the same answer"
+    );
+
+    // Local work of any kind keeps the checkout where it is.
+    let next = publish_commit(&w, "code.txt", "new\n", &["commit", "-qm", "code"]);
+    let tracked = g(root, &["ls-files", "--", ".gitattributes"]);
+    let kept = std::fs::read(root.join(&tracked)).unwrap();
+    write(root, &tracked, "* text=auto\n");
+    attempt();
+    assert_eq!(head(), published, "an edited checkout stays");
+    std::fs::write(root.join(&tracked), kept).unwrap();
+    write(root, "mine.txt", "mine\n");
+    g(root, &["add", "mine.txt"]);
+    g(root, &["commit", "-qm", "mine"]);
+    let mine = head();
+    attempt();
+    assert_eq!(head(), mine, "own commits stay");
+    g(root, &["reset", "-q", "--hard", &published]);
+    attempt();
+    assert_eq!(head(), next);
 }
 
 #[test]

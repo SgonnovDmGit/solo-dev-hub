@@ -1536,6 +1536,19 @@ fn merge_with_bases(
                     }
                 }
             }
+            // A repeated row number is a record of its own: it follows its
+            // stamp like any note, and only the stamp can bring it in.
+            Line::Dup(s) if !prose_deleted(s) => {
+                let tr = s.trim();
+                let live = clocks
+                    .is_some_and(|c| valid_stamp(c.ledger, &prose_key_for(s), tr, c.now).is_some());
+                if live && !out.iter().any(|l| l.text.trim() == tr) {
+                    let anchor = anchor_for(&t, i, &out);
+                    let at = anchor.map_or(out.len(), |a| a + 1);
+                    out.insert(at, OLine::other(s));
+                    known.insert(tr.to_string());
+                }
+            }
             Line::Other(s) if !prose_deleted(s) => {
                 let tr = s.trim();
                 let live = clocks
@@ -1684,6 +1697,26 @@ mod tests {
     }
 
     const TODO_BASE: &str = "# Todo\n\n## v1.20.0 — contributor mode\n\n- [ ] T-000001 | first task | 2 | high | open | 2026-10-01\n- [ ] T-000002 | second task | 1 | low | open | 2026-10-02\n- [ ] T-000003 | third task | 3 | medium | open | 2026-10-03\n";
+
+    #[test]
+    fn a_repeated_row_number_survives_when_the_file_is_put_together_again() {
+        use crate::sync::clock_stamp::stamp_file_delta;
+        let old = "## 2026-12-30\n\n- O-000150 | closed |\n";
+        let text = format!("{old}- O-000150 | a correction |\n- O-000150 | one more |\n");
+        let mut ledger = ClockLedger::new("docs/done.md");
+        stamp_file_delta(Done, "", old, &mut ledger, 10, "a");
+        stamp_file_delta(Done, old, &text, &mut ledger, 20, "b");
+        let project = |ours: &str, theirs: &str, ledger: &ClockLedger| {
+            merge_shared_file_projection(Done, ours, theirs, ledger)
+                .unwrap()
+                .0
+        };
+        assert_eq!(project(&text, old, &ledger), text);
+        assert_eq!(project(old, &text, &ledger), text);
+        let shorter = text.replace("- O-000150 | a correction |\n", "");
+        stamp_file_delta(Done, &text, &shorter, &mut ledger, 30, "c");
+        assert_eq!(project(old, &text, &ledger), shorter);
+    }
 
     #[test]
     fn kind_for_path_variants() {

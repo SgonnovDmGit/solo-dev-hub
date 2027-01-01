@@ -2,6 +2,23 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/). Russian version: [Changelog.ru.md](Changelog.ru.md).
 
+## [Unreleased]
+
+Update the owner first, then the participants. Until a participant updates, the owner's letters keep moving, but the participant's own check of the repository can stay blocked.
+
+### Added
+- The owner can move a participant to another branch or remove them on the Participants tab. Task and bug numbers stay with the login: nobody else gets the range of a removed participant, and they get it back if they return. Everything they sent stays and still counts as theirs. Removal waits until the remaining participants run 1.26.11 (T-000358).
+- SDH says why letters of a shared repository wait: the folder is on another branch, is behind GitHub or has commits that were not pushed, the history is still being read, a participant runs an old version or their branch is gone. A manual sync says it at once, the repository's status line once the reason has lasted a whole round of auto-sync (T-000362).
+
+### Fixed
+- Checking a long history no longer holds the repository for minutes. The history is read while syncs and letters use the repository, and the answer is remembered, a refusal too. In a repository with two thousand commits every check used to take it for almost three minutes, now for a few seconds (T-000361).
+- A folder without local changes that is only behind GitHub is brought up to date at once instead of waiting for the check. Letters are not put into a folder that is behind (T-000361).
+- Auto-sync comes back to a repository another operation held, once, as soon as it is free. It also no longer skips the exchange because the background check has just fetched the same branches (T-000360).
+- A participant's branch deleted or renamed on GitHub no longer stops the exchange for everybody else. The Participants tab shows it (T-000359).
+- Edits made while resolving a merge no longer block a shared repository for good: a renumbered task or a rewritten line counts as an edit made at the time of the merge. What a person has overruled in the owner's branch with a merge does not come back. A record that a merge dropped returns if it is still in somebody's branch (T-000364).
+- Several lines with one number in `done.md` or `todo.md` are kept when SDH puts the file together. They used to disappear from the result, and the check then refused it (T-000364).
+- A line whose time nobody can prove keeps the owner's version instead of stopping the whole repository (T-000364).
+
 ## [1.26.10] — 2026-12-28
 
 ### Changed

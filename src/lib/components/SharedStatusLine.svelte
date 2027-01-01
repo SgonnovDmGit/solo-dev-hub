@@ -6,9 +6,10 @@
   import { tStore } from '$lib/i18n';
   import { addToast } from '$lib/stores/ui';
   import { sharedErrorText } from '$lib/utils/sync-issues';
-  import { mergeSharedUpstream, acceptNewMainBranch, allowPublicSharing } from '$lib/api/tauri-commands';
-  import type { RepoSharedState } from '$lib/types';
-  import { describeSharedStatus, fillParams, parseMergeDetail } from '$lib/utils/shared-mode';
+  import { mergeSharedUpstream, acceptNewMainBranch, allowPublicSharing, askToReturn } from '$lib/api/tauri-commands';
+  import type { ExchangeHold, RepoSharedState } from '$lib/types';
+  import { autoSyncIntervalMin } from '$lib/stores/settings';
+  import { describeSharedStatus, fillParams, holdLine, lastingHolds, parseMergeDetail } from '$lib/utils/shared-mode';
 
   import ConfirmDialog from './ConfirmDialog.svelte';
 
@@ -17,11 +18,15 @@
     shared: RepoSharedState;
     /** The owner's login (structure), for the "pending approval" line. */
     ownerLogin: string | null;
+    /** T-000362: why letters of this repo wait. */
+    holds?: ExchangeHold[];
     /** An action changed the state: reload it. */
     onRefresh: () => void;
   }
 
-  let { repoId, shared, ownerLogin, onRefresh }: Props = $props();
+  let { repoId, shared, ownerLogin, holds = [], onRefresh }: Props = $props();
+
+  const waiting = $derived(lastingHolds(holds, $autoSyncIntervalMin).map(holdLine));
 
   const line = $derived(describeSharedStatus(shared, ownerLogin));
   const text = $derived(
@@ -79,6 +84,20 @@
     }
   }
 
+  async function handleReturn() {
+    if (busy) return;
+    busy = true;
+    try {
+      await askToReturn(repoId);
+      addToast($tStore('shared.return.done'), 'info');
+      onRefresh();
+    } catch (err) {
+      addToast(fillParams($tStore('shared.member.failed'), [sharedErrorText(err)]), 'error');
+    } finally {
+      busy = false;
+    }
+  }
+
   // T-000345: everybody will see what is published from now on.
   async function handleAllowPublic() {
     confirmPublic = false;
@@ -107,6 +126,10 @@
       <button type="button" class="action" onclick={handleAccept} disabled={busy} title={$tStore('shared.acceptBranch.hint' as any)}>
         {$tStore('shared.acceptBranch.button' as any)}
       </button>
+    {:else if line.action === 'return'}
+      <button type="button" class="action" onclick={handleReturn} disabled={busy}>
+        {$tStore('shared.return.button')}
+      </button>
     {:else if line.action === 'allow_public'}
       <button type="button" class="action" onclick={() => (confirmPublic = true)} disabled={busy}>
         {$tStore('shared.public.button')}
@@ -114,6 +137,12 @@
     {/if}
   </div>
 {/if}
+{#each waiting as reason (reason.code)}
+  <div class="shared-status {reason.severity}" data-status={reason.code}>
+    <span class="icon" aria-hidden="true">{reason.icon}</span>
+    <span class="text">{fillParams($tStore(reason.textKey), reason.params)}</span>
+  </div>
+{/each}
 {#if confirmPublic}
   <ConfirmDialog
     title={$tStore('shared.public.title')}

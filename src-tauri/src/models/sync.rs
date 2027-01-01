@@ -93,6 +93,8 @@ pub enum SyncIssueCode {
     SharedNoOwnBranch,
     /// F-000044: the join request waits for the owner's approval. subject = repo.
     SharedPendingApproval,
+    /// T-000358: the owner has removed this participant.
+    SharedRemoved,
     /// T-000262: a merge into the checked-out branch waits on dirty shared
     /// paths an install that publishes nothing cannot resolve. subject = repo,
     /// target = branch.
@@ -273,15 +275,30 @@ pub struct SyncResult {
     /// `set_shared_admin_verified`; the backend never calls GitHub itself.
     #[serde(default)]
     pub admin_checks: Vec<AdminCheck>,
-    /// T-000334: repos of this manual sync that another operation held, so part
-    /// of their work was skipped. Not an issue: the frontend waits for them
-    /// (`wait_for_repos`) and repeats the sync. Always empty for an automatic one.
+    /// T-000334: repos of this sync that another operation held, so part of
+    /// their work was skipped. Not an issue: the frontend waits for them
+    /// (`wait_for_repos`) and repeats the sync.
     #[serde(default)]
     pub busy: Vec<BusyRepo>,
+    /// T-000362: why letters of these repos are not moving. Only a manual sync
+    /// says it at once; the repo's status line shows it otherwise.
+    #[serde(default)]
+    pub holds: Vec<ExchangeHold>,
     /// T-000347: no repo was skipped as busy or put off until its chronology is
     /// ready. An automatic sync decides by it whether the project may rest.
     #[serde(skip)]
     pub complete: bool,
+}
+
+/// T-000362: one reason why letters of a repo wait. `code` names the text, its
+/// placeholders are `params`.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct ExchangeHold {
+    pub repo_id: i64,
+    pub repo: String,
+    pub code: String,
+    pub params: Vec<String>,
+    pub held_secs: u64,
 }
 
 /// T-000334: one repo a manual sync had to skip.
@@ -356,6 +373,26 @@ pub struct ParticipantActivity {
     /// branch (`.sdh/app-versions/<login>.json`); `None` when unknown — an old
     /// binary, a missing or malformed file, never a guessed value.
     pub app_version: Option<String>,
+    /// T-000359: their branch is gone from GitHub; the others work on.
+    #[serde(default)]
+    pub branch_missing: bool,
+}
+
+/// T-000358: a branch the owner can give a participant. One that is not
+/// `ready` lacks the project's chronology: the owner's branch goes in first.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemberBranch {
+    pub name: String,
+    pub ready: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemberOptions {
+    pub branches: Vec<MemberBranch>,
+    /// Participants whose version would lose track of a removed one.
+    pub outdated: Vec<String>,
+    /// Commits of people that only this participant's branch has.
+    pub unmerged: usize,
 }
 
 /// F-000044 / T-000220: result of switching shared mode off.
@@ -642,6 +679,7 @@ mod tests {
             SharedNeedsManualMerge,
             SharedNoOwnBranch,
             SharedPendingApproval,
+            SharedRemoved,
             SharedMergeDeferred,
             SharedNoLogin,
             CloneTargetInvalid,
@@ -685,6 +723,7 @@ mod tests {
                 | SharedNeedsManualMerge
                 | SharedNoOwnBranch
                 | SharedPendingApproval
+                | SharedRemoved
                 | SharedMergeDeferred
                 | SharedNoLogin
                 | CloneTargetInvalid

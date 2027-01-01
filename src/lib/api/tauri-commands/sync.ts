@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { IgnoreFix } from '$lib/types';
 import { refreshProposalsSummary } from '$lib/stores/proposals';
-import type { PublishedHeads, SyncResult, RequirementInfo, RepoRename, CodexEdgeInfo, PeerChannelInfo, InitDocsOutcome, SyncGlobalClaudeResult, SharedPreflight, SharedMergeResult, SharedDisableResult, ApproveJoinResult, JoinRequest, ProjectStructure, ParticipantActivity, ChronologyStatus } from '$lib/types';
+import type { PublishedHeads, SyncResult, RequirementInfo, RepoRename, CodexEdgeInfo, PeerChannelInfo, InitDocsOutcome, SyncGlobalClaudeResult, SharedPreflight, SharedMergeResult, SharedDisableResult, ApproveJoinResult, ExchangeHold, MemberOptions, JoinRequest, ProjectStructure, ParticipantActivity, ChronologyStatus } from '$lib/types';
 
 
 // ── Requirements sync commands ──────────────────────────────────────────────
@@ -134,6 +134,26 @@ export async function disableSharedMode(repoId: number): Promise<SharedDisableRe
  */
 export async function approveJoinRequest(repoId: number, login: string, branch: string): Promise<ApproveJoinResult> {
   return invoke<ApproveJoinResult>('approve_join_request', { repoId, login, branch });
+}
+
+/** T-000362: why letters of this repo are not moving, from the last syncs. */
+export async function sharedExchangeHolds(repoId: number): Promise<ExchangeHold[]> {
+  return invoke<ExchangeHold[]>('shared_exchange_holds', { repoId });
+}
+
+/** T-000358, owner: the branches `login` can be moved to and what removal means. Asks GitHub. */
+export async function sharedMemberOptions(repoId: number, login: string): Promise<MemberOptions> {
+  return invoke<MemberOptions>('shared_member_options', { repoId, login });
+}
+
+/** T-000358, owner: give `login` another branch; `null` removes them. */
+export async function changeSharedMember(repoId: number, login: string, branch: string | null): Promise<ProjectStructure> {
+  return invoke<ProjectStructure>('change_shared_member', { repoId, login, branch });
+}
+
+/** T-000358: a removed participant asks the owner to take them back. */
+export async function askToReturn(repoId: number): Promise<void> {
+  return invoke<void>('ask_to_return', { repoId });
 }
 
 export async function sharedChronologyStatus(repoId: number): Promise<ChronologyStatus> {

@@ -10,6 +10,7 @@ import { toastRulesFindings } from '$lib/utils/rules-report';
 import { toastSyncIssues, visibleSyncIssues } from '$lib/utils/sync-issues';
 import { tf } from '$lib/i18n';
 import { waitForRepos } from '$lib/api/tauri-commands';
+import { holdLine } from '$lib/utils/shared-mode';
 import type { BusyRepo, SyncResult } from '$lib/types';
 
 // T-000227: the toast-free core (sync + administrator checks + at most one re-run).
@@ -77,6 +78,12 @@ async function syncAndReport(
       const header = tf('sync.errors', issues.length);
       toastSyncIssues(`${header}\n{0}`, issues, 'warning');
     }
+    // T-000362: what stands in the way of letters is named at once to whoever asked.
+    const reasons = (result.holds ?? []).map((hold) => {
+      const { textKey, params } = holdLine(hold);
+      return `${hold.repo}: ${tf(textKey, ...params)}`;
+    });
+    if (reasons.length > 0) addToast(reasons.join('\n'), 'warning');
     // F-000039: report REQ pairs auto-closed via .impl.md acknowledgement.
     if (result.auto_closed.length > 0) {
       addToast(tf('sync.autoClosed', result.auto_closed.length), 'info');

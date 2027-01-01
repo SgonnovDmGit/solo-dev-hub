@@ -7,14 +7,17 @@ import { get } from 'svelte/store';
 import { autoSyncEnabled, autoSyncIntervalMin, autoSyncLastAt, saveAutoSyncLastAt } from './settings';
 import { projects } from './projects';
 import { syncProjectCore } from '$lib/sync-core';
-import { finishAutomaticSync } from '$lib/api/tauri-commands';
+import { finishAutomaticSync, waitForRepos } from '$lib/api/tauri-commands';
 import { toastRulesFindings } from '$lib/utils/rules-report';
 import { refreshAfterSync } from './shared';
 
 const CHECK_INTERVAL_MS = 60_000;
+// A stuck operation must not stop automatic syncs: the next run tries again.
+const BUSY_WAIT_MS = 2 * 60_000;
 let timer: ReturnType<typeof setInterval> | null = null;
 let running = false;
 let lastRunMs = 0;
+let manualRuns = 0;
 
 export function startAutoSyncTimer(): void {
   if (timer) return;
@@ -37,15 +40,18 @@ async function tick(): Promise<void> {
   if (enabled.length === 0) return;
   running = true;
   try {
+    const manualBefore = manualRuns;
+    const held = new Map<number, number[]>();
     for (const p of enabled) {
-      try {
-        const result = await syncProjectCore(p.id, undefined, true);
-        if (result.errors.length) console.debug('Automatic sync diagnostics:', result.errors);
-        // T-000207: a rule uptake or a lost hand-back marker is rare and must
-        // never pass unnoticed — unlike ordinary errors, report it every time.
-        toastRulesFindings({ taken: result.rules_taken, lost: result.rules_lost, superseded: [] });
-      } catch (err) {
-        console.warn('Automatic sync:', err);
+      const busy = await syncQuietly(p.id);
+      if (busy.length) held.set(p.id, busy);
+    }
+    // T-000360: a repo held by a background check was skipped. One repeat once
+    // it is free, unless the user has started a sync meanwhile.
+    if (held.size && await freeInTime([...new Set([...held.values()].flat())])) {
+      for (const id of held.keys()) {
+        if (manualRuns !== manualBefore) break;
+        await syncQuietly(id);
       }
     }
     try {
@@ -66,8 +72,38 @@ async function tick(): Promise<void> {
   }
 }
 
+/** One project without toasts on errors; resolves to the repos it had to skip. */
+async function syncQuietly(projectId: number): Promise<number[]> {
+  try {
+    const result = await syncProjectCore(projectId, undefined, true);
+    if (result.errors.length) console.debug('Automatic sync diagnostics:', result.errors);
+    // T-000207: a rule uptake or a lost hand-back marker is rare and must
+    // never pass unnoticed — unlike ordinary errors, report it every time.
+    toastRulesFindings({ taken: result.rules_taken, lost: result.rules_lost, superseded: [] });
+    return result.busy.map((repo) => repo.id);
+  } catch (err) {
+    console.warn('Automatic sync:', err);
+    return [];
+  }
+}
+
+async function freeInTime(repos: number[]): Promise<boolean> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<boolean>((resolve) => {
+    timeout = setTimeout(() => resolve(false), BUSY_WAIT_MS);
+  });
+  const free = waitForRepos(repos).then(() => true, (err) => {
+    console.warn('Waiting for busy repositories:', err);
+    return false;
+  });
+  const done = await Promise.race([free, late]);
+  clearTimeout(timeout);
+  return done;
+}
+
 // Called when a MANUAL sync happens, to reset the elapsed clock (debounce): the
 // next auto-run waits a full interval after a manual sync.
 export function noteManualSync(): void {
+  manualRuns += 1;
   lastRunMs = Date.now();
 }

@@ -196,6 +196,8 @@ impl<'a> Side<'a> {
             if !s.writable(self.git, self.root)
                 && !(retry && self.retry_writer(s, &rel, old.as_deref())?)
             {
+                let reason = holds::checkout(self.git, self.root, s);
+                holds::set(self.repo.id, About::Checkout, reason);
                 return Ok(false);
             }
             // A different version has already arrived through Git or the

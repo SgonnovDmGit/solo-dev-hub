@@ -1,5 +1,6 @@
 //! Per-project transport. A missing publication is not an empty directory.
 //! Only the operation that fetched the refs can use them for a delivery.
+use super::holds::{self, About};
 use super::inoutbox::{snapshot, Snapshot};
 use super::*;
 use crate::sync::local_req_closure as closure;
@@ -142,22 +143,21 @@ impl Exchange {
                 let Some(gh) = repo.github_name.as_deref() else {
                     continue;
                 };
-                if maintenance::verify_origin_urls(&scoped, &root, gh).is_err()
-                    || !net_slot(
-                        NetKind::Fetch,
-                        id,
-                        &root,
-                        if explicit {
-                            Duration::ZERO
-                        } else {
-                            min_net_interval()
-                        },
-                    )
-                {
+                if maintenance::verify_origin_urls(&scoped, &root, gh).is_err() {
                     continue;
                 }
-                if let Err(err) = git_sync::fetch_shared_heads(&scoped, &root) {
-                    issues.push(repo_issue(Code::SharedFetchFailed, &repo).detail(err.to_string()));
+                let interval = if explicit {
+                    Duration::ZERO
+                } else {
+                    min_net_interval()
+                };
+                if net_slot(NetKind::Fetch, id, &root, interval) {
+                    if let Err(err) = fetch_noted(&scoped, id, &root) {
+                        let detail = err.to_string();
+                        issues.push(repo_issue(Code::SharedFetchFailed, &repo).detail(detail));
+                        continue;
+                    }
+                } else if !just_fetched(id, &root, interval) {
                     continue;
                 }
             }
@@ -165,6 +165,7 @@ impl Exchange {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("[inoutbox] #{id}: {e}");
+                    holds::set(id, About::Branches, Some(holds::unreadable(&e)));
                     if let Some(p) = pass {
                         if explicit && is_chronology_wait(&e) {
                             maintenance::defer_project(p, project);
@@ -238,6 +239,11 @@ impl Exchange {
             if extra && !failed && can_write {
                 self.neighbors.push(repo);
             }
+            holds::set(id, About::Branches, None);
+            holds::set(id, About::Member, source.missing_member());
+            if holds::checkout(&scoped, &root, &source).is_none() {
+                holds::set(id, About::Checkout, None);
+            }
             self.sources.insert(id, source);
             self.blocked.remove(&id);
         }
@@ -292,6 +298,14 @@ impl Exchange {
             }
         }
         issues
+    }
+
+    /// Why letters of this project's repositories are not moving.
+    pub(in crate::sync) fn holds(&self, db: &AppDb) -> Vec<crate::models::ExchangeHold> {
+        self.routes
+            .keys()
+            .flat_map(|id| holds::of(db, *id))
+            .collect()
     }
 
     pub(in crate::sync) fn source(&self, id: i64) -> Option<&Snapshot> {

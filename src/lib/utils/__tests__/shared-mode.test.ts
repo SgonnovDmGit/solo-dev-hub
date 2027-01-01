@@ -14,6 +14,8 @@ import {
   parseDevBranchChanged,
   describeSharedStatus,
   fillParams,
+  holdLine,
+  lastingHolds,
   sidebarBadge,
   buildParticipantRows,
   pendingRequestCount,
@@ -124,6 +126,8 @@ describe('number bands', () => {
       ],
     });
     expect(mainBandCeiling(s)).toBe(499999);
+    const left = { participants: s.participants.slice(0, 1), former: [{ login: 'a', band_start: 500000 }] };
+    expect(mainBandCeiling(structure(left))).toBe(499999);
   });
 
   it('shows a contributor their own band, nobody else', () => {
@@ -231,6 +235,7 @@ describe('describeSharedStatus', () => {
     expect(describeSharedStatus(state({ shared_status: 'push_failed' }))).toBeNull();
     expect(describeSharedStatus(state({ shared_status: 'no_own_branch' }))!.textKey).toBe('shared.status.noOwnBranch');
     expect(describeSharedStatus(state({ shared_status: 'shared_no_login' }))!.textKey).toBe('shared.status.noLogin');
+    expect(describeSharedStatus(state({ shared_status: 'removed', shared_role: 'pending' }))!.textKey).toBe('shared.status.removed');
     const p = describeSharedStatus(state({ shared_status: 'pending_approval' }), 'Owner')!;
     expect(p.textKey).toBe('shared.status.pendingApproval');
     expect(p.params).toEqual(['Owner']);
@@ -420,15 +425,31 @@ describe('autoSyncOffHint', () => {
   });
 });
 
+describe('why letters wait', () => {
+  const held = (code: string, held_secs: number, params: string[] = []) => ({ repo_id: 1, repo: 'api', code, params, held_secs });
+
+  it('shows a reason only after a whole round of automatic syncs', () => {
+    const holds = [held('behind', 899), held('branch', 900)];
+    expect(lastingHolds(holds, 15).map((h) => h.code)).toEqual(['branch']);
+  });
+
+  it('has a text for every known reason and keeps an unknown one readable', () => {
+    expect(holdLine(held('branch', 0, ['a', 'dev']))).toMatchObject({ textKey: 'shared.hold.branch', params: ['a', 'dev'] });
+    expect(holdLine(held('reading', 0, ['1', '2'])).severity).toBe('info');
+    expect(holdLine(held('other', 0, ['disk full']))).toMatchObject({ textKey: 'shared.hold.other', params: ['disk full'] });
+    expect(holdLine(held('brand_new', 0))).toMatchObject({ textKey: 'shared.hold.other', params: ['brand_new'] });
+  });
+});
+
 describe('activityByLogin', () => {
   it('keys by lower-cased login and keeps nulls', () => {
     const m = activityByLogin([
       { login: 'Helper', last_at: '2026-10-20T10:00:00Z', app_version: '1.23.0' },
-      { login: 'other', last_at: null },
+      { login: 'other', last_at: null, branch_missing: true },
     ]);
-    expect(m.get('helper')).toEqual({ last_at: '2026-10-20T10:00:00Z', app_version: '1.23.0' });
+    expect(m.get('helper')).toEqual({ last_at: '2026-10-20T10:00:00Z', app_version: '1.23.0', branch_missing: false });
     // A missing app_version reads as unknown, never guessed.
-    expect(m.get('other')).toEqual({ last_at: null, app_version: null });
+    expect(m.get('other')).toEqual({ last_at: null, app_version: null, branch_missing: true });
     expect(m.has('nobody')).toBe(false);
   });
 });

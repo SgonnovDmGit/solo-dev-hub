@@ -1,6 +1,6 @@
 // F-000044 / T-000223: pure helpers of the contributor-mode UI (shared repos).
 // No Svelte, no Tauri — everything here is unit-tested.
-import type { RepoSharedState, ProjectStructure, JoinRequest } from '$lib/types';
+import type { ExchangeHold, RepoSharedState, ProjectStructure, JoinRequest } from '$lib/types';
 import type { TranslationKey } from '$lib/i18n/translations';
 
 /** Ids below this belong to the owner; participants start here (backend `FIRST_PARTICIPANT_BAND`). */
@@ -75,9 +75,9 @@ export function bandLabel(start: number): string {
   return `${start}–${start + BAND_SIZE - 1}`;
 }
 
-/** Top of the owner's band: the first participant band or the default ceiling. */
-export function mainBandCeiling(structure: Pick<ProjectStructure, 'participants'>): number {
-  const starts = structure.participants.map((p) => p.band_start);
+/** Top of the owner's band: the first band ever given away or the default ceiling. */
+export function mainBandCeiling(structure: Pick<ProjectStructure, 'participants' | 'former'>): number {
+  const starts = [...structure.participants, ...(structure.former ?? [])].map((p) => p.band_start);
   return (starts.length > 0 ? Math.min(...starts) : FIRST_PARTICIPANT_BAND) - 1;
 }
 
@@ -138,7 +138,7 @@ export function parseDevBranchChanged(detail: string | null | undefined): { pin:
   return { pin: rest.slice(0, at), next: rest.slice(at + 1) };
 }
 
-export type StatusAction = 'merge' | 'accept_branch' | 'allow_public';
+export type StatusAction = 'merge' | 'accept_branch' | 'allow_public' | 'return';
 export type StatusSeverity = 'warn' | 'error' | 'info';
 
 export interface StatusLine {
@@ -210,6 +210,8 @@ export function describeSharedStatus(
       return line(code, 'warn', '⚠', 'shared.status.noOwnBranch', [], null);
     case 'pending_approval':
       return line(code, 'info', '⏳', 'shared.status.pendingApproval', [ownerLogin ?? '?'], null);
+    case 'removed':
+      return line(code, 'info', '⏸', 'shared.status.removed', [], 'return');
     case 'shared_untrusted': {
       const changed = parseDevBranchChanged(detail);
       return changed
@@ -235,6 +237,26 @@ function line(
   return { code, severity, icon, textKey, params, action };
 }
 
+const HOLDS = ['missing', 'branch', 'unpushed', 'behind', 'operation', 'reading', 'outdated'] as const;
+
+/** T-000362: the text of one reason why letters wait. */
+export function holdLine(hold: Pick<ExchangeHold, 'code' | 'params'>): StatusLine {
+  const known = HOLDS.find((code) => code === hold.code);
+  return line(
+    `hold_${hold.code}`,
+    hold.code === 'reading' ? 'info' : 'warn',
+    hold.code === 'reading' ? '⏳' : '⚠',
+    `shared.hold.${known ?? 'other'}`,
+    known ? hold.params : [hold.params.join(' ') || hold.code],
+    null,
+  );
+}
+
+/** A reason is worth a line once it has outlived a whole round of automatic syncs. */
+export function lastingHolds(holds: ExchangeHold[], intervalMin: number): ExchangeHold[] {
+  return holds.filter((hold) => hold.held_secs >= intervalMin * 60);
+}
+
 /** Fill the `{0}`, `{1}`… placeholders. */
 export function fillParams(template: string, params: string[]): string {
   return params.reduce((s, p, i) => s.split(`{${i}}`).join(p), template);
@@ -256,7 +278,7 @@ export function sidebarBadge(state: RepoSharedState | null | undefined): Sidebar
   if (!isSharedRepo(state)) return null;
   if (state!.public_hold) return { glyph: '⚠', problem: true };
   const status = state!.shared_status;
-  if (status && !['pending_approval', 'fetch_failed', 'push_failed', 'remote_file_stale'].includes(status)) {
+  if (status && !['pending_approval', 'removed', 'fetch_failed', 'push_failed', 'remote_file_stale'].includes(status)) {
     return { glyph: '⚠', problem: true };
   }
   return { glyph: '⇄', problem: false };
@@ -396,9 +418,12 @@ export function autoSyncOffHint(
 
 /** `login (any case) -> activity` from the activity list; keys are lower-cased. */
 export function activityByLogin(
-  list: { login: string; last_at: string | null; app_version?: string | null }[],
-): Map<string, { last_at: string | null; app_version: string | null }> {
+  list: { login: string; last_at: string | null; app_version?: string | null; branch_missing?: boolean }[],
+): Map<string, { last_at: string | null; app_version: string | null; branch_missing: boolean }> {
   return new Map(
-    list.map((a) => [a.login.trim().toLowerCase(), { last_at: a.last_at, app_version: a.app_version ?? null }]),
+    list.map(({ login, last_at, app_version, branch_missing }) => [
+      login.trim().toLowerCase(),
+      { last_at, app_version: app_version ?? null, branch_missing: branch_missing ?? false },
+    ]),
   );
 }

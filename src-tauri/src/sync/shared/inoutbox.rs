@@ -221,6 +221,10 @@ impl Snapshot {
         }
     }
 
+    pub(super) fn missing_member(&self) -> Option<crate::models::ExchangeHold> {
+        holds::missing(&self.structure, &self.tips)
+    }
+
     pub(crate) fn writable(&self, git: &GitBinary, root: &Path) -> bool {
         self.writer_branch().is_some_and(|b| {
             current_branch(git, root).ok().flatten().as_ref() == Some(b)

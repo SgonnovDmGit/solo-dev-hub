@@ -114,6 +114,15 @@ pub struct Participant {
     pub band_start: u32,
 }
 
+/// T-000358: a participant the owner removed. What they wrote stays theirs, so
+/// their login and their numbers are kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct FormerParticipant {
+    pub login: String,
+    pub band_start: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ProjectStructure {
@@ -124,6 +133,8 @@ pub struct ProjectStructure {
     /// Names of connected microservice projects.
     pub microservices: Vec<String>,
     pub participants: Vec<Participant>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub former: Vec<FormerParticipant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topology: Option<super::topology::Pointer>,
     /// T-000345: the owner agreed to share this public repository.
@@ -517,7 +528,7 @@ pub fn validate_structure(
     if s.microservices.iter().any(|m| !is_valid_free_text(m)) {
         return Err("a microservice name is empty or malformed".to_string());
     }
-    if s.participants.len() > MAX_PARTICIPANTS as usize {
+    if s.participants.len() + s.former.len() > MAX_PARTICIPANTS as usize {
         return Err("too many participants".to_string());
     }
     for (i, p) in s.participants.iter().enumerate() {
@@ -543,6 +554,23 @@ pub fn validate_structure(
             if q.band_start == p.band_start {
                 return Err(format!("band {} is used twice", p.band_start));
             }
+        }
+    }
+    for (i, former) in s.former.iter().enumerate() {
+        if !is_valid_login(&former.login) || !is_valid_band_start(former.band_start) {
+            return Err(format!("former participant '{}' is invalid", former.login));
+        }
+        let mut others = s.former[..i]
+            .iter()
+            .map(|p| (&p.login, p.band_start))
+            .chain(s.participants.iter().map(|p| (&p.login, p.band_start)));
+        if others
+            .any(|(login, band)| logins_equal(login, &former.login) || band == former.band_start)
+        {
+            return Err(format!(
+                "former participant '{}' is listed twice",
+                former.login
+            ));
         }
     }
     Ok(())
@@ -645,6 +673,7 @@ pub fn serialize_structure(s: &ProjectStructure) -> String {
             .cmp(&b.band_start)
             .then_with(|| a.login.cmp(&b.login))
     });
+    s.former.sort_by_key(|p| p.band_start);
     let mut out = serde_json::to_string_pretty(&s).expect("structure serializes");
     out.push('\n');
     out
@@ -814,6 +843,7 @@ pub fn build_structure(
         repos,
         microservices,
         participants: existing.map(|e| e.participants.clone()).unwrap_or_default(),
+        former: existing.map(|e| e.former.clone()).unwrap_or_default(),
         topology: existing.and_then(|s| s.topology.clone()),
         public_ok: crate::sync::shared::public_hold::allowed(db, &github_name),
         peers: crate::sync::shared::inherited_peers::published(db, repo_id, &github_name),
@@ -843,10 +873,8 @@ pub fn derive_role(structure: Option<&ProjectStructure>, my_login: Option<&str>)
 /// Arithmetic saturates, so a malformed structure cannot overflow.
 pub fn band_for(structure: &ProjectStructure, login: &str) -> Option<(u32, u32)> {
     if logins_equal(&structure.main.login, login) {
-        let top = structure
-            .participants
-            .iter()
-            .map(|p| p.band_start)
+        let top = given_bands(structure)
+            .map(|(_, start)| start)
             .min()
             .map(|b| b.saturating_sub(1))
             .unwrap_or(MAIN_BAND_CEILING);
@@ -862,14 +890,27 @@ pub fn band_for(structure: &ProjectStructure, login: &str) -> Option<(u32, u32)>
 /// The login that owns the number `n` (any prefix): the participant whose band
 /// holds it, otherwise main (everything below the first participant band).
 pub fn band_owner(structure: &ProjectStructure, n: i64) -> String {
-    for p in &structure.participants {
-        if let Some((lo, hi)) = band_for(structure, &p.login) {
-            if n >= lo as i64 && n <= hi as i64 {
-                return p.login.clone();
-            }
-        }
-    }
-    structure.main.login.clone()
+    let holds = |start: u32| (start as i64..start as i64 + BAND_SIZE as i64).contains(&n);
+    given_bands(structure)
+        .find(|(_, start)| holds(*start))
+        .map_or(&structure.main.login, |(login, _)| login)
+        .clone()
+}
+
+/// Every range that was ever given away: nobody else gets its numbers.
+fn given_bands(structure: &ProjectStructure) -> impl Iterator<Item = (&String, u32)> {
+    let current = structure
+        .participants
+        .iter()
+        .map(|p| (&p.login, p.band_start));
+    current.chain(structure.former.iter().map(|p| (&p.login, p.band_start)))
+}
+
+pub fn is_former(structure: &ProjectStructure, login: &str) -> bool {
+    structure
+        .former
+        .iter()
+        .any(|p| logins_equal(&p.login, login))
 }
 
 // ---------------------------------------------------------------------------
@@ -1136,19 +1177,66 @@ pub fn approve_request(
     {
         return Err(format!("{} is already part of this project", req.login));
     }
-    let k = (0..MAX_PARTICIPANTS)
-        .find(|k| {
-            let start = FIRST_PARTICIPANT_BAND + k * BAND_SIZE;
-            !structure.participants.iter().any(|p| p.band_start == start)
-        })
-        .ok_or_else(|| "all five participant bands are taken".to_string())?;
+    let returning = structure
+        .former
+        .iter()
+        .find(|p| logins_equal(&p.login, &req.login));
+    let band_start = match returning {
+        Some(former) => former.band_start,
+        None => (0..MAX_PARTICIPANTS)
+            .map(|k| FIRST_PARTICIPANT_BAND + k * BAND_SIZE)
+            .find(|start| !given_bands(structure).any(|(_, given)| given == *start))
+            .ok_or_else(|| "all five participant bands are taken".to_string())?,
+    };
     let mut next = structure.clone();
+    next.former.retain(|p| !logins_equal(&p.login, &req.login));
     next.participants.push(Participant {
         login: req.login.clone(),
         branch: branch.to_string(),
-        band_start: FIRST_PARTICIPANT_BAND + k * BAND_SIZE,
+        band_start,
     });
     next.participants.sort_by_key(|p| p.band_start);
+    Ok(next)
+}
+
+/// What the owner can do with a participant (T-000358).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemberChange {
+    Branch(String),
+    Remove,
+}
+
+/// The structure after `change`; numbers stay with the login either way.
+pub fn change_member(
+    structure: &ProjectStructure,
+    login: &str,
+    change: &MemberChange,
+) -> Result<ProjectStructure, String> {
+    let mut next = structure.clone();
+    let index = next
+        .participants
+        .iter()
+        .position(|p| logins_equal(&p.login, login))
+        .ok_or_else(|| format!("{login} is not a participant of this project"))?;
+    match change {
+        MemberChange::Branch(branch) => {
+            let taken = std::iter::once(&next.main.dev_branch)
+                .chain(next.participants.iter().map(|p| &p.branch))
+                .any(|other| other.eq_ignore_ascii_case(branch));
+            if !is_valid_branch_name(branch) || taken {
+                return Err(format!("'{branch}' cannot be a participant's branch"));
+            }
+            next.participants[index].branch = branch.clone();
+        }
+        MemberChange::Remove => {
+            let gone = next.participants.remove(index);
+            next.former.push(FormerParticipant {
+                login: gone.login,
+                band_start: gone.band_start,
+            });
+            next.former.sort_by_key(|p| p.band_start);
+        }
+    }
     Ok(next)
 }
 
@@ -1252,6 +1340,9 @@ pub struct SharedImport {
     /// Sending an enrollment request does not complete that pass.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_project_sync: Option<PendingJoinProbe>,
+    /// The branch the owner's structure last named for this participant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrolled_branch: Option<String>,
     #[serde(default)]
     pub blobs: BTreeMap<String, String>,
     /// Unix seconds of the last probe of this repo for a shared structure
@@ -1810,6 +1901,7 @@ mod tests {
             ],
             microservices: vec!["mailer".into()],
             topology: None,
+            former: Vec::new(),
             public_ok: false,
             peers: Vec::new(),
             participants: vec![],
@@ -2279,6 +2371,46 @@ mod tests {
             .any(|p| p.login == "three" && p.band_start == 500_000));
         // the original is untouched
         assert!(s.participants.is_empty());
+    }
+
+    #[test]
+    fn a_removed_participant_keeps_the_numbers_until_they_return() {
+        let admins = AdminVerified::default();
+        let mut s = sample();
+        for login in ["one", "two"] {
+            s = approve_request(&s, &req(login)).unwrap();
+        }
+        let gone = change_member(&s, "ONE", &MemberChange::Remove).unwrap();
+        assert_eq!(gone.participants.len(), 1);
+        assert!(is_former(&gone, "one") && band_for(&gone, "one").is_none());
+        assert_eq!(band_for(&gone, "owner"), Some((1, 499_999)));
+        assert_eq!(band_owner(&gone, 500_001), "one");
+        validate_structure(&gone, "Owner/web", &admins).unwrap();
+        let text = serialize_structure(&gone);
+        assert_eq!(
+            parse_structure(text.as_bytes()).unwrap().former,
+            gone.former
+        );
+        assert!(!serialize_structure(&s).contains("former"));
+
+        let other = approve_request(&gone, &req("three")).unwrap();
+        assert_eq!(band_for(&other, "three"), Some((700_000, 799_999)));
+        let back = approve_request(&other, &req("One")).unwrap();
+        assert_eq!(band_for(&back, "one"), Some((500_000, 599_999)));
+        assert!(back.former.is_empty());
+
+        let moved = change_member(&s, "one", &MemberChange::Branch("one/new".into())).unwrap();
+        assert_eq!(moved.participants[0].branch, "one/new");
+        assert_eq!(band_for(&moved, "one"), band_for(&s, "one"));
+        for branch in ["dev", "two-dev", "one-dev", "a..b"] {
+            let change = MemberChange::Branch(branch.into());
+            assert!(change_member(&s, "one", &change).is_err(), "{branch}");
+        }
+        assert!(change_member(&s, "owner", &MemberChange::Remove).is_err());
+
+        let mut twice = gone.clone();
+        twice.former[0].band_start = 600_000;
+        assert!(validate_structure(&twice, "Owner/web", &admins).is_err());
     }
 
     #[test]

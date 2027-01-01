@@ -2186,6 +2186,7 @@ fn sample_structure() -> ProjectStructure {
         }],
         microservices: vec![],
         topology: None,
+        former: Vec::new(),
         public_ok: false,
         peers: Vec::new(),
         participants: vec![],
@@ -4587,6 +4588,33 @@ fn net_slot_throttles_each_kind_and_repo_separately() {
 }
 
 #[test]
+fn a_slot_taken_a_moment_ago_tells_whether_the_branches_are_fresh() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let long = Duration::from_secs(3600);
+    let fresh = || just_fetched(1, dir.path(), long);
+    assert!(!fresh(), "nobody has fetched");
+    assert!(net_slot(NetKind::Fetch, 1, dir.path(), long));
+    assert!(!fresh(), "a fetch that is running or has failed");
+    note_fetched(1, dir.path());
+    assert!(!net_slot(NetKind::Fetch, 1, dir.path(), long));
+    assert!(fresh());
+    assert!(!just_fetched(1, dir.path(), Duration::ZERO));
+    assert!(!just_fetched(2, dir.path(), long));
+    assert!(net_slot(NetKind::Fetch, 1, dir.path(), Duration::ZERO));
+    assert!(!fresh(), "the next fetch has not succeeded yet");
+
+    let mut pass = new_pass(&org_db("owner").1, dir.path(), "owner");
+    pass.repo.id = 1;
+    let prior = TEST_NET_INTERVAL.replace(long);
+    fetch_into(&gb(), &mut pass, FetchMode::Always);
+    assert!(!pass.fetched);
+    note_fetched(1, dir.path());
+    fetch_into(&gb(), &mut pass, FetchMode::Always);
+    TEST_NET_INTERVAL.set(prior);
+    assert!(pass.fetched && pass.net_ok);
+}
+
+#[test]
 fn a_recurring_issue_is_reported_once_until_it_changes() {
     let dir = tempfile::TempDir::new().unwrap();
     let issue = |d: &str| SyncIssue::new(Code::AutocommitFailed, "api").detail(d);
@@ -5862,6 +5890,7 @@ fn authors_follow_the_trailer_or_the_band() {
         repos: vec![],
         microservices: vec![],
         topology: None,
+        former: Vec::new(),
         public_ok: false,
         peers: Vec::new(),
         participants: vec![

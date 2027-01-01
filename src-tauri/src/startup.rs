@@ -47,6 +47,13 @@ impl Drop for ForegroundSync {
     }
 }
 
+/// A background check is between two portions of a long history.
+pub(crate) fn let_foreground_finish() {
+    while FOREGROUND_SYNCS.load(Ordering::SeqCst) > 0 {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 /// Run `work` off the async threads once a slot is free, first come first served.
 pub(super) async fn in_chronology_slot(
     slots: Arc<Semaphore>,
@@ -354,6 +361,7 @@ pub fn ordered<R: Runtime>(
                 | "disable_shared_mode"
                 | "set_repo_rule_proposals_mode"
                 | "approve_join_request"
+                | "change_shared_member"
                 | "merge_shared_upstream"
                 | "accept_new_main_branch"
                 | "set_repo_share_specs"

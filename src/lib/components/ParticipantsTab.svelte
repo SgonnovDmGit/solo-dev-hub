@@ -5,9 +5,12 @@
   import { tStore, locale } from '$lib/i18n';
   import type { ParticipantRow } from '$lib/utils/shared-mode';
   import { formatRelativeTime, nowTick } from '$lib/utils/time-format';
-  import type { ChronologyStatus } from '$lib/types';
+  import type { ChronologyStatus, ParticipantActivity } from '$lib/types';
+  import { fillParams } from '$lib/utils/shared-mode';
+  import MemberDialog from './MemberDialog.svelte';
 
   interface Props {
+    repoId: number;
     rows: ParticipantRow[];
     loading?: boolean;
     readFailed?: boolean;
@@ -17,11 +20,14 @@
     approving: string | null;
     onApprove: (login: string) => void;
     /** Last push + app version per login, keyed by lower-cased login (owner's install only). */
-    activity?: Map<string, { last_at: string | null; app_version: string | null }>;
+    activity?: Map<string, Omit<ParticipantActivity, 'login'>>;
     chronology?: ChronologyStatus | null;
+    /** The owner moved or removed a participant. */
+    onMembersChanged?: () => void;
   }
 
   let {
+    repoId,
     rows,
     loading = false,
     readFailed = false,
@@ -30,7 +36,14 @@
     onApprove,
     activity = new Map(),
     chronology = null,
+    onMembersChanged = () => {},
   }: Props = $props();
+
+  let member = $state<{ login: string; branch: string; mode: 'branch' | 'remove' } | null>(null);
+  const devBranch = $derived(rows.find((row) => row.kind === 'owner')?.branch ?? 'dev');
+  const canChange = (row: ParticipantRow): boolean => isOwnerInstall && row.kind === 'participant';
+  const branchMissing = (row: ParticipantRow): boolean =>
+    activity.get(row.login.trim().toLowerCase())?.branch_missing ?? false;
 
   // The column is the owner's view: a contributor's install has no such data.
   const lastPush = (row: ParticipantRow): string | null =>
@@ -91,7 +104,12 @@
             <td class="login">
               {row.login}{#if row.isMe}{' '}<span class="you">{$tStore('shared.you' as any)}</span>{/if}
             </td>
-            <td class="mono">{row.branch}</td>
+            <td>
+              <span class="mono">{row.branch}</span>
+              {#if branchMissing(row)}
+                <div class="missing">{fillParams($tStore('shared.member.branchMissing'), [row.branch])}</div>
+              {/if}
+            </td>
             <td class="mono">
               {#if row.kind === 'owner' && row.ownerCeiling !== null}
                 {$tStore('shared.bandUpTo' as any).replace('{0}', String(row.ownerCeiling))}
@@ -131,6 +149,11 @@
                   disabled={approving !== null}
                   title={$tStore('shared.approveHint' as any)}
                 >{$tStore('shared.approve' as any)}</button>
+              {:else if canChange(row)}
+                <button type="button" class="approve" onclick={() => (member = { ...row, mode: 'branch' })}
+                >{$tStore('shared.member.branch')}</button>
+                <button type="button" class="approve remove" onclick={() => (member = { ...row, mode: 'remove' })}
+                >{$tStore('shared.member.remove')}</button>
               {/if}
             </td>
           </tr>
@@ -142,6 +165,17 @@
     {/if}
   {/if}
 </div>
+{#if member}
+  <MemberDialog
+    {repoId}
+    login={member.login}
+    branch={member.branch}
+    {devBranch}
+    mode={member.mode}
+    onDone={() => { member = null; onMembersChanged(); }}
+    onClose={() => (member = null)}
+  />
+{/if}
 
 <style>
   .participants {
@@ -232,6 +266,20 @@
     background: transparent;
     color: var(--accent);
     cursor: pointer;
+  }
+
+  .remove {
+    border-color: var(--danger);
+    color: var(--danger);
+  }
+
+  .remove:hover:not(:disabled) {
+    background: var(--danger);
+  }
+
+  .missing {
+    font-size: 12px;
+    color: var(--toast-warning);
   }
 
   .approve:hover:not(:disabled) {

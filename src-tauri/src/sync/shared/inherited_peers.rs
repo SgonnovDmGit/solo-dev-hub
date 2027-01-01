@@ -174,6 +174,7 @@ mod tests {
             microservices: Vec::new(),
             participants: Vec::new(),
             topology: None,
+            former: Vec::new(),
             public_ok: false,
             peers: published(&owner.db, owner.ids[at], &github.unwrap()),
         }

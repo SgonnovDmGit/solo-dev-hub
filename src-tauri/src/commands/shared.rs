@@ -4,7 +4,8 @@
 use crate::db::AppDb;
 use crate::git_ops::{cached_git, shared_git};
 use crate::models::{
-    IgnoreFix, ParticipantActivity, SharedDisableResult, SharedMergeResult, SharedPreflight,
+    ExchangeHold, IgnoreFix, MemberOptions, ParticipantActivity, SharedDisableResult,
+    SharedMergeResult, SharedPreflight,
 };
 use crate::sync::shared;
 use crate::sync::shared_structure::{ApproveJoinResult, JoinRequest, ProjectStructure};
@@ -127,6 +128,42 @@ pub fn approve_join_request(
     branch: String,
 ) -> Result<ApproveJoinResult, String> {
     shared::approve_join_request_for(&db, Some(&shared_git()?), repo_id, &login, Some(&branch))
+}
+
+/// T-000362: why letters of this repo are not moving, from the last passes.
+#[tauri::command]
+pub fn shared_exchange_holds(db: State<AppDb>, repo_id: i64) -> Vec<ExchangeHold> {
+    shared::holds::of(&db, repo_id)
+}
+
+/// T-000358, owner only: what `login` can be moved to, and what removing them
+/// means.
+#[tauri::command(async)]
+pub fn shared_member_options(
+    db: State<AppDb>,
+    repo_id: i64,
+    login: String,
+) -> Result<MemberOptions, String> {
+    shared::member_options(&db, &shared_git()?, repo_id, &login)
+}
+
+/// T-000358, owner only: give `login` another branch, or remove them (`None`).
+#[tauri::command(async)]
+pub fn change_shared_member(
+    db: State<AppDb>,
+    repo_id: i64,
+    login: String,
+    branch: Option<String>,
+) -> Result<ProjectStructure, String> {
+    let next = shared::change_member(&db, &shared_git()?, repo_id, &login, branch.as_deref())?;
+    crate::startup::wake_repo_chronology(repo_id);
+    Ok(next)
+}
+
+/// T-000358: a removed participant asks the owner to take them back.
+#[tauri::command(async)]
+pub fn ask_to_return(db: State<AppDb>, repo_id: i64) -> Result<(), String> {
+    shared::ask_to_return(&db, repo_id)
 }
 
 /// Contributor: trust the owner's changed dev branch.

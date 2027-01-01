@@ -94,6 +94,7 @@ impl SyncCounters {
             committed: self.committed,
             admin_checks: self.admin_checks,
             busy: Vec::new(),
+            holds: Vec::new(),
             complete: false,
         }
     }
@@ -2047,7 +2048,7 @@ fn project_pass(
                 c.push(root_missing(srv));
                 phase(ProjectSyncStage::Publish);
                 finish_shared(db, git.as_ref(), shared, &mut c, auto_activate);
-                return Ok(finish_pass(db, project_id, explicit, c));
+                return Ok(finish_pass(db, project_id, c));
             }
 
             sync_client_to_server(db, srv, srv_base, &clients, git.as_ref(), &mut c);
@@ -2119,19 +2120,21 @@ fn project_pass(
         Some(&format!(r#"{{"project_id":{}}}"#, project_id)),
     );
 
-    Ok(finish_pass(db, project_id, explicit, c))
+    Ok(finish_pass(db, project_id, c))
 }
 
 /// T-000334: the result of a pass, naming the skipped repos this sync was meant
 /// to cover. Portfolio-wide steps also skip checkouts of unrelated projects;
 /// those are nobody's loss here.
-fn finish_pass(db: &AppDb, project_id: i64, explicit: bool, mut c: SyncCounters) -> SyncResult {
+fn finish_pass(db: &AppDb, project_id: i64, mut c: SyncCounters) -> SyncResult {
     let mut busy = std::mem::take(&mut c.busy);
     busy.append(&mut c.exchange.busy);
+    let holds = c.exchange.holds(db);
     let mut result = c.into_result();
+    result.holds = holds;
     let deferred = |issue: &SyncIssue| issue.code == Code::SharedChronologyDeferred;
     result.complete = busy.is_empty() && !result.errors.iter().any(deferred);
-    if !explicit || busy.is_empty() {
+    if busy.is_empty() {
         return result;
     }
     let mut scope = local_req_git_neighbors(db, project_id);
@@ -2874,7 +2877,7 @@ mod tests {
     }
 
     #[test]
-    fn a_manual_sync_names_only_its_own_busy_repos() {
+    fn a_sync_names_only_its_own_busy_repos() {
         let db = std::sync::Arc::new(make_db());
         let tmp = TempDir::new().unwrap();
         let app = db.create_project("App", None, "standard").unwrap().id;
@@ -2909,11 +2912,16 @@ mod tests {
         let manual = sync(true);
         let automatic = sync(false);
         drop(holds);
-        let mut names: Vec<_> = manual.busy.iter().map(|b| b.name.as_str()).collect();
-        names.sort_unstable();
-        assert_eq!(names, ["own", "peer", "service"]);
+        let names = |result: &SyncResult| {
+            let mut names: Vec<_> = result.busy.iter().map(|b| b.name.clone()).collect();
+            names.sort_unstable();
+            names
+        };
+        assert_eq!(names(&manual), ["own", "peer", "service"]);
+        // The commit step, the only one to visit the peer here, is left to the
+        // end of an automatic run.
+        assert_eq!(names(&automatic), ["own", "service"]);
         assert!(!manual.busy.iter().any(|b| b.id == unrelated));
-        assert!(automatic.busy.is_empty(), "{:?}", automatic.busy);
 
         // The early exit reports through the same place.
         fs::remove_dir_all(tmp.path().join("own")).unwrap();

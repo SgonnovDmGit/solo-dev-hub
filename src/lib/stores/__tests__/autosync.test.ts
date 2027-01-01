@@ -9,10 +9,12 @@ import { get, writable } from 'svelte/store';
 const syncProject = vi.fn();
 const setSharedAdminVerified = vi.fn();
 const finishAutomaticSync = vi.fn(async () => ({ errors: [] }));
+const waitForRepos = vi.fn();
 vi.mock('$lib/api/tauri-commands', () => ({
   syncProject: (id: number) => syncProject(id),
   probeSharedRepos: vi.fn(),
   finishAutomaticSync: () => finishAutomaticSync(),
+  waitForRepos: (ids: number[]) => waitForRepos(ids),
   setSharedAdminVerified: (...args: unknown[]) => setSharedAdminVerified(...args),
 }));
 
@@ -150,6 +152,55 @@ describe('auto-sync rule findings', () => {
     expect(syncProject).toHaveBeenCalledTimes(3);
     expect(finishAutomaticSync).toHaveBeenCalledTimes(1);
     expect(finishAutomaticSync.mock.invocationCallOrder[0]).toBeGreaterThan(syncProject.mock.invocationCallOrder[2]);
+  });
+
+  describe('with repos held by another operation', () => {
+    const held = (...ids: number[]) => result({ busy: ids.map((id) => ({ id, name: `repo-${id}` })) });
+    const ids = () => syncProject.mock.calls.map(([id]) => id);
+
+    beforeEach(async () => {
+      waitForRepos.mockReset();
+      const { projects } = await import('../projects');
+      const original = get(projects);
+      projects.set([7, 8, 9].map((id) => ({ ...original[0], id })));
+      syncProject
+        .mockResolvedValueOnce(held(1, 2)).mockResolvedValueOnce(result({})).mockResolvedValueOnce(held(2))
+        .mockResolvedValue(held(2));
+      return () => projects.set(original);
+    });
+
+    it('repeats only the projects that skipped them, once', async () => {
+      let release = () => {};
+      waitForRepos.mockReturnValueOnce(new Promise<void>((resolve) => { release = resolve; }));
+      await runOneTick();
+      expect(waitForRepos.mock.calls).toEqual([[[1, 2]]]);
+      expect(ids()).toEqual([7, 8, 9]);
+      release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ids()).toEqual([7, 8, 9, 7, 9]);
+      expect(waitForRepos).toHaveBeenCalledTimes(1);
+    });
+
+    it('leaves them to the next run when they stay held', async () => {
+      waitForRepos.mockReturnValueOnce(new Promise(() => {}));
+      finishAutomaticSync.mockClear();
+      await runOneTick();
+      await vi.advanceTimersByTimeAsync(119_000);
+      expect(finishAutomaticSync).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(ids()).toEqual([7, 8, 9]);
+      expect(finishAutomaticSync).toHaveBeenCalledTimes(1);
+    });
+
+    it('gives way to a manual sync', async () => {
+      let release = () => {};
+      waitForRepos.mockReturnValueOnce(new Promise<void>((resolve) => { release = resolve; }));
+      await runOneTick();
+      (await import('../autosync')).noteManualSync();
+      release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ids()).toEqual([7, 8, 9]);
+    });
   });
 
   it('rests for the whole interval after a run longer than the interval', async () => {

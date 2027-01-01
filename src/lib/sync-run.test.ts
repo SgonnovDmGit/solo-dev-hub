@@ -63,6 +63,15 @@ const held = (copied = 0): SyncResult => ({ ...report([], copied), busy: [{ id: 
 const settle = () => new Promise((resolve) => setTimeout(resolve));
 const texts = () => toast.mock.calls.map(([text, type]) => [type, text]);
 
+it('tells at once why letters are not moving', async () => {
+  const holds = [{ repo_id: 7, repo: 'api', code: 'branch', params: ['feature', 'dev'], held_secs: 0 }];
+  sync.mockResolvedValueOnce({ ...report([]), holds });
+  await runProjectSync(1);
+  const [text, type] = toast.mock.calls.at(-1)!;
+  expect(type).toBe('warning');
+  expect(text).toMatch(/^api: .*feature.*dev/);
+});
+
 it('names busy repos once, waits for them and repeats the same sync', async () => {
   let release = () => {};
   wait.mockReturnValueOnce(new Promise<void>((resolve) => { release = resolve; }));
